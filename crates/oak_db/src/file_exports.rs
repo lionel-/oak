@@ -8,6 +8,7 @@ use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::SemanticIndex;
 use oak_semantic::value::Value;
 use oak_semantic::DefinitionId;
+use oak_semantic::ExportFact;
 use oak_semantic::ExportWrites;
 use oak_semantic::ScopeId;
 use rustc_hash::FxHashMap;
@@ -64,7 +65,7 @@ pub struct FileExports {
 struct ExportedName {
     definitions: Vec<ExportEntry>,
     is_bound: bool,
-    callee: CalleeKind,
+    callee: ExportFact<CalleeKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,7 +100,10 @@ impl FileExports {
             .map(|(name, entry)| (name.as_str(), entry.is_bound))
     }
 
-    pub(crate) fn callee(&self, name: &str) -> Option<(bool, CalleeKind)> {
+    /// Whether every path binds `name` and its callee kind when bound at
+    /// file exit. Use the kind as indexed for the file's own frame. For a
+    /// `source()` into another frame, check [`ExportFact::holds_in()`].
+    pub(crate) fn callee(&self, name: &str) -> Option<(bool, ExportFact<CalleeKind>)> {
         let entry = self.entries.get(name)?;
         Some((entry.is_bound, entry.callee))
     }
@@ -279,7 +283,9 @@ impl File {
     /// [`SemanticIndex::export_values()`]). A sourcing file reads every
     /// export's constant, so one query serves it. This query isolates the
     /// constants, so edits that leave them unchanged do not invalidate
-    /// sourcing files through this dependency.
+    /// sourcing files through this dependency. A constant includes its
+    /// global frame requirement. Changing that alone can make the value
+    /// available or unavailable to a private `source()`.
     ///
     /// Resolving a source reads this map even when the target's write report is
     /// incomplete. If that read re-enters the query through a source cycle,
@@ -287,7 +293,7 @@ impl File {
     ///
     /// [`SemanticIndex::export_values()`]: oak_semantic::semantic_index::SemanticIndex::export_values
     #[salsa::tracked(returns(ref), cycle_result = export_values_cycle_result)]
-    pub(crate) fn export_values(self, db: &dyn Db) -> FxHashMap<String, Value> {
+    pub(crate) fn export_values(self, db: &dyn Db) -> FxHashMap<String, ExportFact<Value>> {
         self.semantic_index(db).export_values().clone()
     }
 }
@@ -369,7 +375,11 @@ fn export_writes_cycle_result(db: &dyn Db, _id: salsa::Id, file: File) -> Export
     ExportWrites::unknown()
 }
 
-fn export_values_cycle_result(db: &dyn Db, _id: salsa::Id, file: File) -> FxHashMap<String, Value> {
+fn export_values_cycle_result(
+    db: &dyn Db,
+    _id: salsa::Id,
+    file: File,
+) -> FxHashMap<String, ExportFact<Value>> {
     record(db, Recovery::ExportValues(file));
     FxHashMap::default()
 }

@@ -44,6 +44,10 @@ impl SourceSite {
         self.offset
     }
 
+    /// The scope where Oak records the imports. In a standalone script,
+    /// a global `source()` imports into file scope if only eager blocks
+    /// with known environments separate it from the top level. Otherwise
+    /// Oak records the imports in the scope that contains the call.
     pub fn scope(&self) -> ScopeId {
         self.scope
     }
@@ -117,10 +121,11 @@ impl File {
             .unwrap_or_default()
     }
 
-    /// The workspace files that source `self` in their file scope.
-    /// This includes top-level braces and branches but excludes function bodies
-    /// and `local()` blocks. Oak treats these file-scope calls as writing to
-    /// the sourcing file's top-level frame.
+    /// The workspace files where a call imports `self` into file scope
+    /// (see [`SourceSite::scope()`]). Calls in top-level braces and branches
+    /// count, as does `local(source("a.R"))` in a standalone script.
+    /// Calls in function bodies and `local(source("a.R", local = TRUE))`
+    /// do not.
     ///
     /// Sorted by path and deduplicated. As with [`File::sourced_by`], changes
     /// to call offsets do not change this list. Index construction reads

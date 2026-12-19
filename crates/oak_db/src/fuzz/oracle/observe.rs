@@ -16,6 +16,7 @@ use biome_rowan::AstPtr;
 use biome_rowan::TextRange;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::value::Value;
+use oak_semantic::ExportFact;
 
 use crate::fuzz::run::Answer;
 use crate::test_path::path_name;
@@ -43,7 +44,7 @@ pub(crate) enum Observation {
     /// In the order of `File::uses_of()`.
     ResolvedUses(Vec<ObservedUse>),
     /// Sorted by name, since `File::export_values()` is a hash map.
-    Values(BTreeMap<String, Value>),
+    Values(BTreeMap<String, ExportFact<Value>>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

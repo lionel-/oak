@@ -3688,7 +3688,7 @@ fn test_recovery_withholds_a_sourced_scalar_proof() {
         for file in files {
             let index = file.semantic_index(&db);
             assert!(index.export_is_bound("c"));
-            assert_eq!(index.export_callee("c"), CalleeKind::Unknown);
+            assert_eq!(*index.export_callee("c").indexed(), CalleeKind::Unknown);
         }
     }
 }

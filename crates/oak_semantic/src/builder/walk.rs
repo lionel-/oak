@@ -46,6 +46,7 @@ use super::replacement_root;
 use super::scan::Actual;
 use super::scan::ArgumentEffects;
 use super::scan::PublishedLookup;
+use super::scan::SourceDestination;
 use super::scan::SourcedFile;
 use super::CallHead;
 use super::SemanticIndexBuilder;
@@ -72,7 +73,6 @@ use crate::semantic_index::ScopedUseId;
 use crate::semantic_index::SemanticCall;
 use crate::semantic_index::SemanticCallKind;
 use crate::semantic_index::SemanticDiagnostic;
-use crate::semantic_index::SourceRank;
 use crate::semantic_index::SymbolFlags;
 use crate::semantic_index::SymbolId;
 use crate::semantic_index::Use;
@@ -80,6 +80,7 @@ use crate::semantic_index::UseId;
 use crate::semantic_index::UseKind;
 use crate::semantic_index::UseRole;
 use crate::use_def_map::FlowSnapshot;
+use crate::use_def_map::LoopEntry;
 use crate::use_def_map::WriteTiming;
 
 // Traversal
@@ -277,15 +278,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         end: TextSize,
     ) {
         let was_dead = self.walk.cursor.dead;
-        let pre = self.walk.use_def_maps[self.current_scope].snapshot();
+        let pre = self.flow_snapshot();
 
         if let Some(consequence) = consequence {
             self.walk_expression(&consequence);
         }
 
         let first_dead = std::mem::replace(&mut self.walk.cursor.dead, was_dead);
-        let post = self.walk.use_def_maps[self.current_scope].snapshot();
-        self.walk.use_def_maps[self.current_scope].restore(pre);
+        let post = self.flow_snapshot();
+        self.restore_flow(pre);
 
         if let Some(alternative) = alternative {
             self.walk_expression(&alternative);
@@ -609,19 +610,18 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     // `source("file.R")` creates `DefinitionKind::Import` forwarding
-    // bindings in the current scope for each top-level name exported by
-    // the target file. These participate in the use-def map like normal
-    // definitions (shadowing, ordering), but goto-definition chases
-    // through them via `resolve_definition` to reach the actual origin.
+    // bindings for the target file's exports. They shadow earlier bindings
+    // like ordinary definitions, but `resolve_definition()` follows them to
+    // their definitions in the sourced file.
     //
-    // The `local` argument is inspected only to bail: if it's set to
-    // something other than TRUE/FALSE (e.g., an environment), the call
-    // isn't statically analyzable and we skip it.
+    // Uses in the call stay in its syntactic scope. `File::sourced_by_at_top_level()`
+    // needs the scope that receives the imports instead, so the `Source`
+    // record uses that scope. For example, `local(source("a.R"))` in a
+    // standalone script imports into file scope.
     //
-    // TODO: In nested scopes, `local = FALSE` technically targets the
-    // global environment. We currently inject into the calling scope
-    // regardless to keep the sourcing mechanism simple. A future diagnostic
-    // should suggest `local = TRUE` in nested contexts.
+    // If the scan can't resolve `local`, it records no paths. If it knows
+    // the destination but can't track its frame (`SourceDestination::Untracked`),
+    // the walk records the imports in the calling scope.
     fn walk_source_call(&mut self, call: &aether_syntax::RCall) {
         let range = call.syntax().text_trimmed_range();
         let call_offset = range.start();
@@ -629,9 +629,19 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // Read back what the scan cached: the sourced files, each with its
         // resolution. The scan is the single point that extracts the paths and
         // consults `resolve_source`, so the walk never re-parses or re-resolves.
-        let (sourced, single_file) = match self.records.call_resolutions.get(&range) {
-            Some(resolution) => (resolution.source.clone(), resolution.single_file),
+        let (sourced, single_file, destination) = match self.records.call_resolutions.get(&range) {
+            Some(resolution) => (
+                resolution.source.clone(),
+                resolution.single_file,
+                resolution.destination,
+            ),
             None => return,
+        };
+        let owner = match destination {
+            Some(SourceDestination::FileFrame) => ScopeId::from(0),
+            Some(SourceDestination::Current | SourceDestination::Untracked) | None => {
+                self.current_scope
+            },
         };
 
         // Only a call that runs at load time pins down what the sourced
@@ -644,10 +654,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .enclosing_lazy_scope(self.current_scope)
             .is_none()
             .then(|| self.walk.use_def_maps[ScopeId::from(0)].record_source_call(call_offset));
+        // A direct call marks where later writes in the caller's file
+        // frame begin. A global `source()` in an eager block can mark that
+        // point too. In a loop, a write after one call can precede the next,
+        // even if the loop surrounds the block.
         let direct = rank.filter(|_| {
             single_file &&
-                self.current_scope == ScopeId::from(0) &&
-                !self.walk.cursor.in_loop &&
+                owner == ScopeId::from(0) &&
+                self.walk.loops == 0 &&
                 !self.walk.cursor.dead
         });
 
@@ -665,7 +679,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             self.walk.semantic_calls.push(SemanticCall {
                 kind: SemanticCallKind::Source { path, resolved },
                 range,
-                scope: self.current_scope,
+                scope: owner,
             });
 
             let Some(resolution) = resolution else {
@@ -680,7 +694,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // There's no text span to assign to these definitions.
                 let name_range = TextRange::empty(call_offset);
 
-                let id = self.add_definition_with_coverage(
+                let id = self.add_definition_in(
+                    owner,
                     &name,
                     SymbolFlags::IS_BOUND,
                     DefinitionKind::Import {
@@ -691,10 +706,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     name_range,
                     export_coverage,
                 );
+                // `record_source_resolution()` kept only the proofs that
+                // hold in the destination.
                 if let (Some(id), Some(proof)) = (id, resolution.callees.get(&name)) {
                     self.walk
                         .independent_skips
-                        .insert((self.current_scope, id), *proof);
+                        .insert((owner, id), *proof.indexed());
                 }
             }
 
@@ -713,9 +730,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 });
             }
             // The call's own imports aren't later writes. Start the suffix
-            // only after publishing them. A loop has no single cut.
+            // only after publishing them.
             if let Some(rank) = direct {
-                self.walk.use_def_maps[self.current_scope].finish_direct_source(rank, file);
+                self.walk.use_def_maps[owner].finish_direct_source(rank, file);
             }
         }
     }
@@ -948,46 +965,54 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         range: TextRange,
         coverage: Option<PathCoverage>,
     ) -> Option<DefinitionId> {
+        self.add_definition_in(self.current_scope, name, flags, kind, range, coverage)
+    }
+
+    /// A fully covered import shadows earlier definitions in `owner`, which
+    /// can be the file scope even when the call is inside a block.
+    fn add_definition_in(
+        &mut self,
+        owner: ScopeId,
+        name: &str,
+        flags: SymbolFlags,
+        kind: DefinitionKind,
+        range: TextRange,
+        coverage: Option<PathCoverage>,
+    ) -> Option<DefinitionId> {
         // A scope that doesn't own its bindings routes its definitions to the
         // enclosing owner scope. Only `Nse(Current, Lazy)` (`on_load`) reaches
         // here as such: `Current + Eager` pushes no scope, so it never does.
         // Index-only bindings stay with their syntax, even in a handler whose
         // live writes would normally be routed to an enclosing owner.
-        if !self.walk.cursor.dead && !self.scopes[self.current_scope].kind.owns_bindings() {
+        if !self.walk.cursor.dead && !self.scopes[owner].kind.owns_bindings() {
             self.add_definition_to_owner(name, flags, kind, range);
             return None;
         }
 
-        let symbol_id = self.walk.symbol_tables[self.current_scope].intern(name, flags);
-        let def_id = self.walk.definitions[self.current_scope].push(Definition {
+        let symbol_id = self.walk.symbol_tables[owner].intern(name, flags);
+        let def_id = self.walk.definitions[owner].push(Definition {
             symbol: symbol_id,
             kind,
             range,
         });
-        self.walk.use_def_maps[self.current_scope].ensure_symbol(symbol_id);
+        self.walk.use_def_maps[owner].ensure_symbol(symbol_id);
         if self.walk.cursor.dead {
-            self.walk.use_def_maps[self.current_scope]
-                .record_index_only_definition(symbol_id, def_id);
+            self.walk.use_def_maps[owner].record_index_only_definition(symbol_id, def_id);
         } else {
-            let timing = self.write_timing(self.current_scope);
-            self.walk.use_def_maps[self.current_scope]
-                .record_definition(symbol_id, def_id, coverage, timing);
+            let timing = self.write_timing(owner);
+            self.walk.use_def_maps[owner].record_definition(symbol_id, def_id, coverage, timing);
             // A lazy block runs at an unknown time, so each of its
             // definitions is possible in the caller. An eager block's are
             // recorded when it ends (see
             // `add_possible_caller_exit_definitions()`).
-            let scope = &self.scopes[self.current_scope];
+            let scope = &self.scopes[owner];
             if scope.kind.is_lazy() && scope.kind.unidentified_environment() {
-                let kind = self.walk.definitions[self.current_scope][def_id]
-                    .kind
-                    .clone();
-                self.add_possible_caller_definition(self.current_scope, name, kind, range, false);
+                let kind = self.walk.definitions[owner][def_id].kind.clone();
+                self.add_possible_caller_definition(owner, name, kind, range, false);
             }
         }
         if let Some(proof) = self.records.independent_skips.get(&range) {
-            self.walk
-                .independent_skips
-                .insert((self.current_scope, def_id), *proof);
+            self.walk.independent_skips.insert((owner, def_id), *proof);
         }
         Some(def_id)
     }
@@ -1463,15 +1488,69 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 }
 
-impl Snapshot for FlowSnapshot {
+/// Flow state for each scope a branch or loop can update, innermost first
+/// (see [`SemanticIndexBuilder::flow_scopes()`]). In an eager block, a
+/// global `source()` can write to file scope and `<<-` can update a binding
+/// in any intervening scope. Each such scope needs a snapshot to keep a
+/// write in one branch out of the other and to let a read at the top of a
+/// loop see the previous iteration's writes.
+///
+/// All paths at a join start in the same scope, so their snapshots list
+/// the same scopes in the same order.
+#[derive(Default)]
+pub(super) struct OwnerSnapshot(SmallVec<[(ScopeId, FlowSnapshot); 1]>);
+
+impl Snapshot for OwnerSnapshot {
     fn join(&mut self, other: Self) {
-        self.merge(other);
+        stdext::soft_assert!(self.0.len() == other.0.len());
+        for ((scope, state), (other_scope, other_state)) in self.0.iter_mut().zip(other.0) {
+            stdext::soft_assert!(*scope == other_scope);
+            state.merge(other_state);
+        }
+    }
+}
+
+impl<R: ImportsResolver> SemanticIndexBuilder<R> {
+    /// The current scope through the nearest lazy scope or file scope,
+    /// inclusive. A lazy body may run later, so its branches and loops
+    /// don't control the enclosing flow. Even a global `source()` inside
+    /// it can't replace file-scope definitions in the walk. The scan records its
+    /// destination as [`SourceDestination::Untracked`].
+    fn flow_scopes(&self) -> SmallVec<[ScopeId; 2]> {
+        let mut scopes = SmallVec::new();
+        let mut scope = self.current_scope;
+        loop {
+            scopes.push(scope);
+            if self.scopes[scope].kind.is_lazy() {
+                break;
+            }
+            let Some(parent) = self.scopes[scope].parent else {
+                break;
+            };
+            scope = parent;
+        }
+        scopes
+    }
+
+    fn flow_snapshot(&self) -> OwnerSnapshot {
+        OwnerSnapshot(
+            self.flow_scopes()
+                .into_iter()
+                .map(|scope| (scope, self.walk.use_def_maps[scope].snapshot()))
+                .collect(),
+        )
+    }
+
+    fn restore_flow(&mut self, snapshot: OwnerSnapshot) {
+        for (scope, state) in snapshot.0 {
+            self.walk.use_def_maps[scope].restore(state);
+        }
     }
 }
 
 impl<R: ImportsResolver> LoopVisitor<Walk> for SemanticIndexBuilder<R> {
-    type State = FlowSnapshot;
-    type Mark = (FlowSnapshot, UseId, SourceRank);
+    type State = OwnerSnapshot;
+    type Mark = SmallVec<[(ScopeId, LoopEntry); 1]>;
     fn visit_other(&mut self, expr: &AnyRExpression) {
         self.walk_expression_inner(expr);
     }
@@ -1479,10 +1558,10 @@ impl<R: ImportsResolver> LoopVisitor<Walk> for SemanticIndexBuilder<R> {
         &mut self.walk.cursor
     }
     fn snapshot(&self) -> Self::State {
-        self.walk.use_def_maps[self.current_scope].snapshot()
+        self.flow_snapshot()
     }
     fn resume(&mut self, state: Self::State, _: TextSize) {
-        self.walk.use_def_maps[self.current_scope].restore(state);
+        self.restore_flow(state);
     }
     fn for_sequence_and_binding(&mut self, stmt: &RForStatement) {
         // The sequence is evaluated before the for variable is bound,
@@ -1508,28 +1587,40 @@ impl<R: ImportsResolver> LoopVisitor<Walk> for SemanticIndexBuilder<R> {
         }
     }
     fn enter_loop(&mut self, _: &AnyRExpression) -> Self::Mark {
-        let use_def_map = &self.walk.use_def_maps[self.current_scope];
-        (
-            use_def_map.snapshot(),
-            self.walk.uses[self.current_scope].next_id(),
-            use_def_map.next_source_call(),
-        )
+        self.walk.loops += 1;
+        self.flow_scopes()
+            .into_iter()
+            .map(|scope| {
+                let first_use = self.walk.uses[scope].next_id();
+                (scope, self.walk.use_def_maps[scope].enter_loop(first_use))
+            })
+            .collect()
     }
     fn leave_loop(
         &mut self,
-        (entry, first_use, first_source_call): Self::Mark,
-        header: Option<FlowSnapshot>,
-        exit: Option<&mut FlowSnapshot>,
+        entries: Self::Mark,
+        header: Option<OwnerSnapshot>,
+        mut exit: Option<&mut OwnerSnapshot>,
     ) {
+        self.walk.loops = self.walk.loops.saturating_sub(1);
         let Some(header) = header else { return };
-        self.walk.use_def_maps[self.current_scope].finish_loop_defs(
-            &entry,
-            &header,
-            exit,
-            first_use,
-            first_source_call,
-            &self.walk.uses[self.current_scope],
-        );
+        stdext::soft_assert!(entries.len() == header.0.len());
+        for (index, (scope, entry)) in entries.iter().enumerate() {
+            let Some((header_scope, header)) = header.0.get(index) else {
+                continue;
+            };
+            stdext::soft_assert!(header_scope == scope);
+            let exit = exit
+                .as_deref_mut()
+                .and_then(|exit| exit.0.get_mut(index))
+                .map(|(_, state)| state);
+            self.walk.use_def_maps[*scope].finish_loop_defs(
+                entry,
+                header,
+                exit,
+                &self.walk.uses[*scope],
+            );
+        }
     }
     fn repeated(&mut self, expr: &AnyRExpression) {
         self.walk_expression(expr);

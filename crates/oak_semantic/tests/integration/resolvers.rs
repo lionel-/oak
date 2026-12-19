@@ -13,6 +13,7 @@ use oak_semantic::semantic_index::PathCoverage;
 use oak_semantic::semantic_index::UseKind;
 use oak_semantic::stubs::bundled_declarations;
 use oak_semantic::value::Value;
+use oak_semantic::ExportFact;
 use oak_semantic::ExportWrites;
 use oak_semantic::ImportsResolver;
 use oak_semantic::SourceResolution;
@@ -245,7 +246,7 @@ pub fn source_report(
         callees: Default::default(),
         constants: constants
             .iter()
-            .map(|(name, value)| (name.to_string(), value.clone()))
+            .map(|(name, value)| (name.to_string(), ExportFact::new(value.clone(), false)))
             .collect(),
     }
 }

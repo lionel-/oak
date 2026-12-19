@@ -492,3 +492,84 @@ fn lazy_unidentified_environment_reads_the_enclosing_binding() {
         shown("Unknown | 1")
     );
 }
+
+/// The type of `p` at the last `needle` in `main`, with `config.R` binding
+/// `p` to `"data.R"`.
+fn type_after_config(main: &str, needle: &str) -> Option<String> {
+    let mut db = OakDatabase::new();
+    let files = workspace_scripts(&mut db, &[
+        ("main.R", main),
+        ("config.R", "p <- \"data.R\"\n"),
+    ]);
+    type_at(&db, files[0], needle)
+}
+
+/// A global `source()` changes the type of the script's `p` even from
+/// inside `local()`. With `local = TRUE`, only the block gets the new `p`.
+#[test]
+fn test_read_after_a_block_has_the_type_of_the_frame_that_owns_it() {
+    assert_eq!(
+        type_after_config("p <- \"old.R\"\nsource(\"config.R\")\np\n", "p\n"),
+        shown("\"data.R\"")
+    );
+    assert_eq!(
+        type_after_config("p <- \"old.R\"\nlocal(source(\"config.R\"))\np\n", "p\n"),
+        shown("\"data.R\"")
+    );
+    assert_eq!(
+        type_after_config(
+            "p <- \"old.R\"\nlocal(source(\"config.R\", local = TRUE))\np\n",
+            "p\n"
+        ),
+        shown("\"old.R\"")
+    );
+}
+
+/// Inside the block, its own `p` hides the one the global source writes.
+#[test]
+fn test_private_binding_hides_a_global_source_inside_the_block() {
+    let main =
+        "p <- \"old.R\"\nlocal({\n  p <- \"private.R\"\n  source(\"config.R\")\n  p\n})\np\n";
+    assert_eq!(type_after_config(main, "p\n})"), shown("\"private.R\""));
+    assert_eq!(type_after_config(main, "p\n"), shown("\"data.R\""));
+}
+
+/// In R the block still reads `"private.R"` because `mid.R` writes `p`
+/// only globally. Its report doesn't rule out a private write, so Oak also
+/// includes `"leaf.R"` in the type.
+#[test]
+fn test_global_write_of_a_privately_sourced_file_joins_the_block_binding() {
+    let mut db = OakDatabase::new();
+    let files = workspace_scripts(&mut db, &[
+        (
+            "main.R",
+            "local({\n  p <- \"private.R\"\n  source(\"mid.R\", local = TRUE)\n  p\n})\n",
+        ),
+        ("mid.R", "source(\"leaf.R\")\n"),
+        ("leaf.R", "p <- \"leaf.R\"\n"),
+    ]);
+    assert_eq!(
+        type_at(&db, files[0], "p\n})"),
+        shown("\"private.R\" | \"leaf.R\"")
+    );
+}
+
+/// When `k` is false, lookup continues to the script's `p`. Both bindings
+/// contribute to the type, even when they have the same value.
+#[test]
+fn test_conditional_block_binding_joins_the_parent_binding() {
+    assert_eq!(
+        type_in(
+            "p <- \"same.R\"\nlocal({\n  if (k) p <- \"same.R\"\n  p\n})\n",
+            "p\n})"
+        ),
+        shown("\"same.R\"")
+    );
+    assert_eq!(
+        type_in(
+            "p <- \"same.R\"\nlocal({\n  if (k) p <- \"other.R\"\n  p\n})\n",
+            "p\n})"
+        ),
+        shown("\"other.R\" | \"same.R\"")
+    );
+}

@@ -332,6 +332,12 @@ pub struct ArgumentEffect {
     /// Whether R may evaluate the argument in an environment other than the
     /// caller's frame. Such an argument reads no tracked value.
     pub elsewhere: bool,
+    /// Some candidate may evaluate the argument in an environment the scan
+    /// can't name, so its writes are unplaced (see `WriteKinds::UNPLACED`).
+    /// An `elsewhere` argument without this flag runs in the global
+    /// environment, which the scan doesn't track outside file scope, or in a
+    /// new environment under the caller's frame.
+    pub(crate) unplaced: bool,
     /// A captured assignment value can run when the binding is forced.
     pub(crate) delayed_value: bool,
     pub(crate) order: ArgumentOrder,
@@ -353,6 +359,9 @@ impl ArgumentEffect {
     /// where and when the argument runs. Only the block can establish an
     /// exact value, so keep ordinary evaluation if either candidate uses it.
     pub(crate) fn join_treatment(&mut self, other: &Self) {
+        // Whatever placement the scan keeps, a write either candidate leaves
+        // unplaced stays unplaced.
+        self.unplaced |= other.unplaced;
         if self.order != other.order ||
             self.elsewhere != other.elsewhere ||
             self.delayed_value != other.delayed_value

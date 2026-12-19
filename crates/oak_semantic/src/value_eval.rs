@@ -23,6 +23,7 @@ use crate::effects::CalleeOrigin;
 use crate::effects::CalleeResolution;
 use crate::effects::EffectSite;
 use crate::effects::ScopeContext;
+use crate::resolver::ExportFact;
 use crate::semantic_index::AmbiguityReason;
 use crate::semantic_index::CalleeContinuation;
 use crate::semantic_index::UseKind;
@@ -107,6 +108,11 @@ struct LookupSet {
     /// A sourcing file may shadow the frame producer. This affects exported
     /// constants, but no diagnostic needs the producer's name or call site.
     imported_frame: bool,
+    /// A global write must reach the file's own frame for this value or
+    /// callee kind to hold (see [`ExportFact::requires_global_frame`]).
+    /// This is a condition on the destination, not an import lookup, so
+    /// [`Lookups::is_empty()`] ignores it.
+    global_frame: bool,
     imports: Vec<CalleeImport>,
     calls: FxHashSet<(TextRange, CalleeContinuation)>,
 }
@@ -127,9 +133,13 @@ impl StaticValue {
     }
 
     /// Wrap a constant reported by a sourced file. Exported constants have
-    /// no import lookups (see `into_lookup_free_value()`), so this adds none.
-    pub(crate) fn sourced(value: Value) -> StaticValue {
-        StaticValue::without_lookups(value)
+    /// no import lookups (see [`Self::into_export_fact()`]), but the
+    /// constant or the call importing it may require a global frame.
+    pub(crate) fn sourced(value: Value, requires_global_frame: bool) -> StaticValue {
+        StaticValue {
+            value: Arc::new(value),
+            lookups: Lookups::requiring_global_frame(requires_global_frame),
+        }
     }
 
     /// Wrap a value obtained outside the scan, such as an inferred literal,
@@ -146,11 +156,16 @@ impl StaticValue {
     /// Return the value only if it has no import lookups. A sourcing file
     /// may resolve a callee such as `c()` differently. It also cannot record
     /// these lookups as its own dependencies, since their call ranges belong
-    /// to this file.
-    pub(crate) fn into_lookup_free_value(self) -> Option<Value> {
-        self.lookups
-            .is_empty()
-            .then(|| Arc::unwrap_or_clone(self.value))
+    /// to this file. The value keeps its requirement on the file's frame.
+    pub(crate) fn into_export_fact(self) -> Option<ExportFact<Value>> {
+        if !self.lookups.is_empty() {
+            return None;
+        }
+        let requires_global_frame = self.lookups.requires_global_frame();
+        Some(ExportFact::new(
+            Arc::unwrap_or_clone(self.value),
+            requires_global_frame,
+        ))
     }
 
     pub fn value(&self) -> &Value {
@@ -193,12 +208,32 @@ impl Lookups {
         &EMPTY
     }
 
+    /// Whether the set records no import lookup and no read of an imported
+    /// frame, so the result doesn't depend on what a sourcing file supplies.
+    /// It ignores the global frame requirement: a set that only requires the
+    /// file to run globally counts as empty (see
+    /// [`Self::requires_global_frame()`]).
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_none()
+        self.0
+            .as_ref()
+            .is_none_or(|set| !set.imported_frame && set.imports.is_empty())
+    }
+
+    /// Start with no import lookups but preserve any global frame requirement.
+    pub(crate) fn requiring_global_frame(requires_global_frame: bool) -> Lookups {
+        Lookups::from_set(LookupSet {
+            global_frame: requires_global_frame,
+            ..LookupSet::default()
+        })
+    }
+
+    /// See [`ExportFact::requires_global_frame`].
+    pub(crate) fn requires_global_frame(&self) -> bool {
+        self.0.as_ref().is_some_and(|set| set.global_frame)
     }
 
     fn from_set(set: LookupSet) -> Lookups {
-        if !set.imported_frame && set.imports.is_empty() {
+        if !set.imported_frame && !set.global_frame && set.imports.is_empty() {
             Lookups(None)
         } else {
             Lookups(Some(Arc::new(set)))
@@ -228,6 +263,7 @@ impl LookupSet {
     /// cloning only those.
     fn extend(&mut self, other: &LookupSet) {
         self.imported_frame |= other.imported_frame;
+        self.global_frame |= other.global_frame;
         for import in &other.imports {
             if self.calls.insert((import.call_range, import.continuation)) {
                 self.imports.push(import.clone());
@@ -344,9 +380,10 @@ impl CallContext<'_> {
     }
 
     fn read_binding(&mut self, name: &str) -> Option<Value> {
-        let (value, lookups) = match self.scope.static_value(name)? {
+        let read = self.scope.static_value(name)?;
+        let (value, lookups) = match &read {
             Ok(value) => (Some(value.value()), value.lookups()),
-            Err(lookups) => (None, lookups),
+            Err(lookups) => (None, &**lookups),
         };
         if let Some(set) = &lookups.0 {
             self.callee_imports.extend(set);

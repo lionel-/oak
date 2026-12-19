@@ -2,7 +2,9 @@ use biome_rowan::TextRange;
 use oak_package_metadata::namespace::Namespace;
 use oak_semantic::semantic_index::AmbiguityReason;
 use oak_semantic::semantic_index::SemanticDiagnostic;
+use oak_semantic::ExportWrites;
 use oak_semantic::ScopeId;
+use oak_semantic::WriteKinds;
 use salsa::Setter;
 use stdext::SortedVec;
 
@@ -167,6 +169,8 @@ fn test_source_call_registers_reverse_site() {
     assert_eq!(a.sourced_by(&db), &vec![b]);
 }
 
+// A global `source()` in a script's `local()` block runs the target in the
+// script's frame, so it counts as a top-level call. A private one doesn't.
 #[test]
 fn test_sourced_by_at_top_level_includes_only_callers_with_file_scope_sites() {
     let mut db = TestDb::new();
@@ -180,6 +184,7 @@ fn test_sourced_by_at_top_level_includes_only_callers_with_file_scope_sites() {
             "w/both.R",
             "f <- function() source('target.R')\nsource('target.R')\nsource('target.R')\n",
         ),
+        ("w/private.R", "local(source('target.R', local = TRUE))\n"),
     ]);
     let target = files[0];
     let top = files[1];
@@ -187,13 +192,17 @@ fn test_sourced_by_at_top_level_includes_only_callers_with_file_scope_sites() {
     let function = files[3];
     let braces = files[4];
     let both = files[5];
+    let private = files[6];
 
     assert_eq!(braces.source_sites(&db)[0].scope(), ScopeId::from(0));
-    assert_ne!(local.source_sites(&db)[0].scope(), ScopeId::from(0));
+    assert_eq!(local.source_sites(&db)[0].scope(), ScopeId::from(0));
+    assert_ne!(private.source_sites(&db)[0].scope(), ScopeId::from(0));
     assert_eq!(target.sourced_by(&db), &[
-        both, braces, function, local, top
+        both, braces, function, local, private, top
     ]);
-    assert_eq!(target.sourced_by_at_top_level(&db), &[both, braces, top]);
+    assert_eq!(target.sourced_by_at_top_level(&db), &[
+        both, braces, local, top
+    ]);
 }
 
 #[test]
@@ -1163,7 +1172,10 @@ fn test_dead_publication_super_target() {
         "p <- 'a.R'; repeat { break; p <<- 'b.R' }; source(p)",
     )])[0];
     assert_eq!(sourced_paths(&db, file), ["a.R"]);
-    assert_eq!(file.export_writes(&db).super_targets, Default::default());
+    assert_eq!(
+        writes_of_kind(file.export_writes(&db), WriteKinds::SUPER),
+        (vec![], false)
+    );
 }
 
 #[test]
@@ -1171,9 +1183,20 @@ fn test_dead_publication_complex_write() {
     let mut db = TestDb::new();
     let file = setup_workspace(&mut db, &[("w/main.R", "repeat { break; z[1] <- 1 }")])[0];
     assert_eq!(
-        file.export_writes(&db).non_exported_targets,
-        Default::default()
+        writes_of_kind(file.export_writes(&db), WriteKinds::NON_EXPORTED),
+        (vec![], false)
     );
+}
+
+/// The sorted named targets of `kind`, and whether `kind` is incomplete.
+fn writes_of_kind(writes: &ExportWrites, kind: WriteKinds) -> (Vec<&str>, bool) {
+    let mut names: Vec<&str> = writes
+        .targets()
+        .filter(|(_, kinds)| kinds.contains(kind))
+        .map(|(name, _)| name)
+        .collect();
+    names.sort_unstable();
+    (names, writes.incomplete().contains(kind))
 }
 
 #[test]
@@ -1275,8 +1298,8 @@ fn test_dead_publication_retains_possible_super_targets() {
     let file = setup_with_candidates(&mut db, &[("w/main.R", "p <- 'a.R'; source(p); f <- function() repeat { if (flag) next; ignore(break); 'b.R' ->> p; break; assign('z', 1, inherits = TRUE) }")])[0];
     assert!(sourced_paths(&db, file).is_empty());
     assert_eq!(
-        file.export_writes(&db).super_targets,
-        ["p"].into_iter().collect()
+        writes_of_kind(file.export_writes(&db), WriteKinds::SUPER),
+        (vec!["p"], false)
     );
 }
 

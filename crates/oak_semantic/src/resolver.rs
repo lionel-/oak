@@ -37,57 +37,212 @@ pub struct SourceResolution {
     /// [`SemanticIndex::export_values()`](crate::semantic_index::SemanticIndex::export_values)).
     /// Values computed through import lookups are excluded because callees
     /// may resolve differently in the sourcing file.
-    pub constants: FxHashMap<String, Value>,
+    pub constants: FxHashMap<String, ExportFact<Value>>,
     /// Lookup-independent kinds when bound, including non-constant scalars.
-    pub callees: FxHashMap<String, CalleeKind>,
+    pub callees: FxHashMap<String, ExportFact<CalleeKind>>,
+}
+
+/// An exported constant or callee kind and the condition under which a
+/// `source()` call can rely on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExportFact<T> {
+    // Read through `indexed()` or `holds_in()`, which say whose frame the
+    // reader assumes.
+    fact: T,
+    /// If set, the fact depends on a global write also changing the file's
+    /// own frame. Suppose `mid.R` sets `p <- "inner.R"`, runs
+    /// `local(source("leaf.R"))`, then copies `p` to `q`. If `leaf.R`
+    /// writes `p`, `q` gets that value when `mid.R` runs globally. With
+    /// `local(source("mid.R", local = TRUE))`, the block's `p` still holds
+    /// `"inner.R"`, so `q` gets that instead.
+    pub requires_global_frame: bool,
+}
+
+impl<T> ExportFact<T> {
+    pub fn new(fact: T, requires_global_frame: bool) -> Self {
+        Self {
+            fact,
+            requires_global_frame,
+        }
+    }
+
+    /// The fact as the file's own index established it. For readers of
+    /// that index, and for a reader importing a fact whose
+    /// [`Self::holds_in()`] check another step already made.
+    pub fn indexed(&self) -> &T {
+        &self.fact
+    }
+
+    /// Returns the fact if the destination meets its frame requirement.
+    /// A caller importing the fact into another frame must check this.
+    /// Pass `true` only when the file runs in the global environment.
+    pub fn holds_in(&self, global_frame: bool) -> Option<&T> {
+        (global_frame || !self.requires_global_frame).then_some(&self.fact)
+    }
 }
 
 /// Writes other than exported bindings, reported by the sourced file's
 /// index ([`SemanticIndex::export_writes()`]).
 ///
+/// A name can have several [`WriteKinds`], even if the file also exports it.
+/// [`Self::incomplete()`] records which kinds have unidentified targets.
+///
 /// [`SemanticIndex::export_writes()`]: crate::semantic_index::SemanticIndex::export_writes
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExportWrites {
-    /// Names the file's top-level code may write without exporting them.
-    /// Includes names bound inside `local()` bodies and names reported as
-    /// writes by sourced files. The set is incomplete when the scan cannot
-    /// identify a target, as in `assign(nm, v)` with a dynamic `nm`.
-    pub non_exported_targets: NameSet,
+    // An empty entry would compare unequal to an absent one even though
+    // `kinds()` would give the same answer.
+    names: FxHashMap<String, WriteKinds>,
+    incomplete: WriteKinds,
+}
 
-    /// Names that closures defined in the file, or in the files it sources,
-    /// may assign in an enclosing frame, with `<<-` or
-    /// `assign(inherits = TRUE)`, whenever they run, long after the
-    /// `source()` call returns. The set is incomplete if a target cannot be
-    /// decoded.
+/// How sourcing a file may write a name. The flags can overlap. For example,
+/// a delayed write in a globally sourced file can be both [`Self::LAZY`] and
+/// [`Self::GLOBAL`] in the sourcing script's report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WriteKinds(u8);
+
+impl WriteKinds {
+    /// The file may write the name in its own frame but exports no binding
+    /// for it. This includes writes from sourced files and writes the scan
+    /// can't confine to one frame, such as `assign(..., inherits = TRUE)`
+    /// inside `local()`.
+    /// A binding known to be private to the block doesn't count. A dynamic
+    /// name in `assign(nm, v)` makes this kind incomplete.
+    pub const NON_EXPORTED: Self = Self(1 << 0);
+
+    /// A closure defined in the file, or in a file it sources, may assign the
+    /// name in an enclosing frame, with `<<-` or `assign(inherits = TRUE)`,
+    /// whenever it runs, long after the `source()` call returns. Incomplete
+    /// if a target cannot be decoded.
     ///
-    /// Also holds the lazy write targets of files sourced into the global
-    /// environment from a child frame, since their delayed writes land in
-    /// a frame the child's scan doesn't track.
-    pub super_targets: NameSet,
+    /// Also covers delayed writes from sourced files when the scan can't
+    /// track their global destination. Like `<<-`, these can affect later
+    /// reads outside the calling frame.
+    ///
+    /// Also covers an `assign()` whose environment is not the caller's
+    /// frame, as in `assign(nm, v, envir = globalenv())`, whether the name
+    /// is literal or static.
+    pub const SUPER: Self = Self(1 << 1);
 
-    /// Names a write in the file's top-level code may assign after the file
-    /// ends, in the frame the file runs in. In `delayedAssign("x", p <- v)`,
-    /// forcing `x` later in that frame writes `p`. The set is incomplete after an
-    /// unknown write in a call argument.
-    pub lazy_targets: NameSet,
+    /// A write in the file's top-level code may assign the name after the
+    /// file ends, in the frame the file runs in. In
+    /// `delayedAssign("x", p <- v)`, forcing `x` later in that frame writes
+    /// `p`. Incomplete after an unknown write in a call argument.
+    pub const LAZY: Self = Self(1 << 2);
+
+    /// A call such as `source("a.R")` or `assign("p", v, envir = globalenv())`
+    /// may write the name globally even if the file runs in a private frame.
+    /// A plain `p <- v` writes only to the frame it runs in, so it neither
+    /// sets this flag nor cancels an earlier global write.
+    ///
+    /// The report includes calls in eager `local()` blocks but not function
+    /// bodies. Even `source(local = TRUE)` forwards the sourced file's global
+    /// writes. This kind is incomplete if the scan can't identify all global
+    /// targets.
+    pub const GLOBAL: Self = Self(1 << 3);
+
+    /// A write in the file's top-level code may reach a frame other than
+    /// the one the file runs in, its lexical parents or the global
+    /// environment, because the scan can't place it. In `assign("p", v,
+    /// envir = e)`, `evalq(p <- v, e)` or `eval(quote(p <- v), e)`, `e` can
+    /// be any frame, including a block of a file that sources this one
+    /// globally. So can a global environment that another argument may
+    /// replace before the call reads it. The kind is independent of the
+    /// others: a later binding of the name, a global write or forwarding
+    /// through `source()` doesn't remove it.
+    ///
+    /// Like [`Self::GLOBAL`], the report includes calls in eager `local()`
+    /// blocks but not function bodies, and forwards the kind from sourced
+    /// files. It is incomplete if such a write has an unidentified target,
+    /// or if any write target of the file depends on a lookup a sourcing
+    /// file may resolve differently.
+    pub const UNPLACED: Self = Self(1 << 4);
+
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Returns `true` if `self` and `other` share at least one kind.
+    pub const fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
 }
 
 impl ExportWrites {
     /// Writes of a file whose index can't tell what it writes.
     pub fn unknown() -> ExportWrites {
         ExportWrites {
-            non_exported_targets: NameSet::incomplete(),
-            super_targets: NameSet::default(),
-            lazy_targets: NameSet::incomplete(),
+            names: FxHashMap::default(),
+            incomplete: WriteKinds::NON_EXPORTED
+                .union(WriteKinds::LAZY)
+                .union(WriteKinds::GLOBAL),
         }
+    }
+
+    /// Record that `kinds` may write each name of `targets`, and other names
+    /// too if `targets` is incomplete.
+    pub fn add_targets(&mut self, kinds: WriteKinds, targets: NameSet) {
+        if kinds.is_empty() {
+            return;
+        }
+        if targets.is_incomplete() {
+            self.incomplete.insert(kinds);
+        }
+        for name in targets.into_names() {
+            self.names.entry(name).or_default().insert(kinds);
+        }
+    }
+
+    /// The kinds recorded for `name`. An empty result doesn't rule out a
+    /// write with an unidentified target (see [`Self::incomplete()`]).
+    pub fn kinds(&self, name: &str) -> WriteKinds {
+        self.names.get(name).copied().unwrap_or_default()
+    }
+
+    /// Every named target with the kinds of write that may assign it, in no
+    /// particular order.
+    pub fn targets(&self) -> impl Iterator<Item = (&str, WriteKinds)> {
+        self.names
+            .iter()
+            .map(|(name, kinds)| (name.as_str(), *kinds))
+    }
+
+    /// The kinds for which [`Self::targets()`] may omit names.
+    pub fn incomplete(&self) -> WriteKinds {
+        self.incomplete
+    }
+
+    /// Whether a closure or a forced promise may overwrite `name` after the
+    /// file finishes, so callers can't rely on its value at file exit.
+    pub fn may_write_after_exit(&self, name: &str) -> bool {
+        self.kinds(name)
+            .intersects(WriteKinds::SUPER.union(WriteKinds::LAZY))
     }
 
     /// Sourcing the file may bind a name that neither its exports nor these
     /// writes list. This does not invalidate values of unrelated named bindings.
+    ///
+    /// An incomplete [`WriteKinds::GLOBAL`] counts because the file may run
+    /// in the global environment itself.
     pub fn has_dynamic_exports(&self) -> bool {
-        self.non_exported_targets.is_incomplete() ||
-            self.super_targets.is_incomplete() ||
-            self.lazy_targets.is_incomplete()
+        !self.incomplete.is_empty()
     }
 }
 
@@ -261,6 +416,19 @@ pub trait ImportsResolver {
     ///   that package. A missing table entry can let a writer escape both
     ///   the file-wide and the argument write checks.
     fn declarations(&self) -> &DeclarationTable;
+
+    /// Whether the scan can treat the file frame as the global environment.
+    /// If so, a global `source()` inside a `local()` block can overwrite
+    /// the script's bindings. Another script sourcing this file doesn't
+    /// change how the scan indexes it.
+    ///
+    /// The answer makes the index depend on loader membership, so the scan
+    /// asks only when a decision needs it. Repeated calls must be cheap.
+    ///
+    /// Defaults to `false`, which treats such writes as untracked.
+    fn file_frame_is_global(&self) -> bool {
+        false
+    }
 
     /// The package supplying the first cross-file binding of `name` on the
     /// search path. For a name imported through NAMESPACE `importFrom`, this

@@ -67,7 +67,7 @@ pub(crate) enum CallEnv {
 impl CallEnv {
     /// A file has one index, independent of how it is sourced. Assume its
     /// top level is global here, not when storing or joining identities.
-    fn at(self, file_frame: bool) -> Self {
+    pub(crate) fn at(self, file_frame: bool) -> Self {
         match self {
             Self::Global if file_frame => Self::Caller,
             env => env,

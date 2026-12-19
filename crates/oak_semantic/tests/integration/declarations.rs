@@ -31,6 +31,7 @@ use oak_semantic::stubs::bundled_declarations;
 use oak_semantic::stubs::parse_stub;
 use oak_semantic::stubs::ParsedStub;
 use oak_semantic::value::Value;
+use oak_semantic::ExportFact;
 use oak_semantic::ImportsResolver;
 use oak_semantic::SourceResolution;
 
@@ -1096,7 +1097,10 @@ fn test_candidate_fold_dependencies() {
             if code == body && body.starts_with("root") {
                 assert_eq!(
                     index.export_values().get("root"),
-                    Some(&Value::Character(vec![Some("keep.R".to_string())]))
+                    Some(&ExportFact::new(
+                        Value::Character(vec![Some("keep.R".to_string())]),
+                        false
+                    ))
                 );
             }
         }
@@ -1106,7 +1110,10 @@ fn test_candidate_fold_dependencies() {
 #[test]
 fn test_undeclared_export_kind() {
     let index = index_with_base("identity <- 1");
-    assert_eq!(index.export_callee("identity"), CalleeKind::NonFunction);
+    assert_eq!(
+        index.export_callee("identity"),
+        ExportFact::new(CalleeKind::NonFunction, false)
+    );
 }
 
 #[test]
@@ -1729,7 +1736,10 @@ fn test_import_dependent_environment_withholds_sourced_constants() {
     assert_eq!(index.export_values().len(), 1);
     assert_eq!(
         index.export_values().get("q"),
-        Some(&Value::Character(vec![Some("a.R".to_string())]))
+        Some(&ExportFact::new(
+            Value::Character(vec![Some("a.R".to_string())]),
+            false
+        ))
     );
 }
 
@@ -2268,7 +2278,10 @@ fn assert_unrelated_export(call: &str) {
     let index = index_with_base(&format!("q <- 'a.R'; {call}"));
     assert_eq!(
         index.export_values().get("q"),
-        Some(&Value::Character(vec![Some("a.R".to_string())]))
+        Some(&ExportFact::new(
+            Value::Character(vec![Some("a.R".to_string())]),
+            false
+        ))
     );
 }
 
@@ -2335,7 +2348,10 @@ fn test_frame_placement_withholds_lookup_dependent_exports() {
         ));
         assert_eq!(
             index.export_values().get("p"),
-            Some(&Value::Character(vec![Some("b.R".to_string())]))
+            Some(&ExportFact::new(
+                Value::Character(vec![Some("b.R".to_string())]),
+                false
+            ))
         );
     }
 }

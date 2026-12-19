@@ -21,12 +21,15 @@
 //!   snapshot.
 //!
 //! The two passes therefore need different flow states. The scan tracks
-//! eager bindings and is allowed to stay coarse: at an `if` join it only keeps
-//! the names consistently bound on every path. It also tracks the exact value
-//! a binding holds when static evaluation finds one, so effects such as
-//! `source(p)` can read it. Values are kept only where the scan knows the
-//! frame and order of evaluation, and any write the scan can't place ends the
-//! values it may overwrite. The walk builds the precise structures, such as
+//! eager bindings per frame. At an `if` join, a frame definitely binds a name
+//! only if it binds it on every path. The scan joins values only from paths
+//! where the frame binds the name. On other paths, lookup continues in the
+//! enclosing frame. This lets `source(p)` use an exact path even if different
+//! frames supply the same value of `p`.
+//!
+//! The scan keeps exact values only when it knows the frame and order of
+//! evaluation. A write it can't place invalidates each value it may overwrite.
+//! The walk builds more precise structures, such as
 //! the use-def map, where conditionality is recorded as `may_be_unbound`.
 
 use std::borrow::Cow;
@@ -89,8 +92,10 @@ use crate::effects::JoinedUses;
 use crate::effects::LookupFrames;
 use crate::effects::ResolvedArgumentEffect;
 use crate::name_set::NameSet;
+use crate::resolver::ExportFact;
 use crate::resolver::ExportWrites;
 use crate::resolver::ImportsResolver;
+use crate::resolver::WriteKinds;
 use crate::semantic_index::AttachSite;
 use crate::semantic_index::CalleeKind;
 use crate::semantic_index::CapturedRegion;
@@ -204,11 +209,19 @@ struct ScanState {
     order: ScanOrder,
     // While visiting a promise, a named write can outlive a later assignment.
     write_timing: EvalTiming,
+    // A `source()` in the value of `delayedAssign()` may run later or
+    // never, so its imports can't rule out earlier bindings. Ordinary
+    // arguments affect `write_timing` too, but don't set this flag because
+    // Oak treats unannotated callees as strict.
+    in_delayed_value: bool,
     // Calls within an eager actual inherit its selection restrictions.
     enclosing_selection: EffectSelection,
-    // Possible writes in each active region, innermost last. After restoring
-    // the outer state, `leave_region()` invalidates the names the region may
-    // have overwritten.
+    // Possible writes in each active region, innermost last. For hooks and
+    // blocks that may share the caller's frame, `leave_shared_frame()`
+    // invalidates any caller values the region may have overwritten.
+    // `leave_block()` discards private writes but passes on untracked writes
+    // and uncertainty about unnamed targets. Writes recorded for the file
+    // frame go straight to the first summary so they survive a block exit.
     write_summaries: Vec<NameSet>,
     // Lazy bodies can run after closures defined later in the file. Collect
     // the names code may bind in an enclosing frame (`<<-` targets,
@@ -216,6 +229,12 @@ struct ScanState {
     // values file-wide. Targets from sourced files apply from the `source()`
     // call onward.
     super_targets: NameSet,
+    // Calls that select the global environment can write there even when
+    // the file is sourced into a private frame (see `WriteKinds::GLOBAL`).
+    global_writes: NameSet,
+    // Top-level writes the scan can't place, which may land in any frame,
+    // including one of a file sourcing this one (see `WriteKinds::UNPLACED`).
+    unplaced_writes: NameSet,
     // What the file's top-level scan leaves, for a file sourcing this one.
     file_exit: FileExit,
     // A source path, assigned name or evaluation frame depends on imports,
@@ -283,9 +302,12 @@ struct ScanState {
 /// this data mid-flight, which is why we keep both states in a single builder.
 struct WalkState {
     in_delayed_value: bool,
+    // A loop around an eager block can repeat a `source()` inside it.
+    // `cursor.in_loop` ignores that loop because `break` can't leave the block.
+    loops: usize,
     independent_skips: FxHashMap<(ScopeId, DefinitionId), CalleeKind>,
     captures: FxHashMap<ScopeId, Vec<CapturedRegion>>,
-    cursor: control::Cursor<crate::use_def_map::FlowSnapshot>,
+    cursor: control::Cursor<walk::OwnerSnapshot>,
     symbol_tables: IndexVec<ScopeId, SymbolTableBuilder>,
     definitions: IndexVec<ScopeId, IndexVec<DefinitionId, Definition>>,
     uses: IndexVec<ScopeId, IndexVec<UseId, Use>>,
@@ -341,9 +363,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 bound_so_far: FlowState::default(),
                 order: ScanOrder::AtSite,
                 write_timing: EvalTiming::Eager,
+                in_delayed_value: false,
                 enclosing_selection: EffectSelection::Settled,
                 write_summaries: Vec::new(),
                 super_targets: NameSet::default(),
+                global_writes: NameSet::default(),
+                unplaced_writes: NameSet::default(),
                 file_exit: FileExit::default(),
                 import_dependent_write: false,
                 frames_with_unordered_hooks: FxHashSet::default(),
@@ -361,6 +386,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             },
             walk: WalkState {
                 in_delayed_value: false,
+                loops: 0,
                 independent_skips: FxHashMap::default(),
                 captures: FxHashMap::default(),
                 cursor: Default::default(),
@@ -544,19 +570,20 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// with import-dependent write targets reports none, since a sourcing context
     /// can select a different target. A `<<-` target or lazy write target has none, since a closure or a
     /// forced promise may reassign it after the file ends.
+    ///
+    /// Constants and callee kinds keep whether they require the file's frame
+    /// to be global (see [`ExportFact::requires_global_frame`]).
     fn sourced_report(
         &mut self,
         final_bindings: &IndexVec<SymbolId, Bindings>,
-    ) -> (
-        ExportWrites,
-        FxHashMap<String, Value>,
-        FxHashMap<String, CalleeKind>,
-    ) {
+    ) -> (ExportWrites, ExportFacts<Value>, ExportFacts<CalleeKind>) {
         let FileExit {
             writes: mut non_exported_targets,
             values,
             mut callees,
             lazy_targets,
+            global_writes,
+            unplaced_writes,
         } = std::mem::take(&mut self.scan.file_exit);
         let symbols = &self.walk.symbol_tables[ScopeId::from(0)];
         let final_binding = |name: &str| symbols.id(name).and_then(|id| final_bindings.get(id));
@@ -564,28 +591,33 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         non_exported_targets.retain(|name| {
             final_binding(name).is_none_or(|bindings| bindings.definitions().is_empty())
         });
-        let writes = ExportWrites {
-            non_exported_targets,
-            super_targets: std::mem::take(&mut self.scan.super_targets),
-            lazy_targets,
-        };
+        // The working sets are moved into a fresh map, so the published
+        // report doesn't keep the capacity of `non_exported_targets` from
+        // before filtering.
+        let mut writes = ExportWrites::default();
+        writes.add_targets(WriteKinds::NON_EXPORTED, non_exported_targets);
+        writes.add_targets(
+            WriteKinds::SUPER,
+            std::mem::take(&mut self.scan.super_targets),
+        );
+        writes.add_targets(WriteKinds::LAZY, lazy_targets);
+        writes.add_targets(WriteKinds::GLOBAL, global_writes);
+        writes.add_targets(WriteKinds::UNPLACED, unplaced_writes);
 
         let export_values = values
             .into_iter()
             .filter(|(name, _)| {
-                !writes.super_targets.has_named_target(name) &&
-                    !writes.lazy_targets.has_named_target(name) &&
+                !writes.may_write_after_exit(name) &&
                     final_binding(name).is_some_and(|bindings| !bindings.may_be_unbound())
             })
-            .filter_map(|(name, value)| Some((name, value.into_lookup_free_value()?)))
+            .filter_map(|(name, value)| Some((name, value.into_export_fact()?)))
             .collect();
-        callees.retain(|name, _| {
-            !writes.super_targets.has_named_target(name) &&
-                !writes.lazy_targets.has_named_target(name)
-        });
+        callees.retain(|name, _| !writes.may_write_after_exit(name));
         (writes, export_values, callees)
     }
 }
+
+type ExportFacts<T> = FxHashMap<String, ExportFact<T>>;
 
 /// Extract the binding name and range from an assignment target expression.
 /// Returns `None` for complex targets (`x$foo`, `x[1]`, etc.) that don't

@@ -19,8 +19,10 @@ use crate::effects::ArgumentEffect;
 use crate::effects::ArgumentTreatment;
 use crate::effects::ArgumentUse;
 use crate::effects::AssignBinding;
+use crate::effects::AssignWrite;
 use crate::effects::AttachTarget;
 use crate::effects::CallContext;
+use crate::effects::CallEnv;
 use crate::effects::CallMatch;
 use crate::effects::CalleeCandidate;
 use crate::effects::CalleeImport;
@@ -53,10 +55,6 @@ pub(super) struct CallEffects {
     pub(super) evaluated_expr: Option<EvaluatedExpr>,
     /// Some write targets could not be named. See `unknown_write()`.
     pub(super) unknown_write: bool,
-    /// The name an assign effect writes without a binding the scan can
-    /// publish, as for `assign(nm, v, envir = environment(), inherits =
-    /// TRUE)`, where an enclosing frame may hold the binding.
-    pub(super) possible_write: Option<String>,
     pub(super) selection: EffectSelection,
     /// A source path, assigned name or evaluation frame depends on imports,
     /// as in `assign(c("p"), v)` or `evalq(p <- v, environment())`. A
@@ -79,13 +77,15 @@ impl CallEffects {
             .is_some_and(|source| !source.paths.is_empty());
         let evaluated_write = matches!(
             &self.evaluated_expr,
-            Some(EvaluatedExpr::Possible(writes)) if writes.names().next().is_some()
+            Some(EvaluatedExpr::Possible { writes, .. }) if writes.names().next().is_some()
         );
         self.effects.attach.is_some() ||
             !self.attach_candidates.is_empty() ||
             source ||
-            self.effects.assign.is_some() ||
-            self.possible_write.is_some() ||
+            self.effects
+                .assign
+                .as_ref()
+                .is_some_and(|write| write.name.is_some()) ||
             evaluated_write
     }
 }
@@ -115,8 +115,10 @@ pub(super) enum EvaluatedExpr {
         expr: AnyRExpression,
         argument: TextRange,
     },
-    /// Invalidate just the names the expression could write.
-    Possible(NameSet),
+    /// Invalidate just the names the expression could write. With
+    /// `unplaced`, the expression may run in an environment the scan can't
+    /// name, so these writes are unplaced (see `WriteKinds::UNPLACED`).
+    Possible { writes: NameSet, unplaced: bool },
 }
 
 pub(super) struct DeferredCall {
@@ -260,7 +262,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 let call_match = CallMatch::new(writer, call);
                 let mut bindings = ScanBindings { builder: self };
                 let mut ctx = CallContext::new(&mut bindings);
-                effects.possible_write = call_match.assigned_name(&mut ctx);
+                // The writer isn't selected, so it publishes no binding.
+                effects.effects.assign = call_match.assign(&mut ctx).map(|write| AssignWrite {
+                    binding: None,
+                    ..write
+                });
                 // Disputed coverage lets the scan invalidate the sourced
                 // file's writes without making its exports definite.
                 effects.effects.source = call_match.source(&mut ctx);
@@ -271,10 +277,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 let imports = ctx.into_callee_imports();
                 effects.target_lookups |= !imports.is_empty();
                 self.record_callee_imports(imports);
+                // The scan doesn't read the writer's environment argument,
+                // so the expression may run anywhere.
                 effects.evaluated_expr = call_match
                     .eval_expr()
                     .cloned()
-                    .and_then(|expr| self.resolve_evaluated_expr(expr, false));
+                    .and_then(|expr| self.resolve_evaluated_expr(expr, false, true));
             }
             return (effects, false);
         };
@@ -306,7 +314,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let mut bindings = ScanBindings { builder: self };
         let mut ctx = CallContext::new(&mut bindings);
         let misplaced = call_match.is_misplaced();
-        let in_caller = declaration.has_eval() && call_match.evaluates_in_caller(&mut ctx);
+        let eval_env = call_match.eval_env(&mut ctx);
+        let in_caller = eval_env == Some(CallEnv::Caller);
         let eval_lookups = in_caller && ctx.uses_imported_frame();
         let attach = call_match.attach(&mut ctx);
         let mut callee_imports = ctx.into_callee_imports();
@@ -317,11 +326,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let source = call_match.source(&mut ctx);
         let dynamic_source = declaration.has_source() && source.is_none();
         let assign = call_match.assign(&mut ctx);
-        let possible_write = match &assign {
-            None if declaration.has_assign() => call_match.assigned_name(&mut ctx),
-            _ => None,
-        };
-        let imported_frame = (source.is_some() || assign.is_some()) && ctx.uses_imported_frame();
+        // A named write is reported to sourcing files even without a binding,
+        // for example as a `<<-` target.
+        let named_write = assign.as_ref().is_some_and(|write| write.name.is_some());
+        let imported_frame = (source.is_some() || named_write) && ctx.uses_imported_frame();
         let target_imports = ctx.into_callee_imports();
         let target_lookups = imported_frame || !target_imports.is_empty();
         callee_imports.extend(target_imports);
@@ -355,10 +363,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let unknown_write = misplaced ||
             (declaration.has_eval() && !in_caller) ||
             dynamic_source ||
-            (declaration.has_assign() && assign.is_none());
+            (declaration.has_assign() &&
+                assign.as_ref().is_none_or(|write| write.binding.is_none()));
 
         let evaluated_expr = call_match.eval_expr().cloned().and_then(|expr| {
-            self.resolve_evaluated_expr(expr, in_caller && selection == EffectSelection::Settled)
+            self.resolve_evaluated_expr(
+                expr,
+                in_caller && selection == EffectSelection::Settled,
+                eval_env == Some(CallEnv::Unknown),
+            )
         });
         // `eval(expr, e)` only places code when it recovers the expression
         // to scan, as in `eval(quote(x <- 1), e)`.
@@ -377,7 +390,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 assign,
             },
             unknown_write,
-            possible_write,
             selection,
             target_lookups: target_lookups || argument_lookups || eval_placement,
         };
@@ -467,11 +479,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
     /// The expression an `Eval` call evaluates, when `argument`, the call's
     /// argument for it, is a directly nested call that returns it as syntax
-    /// (`eval(quote(x <- 1))`).
+    /// (`eval(quote(x <- 1))`). `unplaced` applies to an expression not
+    /// placed `in_caller` (see [`EvaluatedExpr::Possible`]).
     fn resolve_evaluated_expr(
         &mut self,
         argument: AnyRExpression,
         in_caller: bool,
+        unplaced: bool,
     ) -> Option<EvaluatedExpr> {
         let range = argument.syntax().text_trimmed_range();
         let Some((quoted, expr)) = self.directly_returned_expr(argument) else {
@@ -485,7 +499,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 argument: range,
             }
         } else {
-            EvaluatedExpr::Possible(frame_writes(&expr, &self.resolver))
+            EvaluatedExpr::Possible {
+                writes: frame_writes(&expr, &self.resolver),
+                unplaced,
+            }
         })
     }
 

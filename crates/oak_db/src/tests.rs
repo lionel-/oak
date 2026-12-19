@@ -19,6 +19,7 @@ mod file_sections;
 mod file_source_site;
 mod file_suppliers_at;
 mod file_visible_names;
+mod frame_bindings;
 mod function;
 mod fuzz;
 mod identifier;

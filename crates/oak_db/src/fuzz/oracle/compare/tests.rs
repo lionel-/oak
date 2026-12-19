@@ -9,6 +9,7 @@ use oak_semantic::fuzz::Program;
 use oak_semantic::fuzz::Stmt;
 use oak_semantic::value::Double;
 use oak_semantic::value::Value;
+use oak_semantic::ExportFact;
 
 use super::*;
 use crate::fuzz::build::binding;
@@ -1034,6 +1035,8 @@ fn test_compares_the_variable_and_its_uses_after_an_edit() {
 /// disagree drop `val_2`, and a `names()` write on `a.R`'s binding drops
 /// every value that reads it. The `base::c()` fold in `val_4` follows the
 /// constant as a vector, coerced to character when the constant is a string.
+/// `b.R` sources `a.R` globally, so every value that reads the constant
+/// requires `b.R`'s frame to be global.
 #[test]
 fn test_compares_export_values_across_value_edits() {
     let scenario = corpus::scenario("script_values_follow_a_constant_across_files");
@@ -1058,38 +1061,45 @@ fn test_compares_export_values_across_value_edits() {
         .collect();
     assert_eq!(observed, [
         &values(vec![
-            ("val_0", one()),
-            ("val_1", one()),
-            ("val_2", a()),
-            ("val_4", one_two()),
+            ("val_0", one(), true),
+            ("val_1", one(), true),
+            ("val_2", a(), false),
+            ("val_4", one_two(), true),
         ]),
-        &values(vec![("val_0", one())]),
+        &values(vec![("val_0", one(), false)]),
         &values(vec![
-            ("val_0", say()),
-            ("val_1", say()),
-            ("val_2", a()),
-            ("val_4", say_two()),
+            ("val_0", say(), true),
+            ("val_1", say(), true),
+            ("val_2", a(), false),
+            ("val_4", say_two(), true),
         ]),
         &values(vec![
-            ("val_0", say()),
-            ("val_1", say()),
-            ("val_4", say_two()),
+            ("val_0", say(), true),
+            ("val_1", say(), true),
+            ("val_4", say_two(), true),
         ]),
         &values(vec![]),
         &values(vec![]),
         &values(vec![
-            ("val_0", one()),
-            ("val_1", one()),
-            ("val_4", one_two()),
+            ("val_0", one(), true),
+            ("val_1", one(), true),
+            ("val_4", one_two(), true),
         ]),
     ]);
 }
 
-fn values(entries: Vec<(&str, Value)>) -> Observation {
+/// Each entry is a name, its constant and whether the constant requires a
+/// global frame.
+fn values(entries: Vec<(&str, Value, bool)>) -> Observation {
     Observation::Values(
         entries
             .into_iter()
-            .map(|(name, value)| (name.to_string(), value))
+            .map(|(name, value, requires_global_frame)| {
+                (
+                    name.to_string(),
+                    ExportFact::new(value, requires_global_frame),
+                )
+            })
             .collect(),
     )
 }

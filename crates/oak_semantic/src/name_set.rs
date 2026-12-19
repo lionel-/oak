@@ -52,6 +52,13 @@ impl NameSet {
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.names.iter().map(String::as_str)
     }
+
+    /// Yields the recorded names in no particular order. Check
+    /// [`Self::is_incomplete()`] before consuming the set if unnamed
+    /// targets matter.
+    pub fn into_names(self) -> impl Iterator<Item = String> {
+        self.names.into_iter()
+    }
 }
 
 impl<'a> FromIterator<&'a str> for NameSet {

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
@@ -226,10 +227,40 @@ pub struct Effects {
     pub attach: Option<String>,
     /// Source one or more paths into a frame.
     pub source: Option<SourceEffect>,
-    /// Bind one or more names in the current scope (`assign("x", value)`). A
-    /// vector so a multi-binding callee stays expressible; base `assign` and
-    /// `delayedAssign` resolve to one.
-    pub assign: Option<Vec<AssignBinding>>,
+    /// Write a name, as `assign("x", value)` does, in the current scope or
+    /// elsewhere.
+    pub assign: Option<AssignWrite>,
+}
+
+/// What an `Assign` call writes, resolved once (see `CallMatch::assign()`).
+/// The name, the binding the index may publish and the destination are
+/// separate facts: `assign(nm, v, envir = environment(), inherits = TRUE)`
+/// has a known name and a known starting frame, yet publishes no binding.
+#[derive(Debug, Clone)]
+pub struct AssignWrite {
+    /// The name by static evaluation, whatever frame receives it.
+    pub name: Option<String>,
+    /// The binding the index records in the caller's frame, if the
+    /// destination justifies one.
+    pub binding: Option<AssignBinding>,
+    pub target: AssignTarget,
+}
+
+/// Where an `Assign` call may bind its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignTarget {
+    /// The caller's frame.
+    Caller,
+    /// The global environment, selected by the call. At file scope this is
+    /// also the caller's frame.
+    Global,
+    /// The first frame from the caller outward that binds the name, or the
+    /// global environment, as with `inherits = TRUE`.
+    Enclosing,
+    /// An environment the scan can't identify, including one another
+    /// argument may rebind before R reads it, or a search with `inherits`
+    /// from such an environment.
+    Unknown,
 }
 
 /// A recognized attach can lack a static target, which blocks absence checks.
@@ -251,12 +282,18 @@ pub enum AttachTarget {
 /// - `value_expr` is the expression whose value is bound, if written. A
 ///   read-write operator such as `%<>%` computes the value implicitly.
 /// - `target` tells the walk whether the bound name is also read here.
+/// - `inherits` means R may write outside the caller's frame
+///   ([`AssignTarget::Enclosing`]). For example, `assign(nm, v, inherits =
+///   TRUE)` searches from the caller outward for the first frame that binds
+///   the name and falls back to the global environment. The index still
+///   records the binding at the call.
 #[derive(Debug, Clone)]
 pub struct AssignBinding {
     pub name: String,
     pub name_expr: RangedAstPtr<AnyRExpression>,
     pub value_expr: Option<AstPtr<AnyRExpression>>,
     pub target: TargetAccess,
+    pub inherits: bool,
 }
 
 /// The source of a callee resolution, including lookups with no known
@@ -625,7 +662,10 @@ pub trait ScopeContext {
 
     /// Only the scan holds frame identities. Readers see a destination and
     /// the lookups that selected it.
-    fn environment(&self, _name: &str) -> Option<(SelectedEnv, &Lookups)> {
+    ///
+    /// The scan borrows the lookups from a single binding or returns an
+    /// owned set when the read joins bindings from several frames.
+    fn environment(&self, _name: &str) -> Option<(SelectedEnv, Cow<'_, Lookups>)> {
         None
     }
 
@@ -640,7 +680,7 @@ pub trait ScopeContext {
     ///
     /// Return `None` if the name is not bound on every path or the current
     /// region forbids reading values.
-    fn static_value(&self, name: &str) -> Option<Result<&StaticValue, &Lookups>>;
+    fn static_value(&self, name: &str) -> Option<Result<Cow<'_, StaticValue>, Cow<'_, Lookups>>>;
 
     /// Records a successful identifier read through [`Self::static_value()`].
     /// The scan records these values so that tests outside it can check that

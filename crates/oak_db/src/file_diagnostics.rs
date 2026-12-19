@@ -234,9 +234,10 @@ impl<'db> CalleePoint<'db> {
                 // No use means no enclosing snapshots to rule out a local mask.
                 return None;
             }
+            // A lazy body reads the file's own final callee kind.
             shared = FrameCoverage::default().advance(
                 index.export_is_bound(name),
-                index.export_callee(name).skips(kind),
+                index.export_callee(name).indexed().skips(kind),
             );
         }
         let call = match dependency.usage() {
@@ -323,11 +324,13 @@ impl<'db> CalleePoint<'db> {
                 *coverage = coverage.combine(self.shared);
                 return;
             },
+            // This layer reads the file's own index, not the result of
+            // sourcing it into a different frame.
             ImportLayer::File(file) => {
-                let Some(binding) = file.exports(db).callee(name) else {
+                let Some((definite, binding)) = file.exports(db).callee(name) else {
                     return;
                 };
-                binding
+                (definite, *binding.indexed())
             },
             ImportLayer::SourcingFile(view) => {
                 let Some(binding) = view.callee(db, name) else {

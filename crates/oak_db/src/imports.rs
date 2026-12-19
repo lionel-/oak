@@ -28,6 +28,7 @@ use crate::file_imports::ImportLayer;
 use crate::file_imports::OwnAttaches;
 use crate::file_imports::ResolutionLayer;
 use crate::file_imports::SourceCallView;
+use crate::load_context::file_frame_is_global;
 use crate::package_resolve::DeclaredBinding;
 use crate::recovery::record;
 use crate::recovery::Recovery;
@@ -115,8 +116,8 @@ impl<'db> SalsaImportsResolver<'db> {
             callees: summary
                 .names_with_boundness()
                 .filter_map(|(name, _)| {
-                    let (_, kind) = summary.callee(name)?;
-                    (kind != CalleeKind::Unknown).then(|| (name.to_string(), kind))
+                    let (_, callee) = summary.callee(name)?;
+                    (*callee.indexed() != CalleeKind::Unknown).then(|| (name.to_string(), callee))
                 })
                 .collect(),
         }
@@ -394,6 +395,10 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
     fn declarations(&self) -> &DeclarationTable {
         self.declarations
     }
+
+    fn file_frame_is_global(&self) -> bool {
+        file_frame_is_global(self.db.as_source_db(), self.file)
+    }
 }
 
 impl<'db> SalsaImportsResolver<'db> {
@@ -498,9 +503,11 @@ impl<'db> SalsaImportsResolver<'db> {
                     frame = own;
                     continue;
                 }
+                // Load order uses each member's callee kind as indexed.
                 let Some((definite, binding)) = self.db.exports(file).callee(name) else {
                     continue;
                 };
+                let binding = *binding.indexed();
                 competing |= binding.competes(kind);
                 frame = frame.advance(definite, binding.skips(kind));
             }

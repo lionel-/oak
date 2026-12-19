@@ -116,6 +116,10 @@ fn lazy_reads_after_source() {
         (bound, "x <<- 3; source('h.R'); f()", "", "1"),
         (bound, "local(x <<- 3); source('h.R'); f()", "", "1"),
         (bound, "source('h.R'); @x <- 5; f(); source('h.R'); f()", "", "1 | 5"),
+        // Even inside `local()`, a global `source()` runs `h.R` in the
+        // script's frame, so `f()` can see later writes to `x`.
+        (bound, "source('h.R'); @x <- 2; f(); @x <- 3", "", "1 | 2 | 3"),
+        (bound, "local(source('h.R')); @x <- 2; f(); @x <- 3", "", "1 | 2 | 3"),
         (
             bound,
             "targets::tar_source('h.R'); @x <- 'during'; f(); @x <- 2",
@@ -141,6 +145,12 @@ fn lazy_reads_after_source() {
         (
             bound,
             "for (i in 1:2) { source('h.R'); x <- 3; f() }\n@x <- 2\n",
+            "",
+            "1 | 2",
+        ),
+        (
+            bound,
+            "for (i in 1:2) { local(source('h.R')); x <- 3; f() }\n@x <- 2\n",
             "",
             "1 | 2",
         ),
@@ -396,17 +406,23 @@ fn test_function_body_local_source_call_is_not_a_caller() {
     );
 }
 
-/// Known limit: a `source()` call in a top-level `local()` block evaluates
-/// `defs.R` in the global environment at load time, so at run time the read
-/// sees `main.R`'s later write. The block gives the call its own scope, so
-/// `main.R` is not a top-level caller and the answer stays `defs.R`'s own
-/// definition.
+/// Without `local = TRUE`, `source()` runs `defs.R` in the global
+/// environment even inside `local()`. The function it defines can see
+/// `main.R`'s later write, as in [`test_caller_rebinding_after_the_call()`].
 #[test]
-fn test_top_level_local_block_source_call_is_not_a_caller() {
+fn test_top_level_local_block_source_call_is_a_caller() {
     let main = format!("local({{\n  source(\"defs.R\")\n}})\n{AFTER}");
     assert_eq!(
         readers(&[("defs.R", DEFS), ("main.R", &main)], 0),
-        own_definition()
+        Readers {
+            goto: strings(&["defs.R:1", "main.R:4"]),
+            paths: strings(&[
+                "own: defs.R:1 (definite)",
+                "from main.R: main.R:4 (possible), defs.R:1 (definite)"
+            ]),
+            help: (None, String::from("UserCode")),
+            ty: Some(String::from("1L | \"after\"")),
+        }
     );
 }
 

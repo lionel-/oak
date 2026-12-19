@@ -28,6 +28,7 @@ use oak_semantic::semantic_index::UseId;
 use oak_semantic::stubs::bundled_declarations;
 use oak_semantic::value::Double;
 use oak_semantic::value::Value;
+use oak_semantic::ExportFact;
 
 use crate::common::build_with;
 use crate::common::index_with_attached;
@@ -475,12 +476,20 @@ fn test_value_forms_reach_the_value_scan() {
         .render()
         .text,
     );
-    let mut values: Vec<(&String, &Value)> = index.export_values().iter().collect();
+    let mut values: Vec<(&String, &ExportFact<Value>)> = index.export_values().iter().collect();
     values.sort_by_key(|(name, _)| *name);
-    let string = || Value::Character(vec![Some("say \"hi\" \\".to_string())]);
+    let string = || {
+        ExportFact::new(
+            Value::Character(vec![Some("say \"hi\" \\".to_string())]),
+            false,
+        )
+    };
     assert_eq!(values, [
         (&"val_1".to_string(), &string()),
-        (&"val_2".to_string(), &Value::Logical(vec![Some(true)])),
+        (
+            &"val_2".to_string(),
+            &ExportFact::new(Value::Logical(vec![Some(true)]), false)
+        ),
         (&"val_4".to_string(), &string()),
     ]);
 }
@@ -500,10 +509,10 @@ fn test_qualified_fold_renders_and_reaches_the_value_scan() {
     assert_eq!(rendered.last_identifier, rendered.text.find("c(1"));
 
     let index = index_with_base(&rendered.text);
-    let values: Vec<(&String, &Value)> = index.export_values().iter().collect();
+    let values: Vec<(&String, &ExportFact<Value>)> = index.export_values().iter().collect();
     assert_eq!(values, [(
         &"val_0".to_string(),
-        &Value::Double(vec![Some(Double::new(1.0)), None])
+        &ExportFact::new(Value::Double(vec![Some(Double::new(1.0)), None]), false)
     )]);
 }
 

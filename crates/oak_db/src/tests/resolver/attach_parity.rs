@@ -1345,6 +1345,18 @@ fn test_conditional_attach_parity() {
             .preceded_by("lapply <- 1; f <- function(x) x; ")
             .known_gap(KnownGap::LazySeedCallee),
     ]);
+    // `set.R` binds `p` only inside `local()`, so every enclosing scope
+    // still sources `a.R`.
+    rows.push(row(
+        "",
+        "p <- 'a.R'; local(source('set.R', local = TRUE)); source(p)",
+        [Answer {
+            paths: &["set.R", "a.R"],
+            reads: &[("p", Bound)],
+            ..none
+        }; 3],
+        &[],
+    ));
     for case in rows {
         case.check();
     }
@@ -1471,6 +1483,7 @@ impl<'a> Case<'a> {
                     ("rlang.R", "library(rlang)"),
                     ("shiny.R", "library(shiny)"),
                     ("mask.R", "library(mask)"),
+                    ("set.R", "p <- 'b.R'"),
                 ];
                 let loader_index = scripts.len();
                 if let Some(loader) = loader {

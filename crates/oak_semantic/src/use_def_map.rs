@@ -585,6 +585,9 @@ pub(crate) struct UseDefMapBuilder {
     /// bindings, but not the eager `symbol_states` or `bindings_by_use`.
     lazy_defs: FxHashMap<SymbolId, SmallVec<[DefinitionId; 2]>>,
     enclosing_snapshots: IndexVec<EnclosingSnapshotId, Bindings>,
+    /// The symbol each enclosing snapshot was taken for, so that loop repair
+    /// can extend the snapshots taken in a loop body.
+    snapshot_symbols: IndexVec<EnclosingSnapshotId, SymbolId>,
     // Lazy snapshots (e.g. `reactive()`), notified of every definition of a
     // symbol so they fold in the whole union. Eager snapshots (e.g. `local()`)
     // are point-in-time and subscribe to nothing.
@@ -603,6 +606,7 @@ impl UseDefMapBuilder {
             later: LaterWrites::default(),
             lazy_defs: FxHashMap::default(),
             enclosing_snapshots: IndexVec::new(),
+            snapshot_symbols: IndexVec::new(),
             lazy_watchers: FxHashMap::default(),
         }
     }
@@ -675,24 +679,42 @@ impl UseDefMapBuilder {
             .unwrap_or(&self.symbol_states[symbol])
     }
 
+    /// Only uses, source calls and snapshots recorded from this point on
+    /// can see definitions carried over from a previous iteration.
+    pub(crate) fn enter_loop(&self, first_use: UseId) -> LoopEntry {
+        LoopEntry {
+            state: self.snapshot(),
+            first_use,
+            first_source_call: self.source_calls.next_id(),
+            first_snapshot: self.enclosing_snapshots.next_id(),
+        }
+    }
+
     /// After visiting a loop body, retroactively patch uses so that
     /// definitions from the bottom of the body reach uses at the top
     /// (simulating a previous iteration).
     ///
     /// Compare entry with the joined back edges, not with the last syntax
     /// visited: `break` and dead writes never supply another iteration.
-    /// `first_use` includes a repeated `while` condition but not a `for`
-    /// sequence. Calls at or after `first_source_call` receive the same repair.
-    /// Also carry new definitions to exits that still see entry.
+    /// The repeated part includes a `while` condition but not a `for` sequence.
+    ///
+    /// A read in an eager block uses a snapshot of this scope, so updating
+    /// direct uses alone would miss it. Carry definitions to snapshots,
+    /// source calls and loop exits only where the binding still depends on
+    /// the loop entry.
     pub(crate) fn finish_loop_defs(
         &mut self,
-        pre_loop: &FlowSnapshot,
+        entry: &LoopEntry,
         header: &FlowSnapshot,
         mut exit: Option<&mut FlowSnapshot>,
-        first_use: UseId,
-        first_source_call: SourceRank,
         uses: &IndexVec<UseId, Use>,
     ) {
+        let LoopEntry {
+            state: pre_loop,
+            first_use,
+            first_source_call,
+            first_snapshot,
+        } = entry;
         for i in 0..header.symbol_states.len() {
             let symbol_id = SymbolId::new(i);
 
@@ -751,6 +773,17 @@ impl UseDefMapBuilder {
             for j in first_source_call.index()..self.source_calls.len() {
                 let call = &mut self.source_calls[SourceRank::new(j)];
                 call.add_carried(symbol_id, &new_defs, depends_on_entry);
+            }
+
+            for j in first_snapshot.index()..self.enclosing_snapshots.len() {
+                let snapshot_id = EnclosingSnapshotId::new(j);
+                let at_snapshot = &mut self.enclosing_snapshots[snapshot_id];
+                if self.snapshot_symbols[snapshot_id] == symbol_id && depends_on_entry(at_snapshot)
+                {
+                    for &def_id in &new_defs {
+                        at_snapshot.add_definition(def_id);
+                    }
+                }
             }
         }
     }
@@ -829,10 +862,6 @@ impl UseDefMapBuilder {
         self.later.last = Some(rank);
     }
 
-    pub(crate) fn next_source_call(&self) -> SourceRank {
-        self.source_calls.next_id()
-    }
-
     /// Call after the walk so the stored bindings include all loop repairs.
     pub(crate) fn take_source_calls(&mut self) -> SourceCallBindings {
         let mut calls = SourceCallBindings::from_calls(
@@ -887,6 +916,7 @@ impl UseDefMapBuilder {
             }
         }
         let id = self.enclosing_snapshots.push(bindings);
+        self.snapshot_symbols.push(symbol_id);
         self.lazy_watchers.entry(symbol_id).or_default().push(id);
         id
     }
@@ -896,7 +926,10 @@ impl UseDefMapBuilder {
     /// snapshot excludes later definitions in the enclosing scope.
     ///
     /// Unlike [`register_lazy_snapshot`](Self::register_lazy_snapshot), this
-    /// takes no watcher. The clone is the whole answer. Each use in the eager
+    /// takes no watcher. Later definitions in the same pass don't join the
+    /// clone. Only loop repair adds to it: [`Self::finish_loop_defs()`]
+    /// carries definitions from the end of a loop body into snapshots taken
+    /// since loop entry, as a previous iteration would. Each use in the eager
     /// body registers its own snapshot, so it captures the enclosing state at
     /// that exact point in the flow. A `<<-` inside the body is already live in
     /// `symbol_states` by the time a later use clones, so that use sees it while
@@ -923,6 +956,7 @@ impl UseDefMapBuilder {
     /// ```
     pub(crate) fn register_eager_snapshot(&mut self, symbol_id: SymbolId) -> EnclosingSnapshotId {
         let bindings = self.local_bindings(symbol_id).clone();
+        self.snapshot_symbols.push(symbol_id);
         self.enclosing_snapshots.push(bindings)
     }
 
@@ -963,6 +997,16 @@ impl UseDefMapBuilder {
             enclosing_snapshots: self.enclosing_snapshots,
         }
     }
+}
+
+/// The state of one scope's builder where a loop body starts, for
+/// [`UseDefMapBuilder::finish_loop_defs()`].
+#[derive(Debug)]
+pub(crate) struct LoopEntry {
+    state: FlowSnapshot,
+    first_use: UseId,
+    first_source_call: SourceRank,
+    first_snapshot: EnclosingSnapshotId,
 }
 
 /// A snapshot of all symbol states at a particular point in control flow.

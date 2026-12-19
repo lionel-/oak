@@ -13,6 +13,7 @@
 //! [`SalsaImportsResolver`]: crate::imports::SalsaImportsResolver
 
 use oak_semantic::value::Value;
+use oak_semantic::ExportFact;
 use oak_semantic::ExportWrites;
 use rustc_hash::FxHashMap;
 
@@ -50,7 +51,7 @@ impl<'db> ResolverDb<'db> {
 
     /// The constants the exports hold when `file` ends (see
     /// [`File::export_values()`]).
-    pub(crate) fn export_values(self, file: File) -> &'db FxHashMap<String, Value> {
+    pub(crate) fn export_values(self, file: File) -> &'db FxHashMap<String, ExportFact<Value>> {
         file.export_values(self.db)
     }
 

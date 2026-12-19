@@ -21,6 +21,7 @@ use smallvec::SmallVec;
 use url::Url;
 
 use crate::effects::FrameReads;
+use crate::resolver::ExportFact;
 use crate::resolver::ExportWrites;
 use crate::use_def_map::Bindings;
 use crate::use_def_map::SourceCallBindings;
@@ -130,8 +131,8 @@ pub struct SemanticIndex {
     // What a file sourcing this one learns besides the exported names. See
     // `export_writes()` and `export_values()`.
     export_writes: ExportWrites,
-    export_values: FxHashMap<String, Value>,
-    export_callees: FxHashMap<String, CalleeKind>,
+    export_values: FxHashMap<String, ExportFact<Value>>,
+    export_callees: FxHashMap<String, ExportFact<CalleeKind>>,
     independent_skips: FxHashMap<(ScopeId, DefinitionId), CalleeKind>,
 
     source_calls: SourceCallBindings,
@@ -161,8 +162,8 @@ impl SemanticIndex {
         diagnostics: Vec<SemanticDiagnostic>,
         final_bindings: IndexVec<SymbolId, Bindings>,
         export_writes: ExportWrites,
-        export_values: FxHashMap<String, Value>,
-        export_callees: FxHashMap<String, CalleeKind>,
+        export_values: FxHashMap<String, ExportFact<Value>>,
+        export_callees: FxHashMap<String, ExportFact<CalleeKind>>,
         independent_skips: FxHashMap<(ScopeId, DefinitionId), CalleeKind>,
         source_calls: SourceCallBindings,
     ) -> Self {
@@ -378,15 +379,19 @@ impl SemanticIndex {
     /// ([`ExportWrites::has_dynamic_exports()`]). A `<<-` target or vetoed
     /// name also has no constant, since a closure or a forced promise may
     /// reassign it after the file ends.
-    pub fn export_values(&self) -> &FxHashMap<String, Value> {
+    ///
+    /// A constant may hold only when the file's frame is global (see
+    /// [`ExportFact::requires_global_frame`]).
+    pub fn export_values(&self) -> &FxHashMap<String, ExportFact<Value>> {
         &self.export_values
     }
 
     /// What `name` can supply as a callee at the end of the file. If the
     /// value depends on a lookup that the sourcing file can change, the kind
     /// is [`CalleeKind::Unknown`], so a bare call in the sourcing file does
-    /// not skip the binding.
-    pub fn export_callee(&self, name: &str) -> CalleeKind {
+    /// not skip the binding. As for [`Self::export_values()`], the kind may
+    /// hold only when the file's frame is global.
+    pub fn export_callee(&self, name: &str) -> ExportFact<CalleeKind> {
         self.export_callees.get(name).copied().unwrap_or_default()
     }
 
@@ -1663,8 +1668,10 @@ pub enum SemanticCallKind {
         region: AttachRegion,
     },
     /// `source("path")`: injects the sourced file's top-level
-    /// bindings into the current scope. Local-scope semantics, not
-    /// search-path semantics.
+    /// bindings into the scope that owns them, [`SemanticCall::scope()`].
+    /// That is the calling scope, or the file scope for a global
+    /// `source()` in an eager block of a standalone script. Local-scope
+    /// semantics, not search-path semantics.
     ///
     /// `resolved` is the canonical URL the resolver mapped `path` to,
     /// or `None` if no resolver was provided or the resolver couldn't

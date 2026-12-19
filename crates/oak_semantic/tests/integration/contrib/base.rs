@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ops::Range;
 
 use aether_parser::parse;
@@ -44,10 +45,12 @@ use oak_semantic::stubs;
 use oak_semantic::stubs::bundled_declarations;
 use oak_semantic::value::Double;
 use oak_semantic::value::Value;
+use oak_semantic::ExportFact;
 use oak_semantic::ExportWrites;
 use oak_semantic::ImportsResolver;
 use oak_semantic::NoopImportsResolver;
 use oak_semantic::SourceResolution;
+use oak_semantic::WriteKinds;
 use url::Url;
 
 use crate::common::index;
@@ -1604,9 +1607,9 @@ fn test_value_constants_computed_through_imports_are_not_exported() {
     // no dependencies.
     let source = "p <- c(\"a.R\")\nq <- p\nr <- \"a.R\"\n";
     let index = index_with_base(source);
-    assert_eq!(index.export_values().get("p"), None);
-    assert_eq!(index.export_values().get("q"), None);
-    assert_eq!(index.export_values().get("r"), Some(&path_value("a.R")));
+    assert_eq!(export_value(&index, "p"), None);
+    assert_eq!(export_value(&index, "q"), None);
+    assert_eq!(export_value(&index, "r"), Some(&path_value("a.R")));
     assert_eq!(callee_dependencies(&index, source), []);
 }
 
@@ -1707,7 +1710,7 @@ fn test_value_evalq_body_continues_frame() {
     );
     assert_eq!(
         sourced_paths("p <- \"a.R\"\nlocal(p <- \"b.R\")\nsource(p)\n"),
-        Vec::<String>::new()
+        ["a.R"]
     );
 }
 
@@ -1888,15 +1891,15 @@ fn test_value_unknown_bquote_splice_may_write() {
 
 #[test]
 fn test_value_local_writes_end_outer_value() {
-    // Conservatively invalidate all possible writes when leaving `local()`,
-    // even plain assignments that R keeps local or writes on only one branch.
+    // Plain assignments in a `local()` body write its own frame, which ends
+    // with it, so the outer value survives.
     assert_eq!(
         sourced_paths("p <- \"a.R\"\nlocal(p <- \"b.R\")\nsource(p)\n"),
-        Vec::<String>::new()
+        ["a.R"]
     );
     assert_eq!(
         sourced_paths("p <- \"a.R\"\nlocal(if (k) p <- \"b.R\")\nsource(p)\n"),
-        Vec::<String>::new()
+        ["a.R"]
     );
     // `assign(inherits = TRUE)` writes the outer `p`.
     assert_eq!(
@@ -1918,25 +1921,30 @@ fn sourced_paths_with_set(
     recorded_source_paths(&build_with(source, resolver))
 }
 
+fn writes_of(kinds: WriteKinds, targets: NameSet) -> ExportWrites {
+    let mut writes = ExportWrites::default();
+    writes.add_targets(kinds, targets);
+    writes
+}
+
 fn modifying(names: &[&str]) -> ExportWrites {
-    ExportWrites {
-        non_exported_targets: names.iter().copied().collect(),
-        ..ExportWrites::default()
-    }
+    writes_of(WriteKinds::NON_EXPORTED, names.iter().copied().collect())
 }
 
 fn super_assigning(names: &[&str]) -> ExportWrites {
-    ExportWrites {
-        super_targets: names.iter().copied().collect(),
-        ..ExportWrites::default()
-    }
+    writes_of(WriteKinds::SUPER, names.iter().copied().collect())
 }
 
 fn vetoing(names: &[&str]) -> ExportWrites {
-    ExportWrites {
-        lazy_targets: names.iter().copied().collect(),
-        ..ExportWrites::default()
-    }
+    writes_of(WriteKinds::LAZY, names.iter().copied().collect())
+}
+
+/// The constant `index` exports for `name`, which these tests expect not to
+/// require a global frame.
+fn export_value<'index>(index: &'index SemanticIndex, name: &str) -> Option<&'index Value> {
+    let constant = index.export_values().get(name)?;
+    assert!(!constant.requires_global_frame);
+    Some(constant.indexed())
 }
 
 fn path_value(path: &str) -> Value {
@@ -1970,7 +1978,12 @@ fn double_value(elements: &[Option<f64>]) -> Value {
 }
 
 fn modified_names(index: &SemanticIndex) -> Vec<&str> {
-    let mut names: Vec<&str> = index.export_writes().non_exported_targets.names().collect();
+    let mut names: Vec<&str> = index
+        .export_writes()
+        .targets()
+        .filter(|(_, kinds)| kinds.contains(WriteKinds::NON_EXPORTED))
+        .map(|(name, _)| name)
+        .collect();
     names.sort();
     names
 }
@@ -1990,91 +2003,77 @@ chr <- base::c(1L, \"a\")
 inexact <- base::c(0.1, \"a\")
 ";
     let index = index_with_base(source);
-    let values = index.export_values();
-    assert_eq!(values.get("na"), Some(&logical_value(&[None])));
+    let value = |name: &str| export_value(&index, name);
+    assert_eq!(value("na"), Some(&logical_value(&[None])));
+    assert_eq!(value("na_chr"), Some(&character_value(&[Some("a"), None])));
+    assert_eq!(value("int"), Some(&integer_value(&[Some(1)])));
+    assert_eq!(value("dbl"), Some(&double_value(&[Some(1.0), Some(2.0)])));
+    assert_eq!(value("neg"), Some(&double_value(&[Some(-1.0)])));
+    assert_eq!(value("coerced"), Some(&integer_value(&[Some(1), Some(2)])));
     assert_eq!(
-        values.get("na_chr"),
-        Some(&character_value(&[Some("a"), None]))
-    );
-    assert_eq!(values.get("int"), Some(&integer_value(&[Some(1)])));
-    assert_eq!(
-        values.get("dbl"),
-        Some(&double_value(&[Some(1.0), Some(2.0)]))
-    );
-    assert_eq!(values.get("neg"), Some(&double_value(&[Some(-1.0)])));
-    assert_eq!(
-        values.get("coerced"),
-        Some(&integer_value(&[Some(1), Some(2)]))
-    );
-    assert_eq!(
-        values.get("chr"),
+        value("chr"),
         Some(&character_value(&[Some("1"), Some("a")]))
     );
-    assert_eq!(values.get("inexact"), None);
+    assert_eq!(value("inexact"), None);
 }
 
 #[test]
 fn test_sourced_report_constants() {
     let index = index_with_base("data_file <- \"x.R\"\nlocal <- TRUE\nnothing <- NULL\n");
+    assert_eq!(export_value(&index, "data_file"), Some(&path_value("x.R")));
     assert_eq!(
-        index.export_values().get("data_file"),
-        Some(&path_value("x.R"))
-    );
-    assert_eq!(
-        index.export_values().get("local"),
+        export_value(&index, "local"),
         Some(&logical_value(&[Some(true)]))
     );
-    assert_eq!(index.export_values().get("nothing"), Some(&Value::Null));
+    assert_eq!(export_value(&index, "nothing"), Some(&Value::Null));
     assert!(!index.export_writes().has_dynamic_exports());
 
     let index = index_with_base("if (k) data_file <- \"x.R\"\n");
-    assert_eq!(index.export_values().get("data_file"), None);
+    assert_eq!(export_value(&index, "data_file"), None);
     // Bound on every path with different values.
     let index = index_with_base("if (k) data_file <- \"x.R\" else data_file <- \"y.R\"\n");
-    assert_eq!(index.export_values().get("data_file"), None);
+    assert_eq!(export_value(&index, "data_file"), None);
     // Bound on every path with the same value.
     let index = index_with_base("if (k) data_file <- \"x.R\" else data_file <- \"x.R\"\n");
-    assert_eq!(
-        index.export_values().get("data_file"),
-        Some(&path_value("x.R"))
-    );
+    assert_eq!(export_value(&index, "data_file"), Some(&path_value("x.R")));
     // Rebound without a constant.
     let index = index_with_base("data_file <- \"x.R\"\ndata_file <- read()\n");
-    assert_eq!(index.export_values().get("data_file"), None);
+    assert_eq!(export_value(&index, "data_file"), None);
     // A function-local binding isn't exported.
     let index = index_with_base("f <- function() data_file <- \"x.R\"\n");
-    assert_eq!(index.export_values().get("data_file"), None);
+    assert_eq!(export_value(&index, "data_file"), None);
 }
 
 #[test]
 fn test_sourced_report_super_assignment_targets() {
     // A closure may reassign `data_file` after the file ends.
     let index = index_with_base("data_file <- \"x.R\"\nset <- function() data_file <<- \"y.R\"\n");
-    assert_eq!(index.export_values().get("data_file"), None);
+    assert_eq!(export_value(&index, "data_file"), None);
     assert!(index
         .export_writes()
-        .super_targets
-        .has_named_target("data_file"));
-    assert!(!index.export_writes().super_targets.has_named_target("set"));
+        .kinds("data_file")
+        .contains(WriteKinds::SUPER));
+    assert!(!index
+        .export_writes()
+        .kinds("set")
+        .contains(WriteKinds::SUPER));
     assert!(!index.export_writes().has_dynamic_exports());
 
     // A target the scan can't decode may be any name.
     let index = index_with_base("data_file <- \"x.R\"\nset <- function() `\\x70` <<- 1\n");
     assert!(index.export_writes().has_dynamic_exports());
-    assert_eq!(
-        index.export_values().get("data_file"),
-        Some(&path_value("x.R"))
-    );
+    assert_eq!(export_value(&index, "data_file"), Some(&path_value("x.R")));
 }
 
 #[test]
 fn test_sourced_report_modified_names() {
     // Replacement writes export names even when their values are unknown.
-    // Only `tmp`, inside `local()`, is written without being exported.
+    // `tmp` stays in the frame of the `local()` body, so the file writes no
+    // name without exporting it.
     let index = index_with_base("p[1] <- \"b.R\"\nlocal({\n  tmp <- 1\n})\nx <- 1\n");
-    assert_eq!(modified_names(&index), ["tmp"]);
+    assert_eq!(modified_names(&index), Vec::<&str>::new());
     assert_eq!(index.export("p").count(), 1);
-    assert_eq!(index.export_values().get("p"), None);
+    assert_eq!(export_value(&index, "p"), None);
     assert!(!index.export_writes().has_dynamic_exports());
 }
 
@@ -2084,10 +2083,7 @@ fn test_sourced_report_dynamic_exports() {
     // invalidate any known export.
     let index = index_with_base("data_file <- \"x.R\"\nassign(nm, f)\n");
     assert!(index.export_writes().has_dynamic_exports());
-    assert_eq!(
-        index.export_values().get("data_file"),
-        Some(&path_value("x.R"))
-    );
+    assert_eq!(export_value(&index, "data_file"), Some(&path_value("x.R")));
 
     // An unresolved `source()` may also bind any name.
     let index = index_with_base("data_file <- \"x.R\"\nsource(which_file)\n");
@@ -2100,10 +2096,7 @@ fn test_sourced_report_dynamic_exports() {
     // A function body's unknown write runs in its own frame.
     let index = index_with_base("data_file <- \"x.R\"\nf <- function() assign(nm, 1)\n");
     assert!(!index.export_writes().has_dynamic_exports());
-    assert_eq!(
-        index.export_values().get("data_file"),
-        Some(&path_value("x.R"))
-    );
+    assert_eq!(export_value(&index, "data_file"), Some(&path_value("x.R")));
 }
 
 #[test]
@@ -2112,21 +2105,22 @@ fn test_sourced_report_includes_sourced_files() {
     let resolver = TestImportsResolver::with_base().with_source_report(
         "set.R",
         &["data_file"],
-        ExportWrites {
-            non_exported_targets: ["p"].into_iter().collect(),
-            super_targets: ["q"].into_iter().collect(),
-            lazy_targets: NameSet::default(),
+        {
+            let mut writes = modifying(&["p"]);
+            writes.add_targets(WriteKinds::SUPER, ["q"].into_iter().collect());
+            writes
         },
         &[("data_file", path_value("x.R"))],
     );
     let index = build_with("source(\"set.R\")\n", resolver);
     assert_eq!(modified_names(&index), ["p", "q"]);
-    assert!(index.export_writes().super_targets.has_named_target("q"));
-    assert!(!index.export_writes().super_targets.has_named_target("p"));
-    // The sourced constant is this file's constant.
+    assert!(index.export_writes().kinds("q").contains(WriteKinds::SUPER));
+    assert!(!index.export_writes().kinds("p").contains(WriteKinds::SUPER));
+    // `source()` writes `data_file` globally, so this file can re-export
+    // the constant only with a global frame requirement.
     assert_eq!(
         index.export_values().get("data_file"),
-        Some(&path_value("x.R"))
+        Some(&ExportFact::new(path_value("x.R"), true))
     );
 
     // A file sourced from a function body adds its `<<-` targets too.
@@ -2137,7 +2131,7 @@ fn test_sourced_report_includes_sourced_files() {
         &[],
     );
     let index = build_with("f <- function() source(\"set.R\")\n", resolver);
-    assert!(index.export_writes().super_targets.has_named_target("q"));
+    assert!(index.export_writes().kinds("q").contains(WriteKinds::SUPER));
     assert_eq!(modified_names(&index), Vec::<&str>::new());
 
     // A sourced file with dynamic exports makes this file's exports dynamic.
@@ -2149,10 +2143,132 @@ fn test_sourced_report_includes_sourced_files() {
     );
     let index = build_with("data_file <- \"x.R\"\nsource(\"set.R\")\n", resolver);
     assert!(index.export_writes().has_dynamic_exports());
-    assert_eq!(
-        index.export_values().get("data_file"),
-        Some(&path_value("x.R"))
+    assert_eq!(export_value(&index, "data_file"), Some(&path_value("x.R")));
+}
+
+fn global_names(index: &SemanticIndex) -> Vec<&str> {
+    let mut names: Vec<&str> = index
+        .export_writes()
+        .targets()
+        .filter(|(_, kinds)| kinds.contains(WriteKinds::GLOBAL))
+        .map(|(name, _)| name)
+        .collect();
+    names.sort();
+    names
+}
+
+fn global_resolver() -> TestImportsResolver {
+    let mut writes = modifying(&["p"]);
+    writes.add_targets(WriteKinds::GLOBAL, ["g"].into_iter().collect());
+    TestImportsResolver::with_base().with_source_report("set.R", &["data_file"], writes, &[])
+}
+
+#[test]
+fn test_sourced_report_global_writes_from_calls_that_select_it() {
+    // Unlike `x <- 1`, these calls target the global environment even if
+    // the file runs in a private frame. Qualifying `base::globalenv()`
+    // keeps the destination independent of imports.
+    let index = build_with(
+        "x <- 1\nsource(\"set.R\")\nassign(\"q\", 1, envir = base::globalenv())\nlocal(assign(\"r\", 1, envir = base::globalenv()))\n",
+        global_resolver(),
     );
+    assert_eq!(global_names(&index), ["data_file", "g", "p", "q", "r"]);
+    assert!(!index
+        .export_writes()
+        .incomplete()
+        .contains(WriteKinds::GLOBAL));
+
+    // `data_file` has a new export value but still counts as a global write.
+    let index = build_with(
+        "source(\"set.R\")\ndata_file <- \"x.R\"\n",
+        global_resolver(),
+    );
+    assert_eq!(global_names(&index), ["data_file", "g", "p"]);
+    assert_eq!(export_value(&index, "data_file"), Some(&path_value("x.R")));
+
+    // Defining `f` doesn't run the calls in its body.
+    let index = build_with(
+        "f <- function() {\n  source(\"set.R\")\n  assign(\"q\", 1, envir = globalenv())\n}\n",
+        global_resolver(),
+    );
+    assert_eq!(global_names(&index), Vec::<&str>::new());
+}
+
+#[test]
+fn test_sourced_report_forwards_global_writes_of_local_sources() {
+    // Sourcing into the caller's frame forwards only the names the sourced
+    // file itself writes to the global environment.
+    for source in [
+        "source(\"set.R\", local = TRUE)\n",
+        "local(source(\"set.R\", local = TRUE))\n",
+    ] {
+        let index = build_with(source, global_resolver());
+        assert_eq!(global_names(&index), ["g"]);
+    }
+}
+
+#[test]
+fn test_sourced_report_global_writes_are_incomplete_independently() {
+    // A global write the scan can't name leaves the named ones in place.
+    let index = build_with(
+        "assign(\"q\", 1, envir = globalenv())\nassign(nm, 1, envir = globalenv())\n",
+        global_resolver(),
+    );
+    assert_eq!(global_names(&index), ["q"]);
+    assert!(index
+        .export_writes()
+        .incomplete()
+        .contains(WriteKinds::GLOBAL));
+
+    // Even with `local = TRUE`, an unresolved file may itself write globally.
+    let index = build_with("source(which_file, local = TRUE)\n", global_resolver());
+    assert!(index
+        .export_writes()
+        .incomplete()
+        .contains(WriteKinds::GLOBAL));
+
+    // An unknown name alone doesn't make `assign()` select the global
+    // environment.
+    let index = build_with("assign(nm, 1)\n", global_resolver());
+    assert!(index.export_writes().has_dynamic_exports());
+    assert!(!index
+        .export_writes()
+        .incomplete()
+        .contains(WriteKinds::GLOBAL));
+}
+
+#[test]
+fn test_value_global_writes_of_a_local_source_end_values() {
+    // A file sourced into a function's frame writes `g` to the global
+    // environment, and the report doesn't say whether it also writes `g`
+    // in its own frame. Its other exports keep their values.
+    let resolver = || {
+        let mut writes = ExportWrites::default();
+        writes.add_targets(WriteKinds::GLOBAL, ["g"].into_iter().collect());
+        with_candidate_files(TestImportsResolver::with_base()).with_source_report(
+            "set.R",
+            &["g", "data_file"],
+            writes,
+            &[("g", path_value("a.R")), ("data_file", path_value("b.R"))],
+        )
+    };
+    let index = build_with(
+        "f <- function() {\n  source(\"set.R\", local = TRUE)\n  source(g)\n  source(data_file)\n}\n",
+        resolver(),
+    );
+    assert_eq!(recorded_source_paths(&index), ["set.R", "b.R"]);
+
+    // A later local assignment establishes a new exact path for `g`.
+    let index = build_with(
+        "f <- function() {\n  source(\"set.R\", local = TRUE)\n  g <- \"x.R\"\n  source(g)\n}\n",
+        resolver(),
+    );
+    assert_eq!(recorded_source_paths(&index), ["set.R", "x.R"]);
+
+    // With both writes in the global environment, the exported value of
+    // `g` is the one the script reads.
+    let index = build_with("source(\"set.R\")\nsource(g)\n", resolver());
+    assert_eq!(recorded_source_paths(&index), ["set.R", "a.R"]);
 }
 
 #[test]
@@ -2230,10 +2346,7 @@ fn test_value_source_with_dynamic_exports_is_an_unknown_write() {
         sourced_paths_with_set(
             "p <- \"a.R\"\nsource(\"set.R\")\nsource(p)\n",
             &[],
-            ExportWrites {
-                super_targets: NameSet::incomplete(),
-                ..ExportWrites::default()
-            },
+            writes_of(WriteKinds::SUPER, NameSet::incomplete()),
             &[]
         ),
         ["set.R", "a.R"]
@@ -2279,14 +2392,14 @@ fn test_value_source_vetoes_delayed_write_targets() {
 #[test]
 fn test_sourced_report_vetoed_names() {
     let index = index_with_base("delayedAssign(\"x\", p <- \"b.R\")\np <- \"a.R\"\n");
-    assert!(index.export_writes().lazy_targets.has_named_target("p"));
-    assert!(!index.export_writes().lazy_targets.has_named_target("x"));
-    assert_eq!(index.export_values().get("p"), None);
+    assert!(index.export_writes().kinds("p").contains(WriteKinds::LAZY));
+    assert!(!index.export_writes().kinds("x").contains(WriteKinds::LAZY));
+    assert_eq!(export_value(&index, "p"), None);
     assert!(!index.export_writes().has_dynamic_exports());
 
     // A delayed write in a function body runs in the function's frame.
     let index = index_with_base("f <- function() delayedAssign(\"x\", p <- \"b.R\")\n");
-    assert!(!index.export_writes().lazy_targets.has_named_target("p"));
+    assert!(!index.export_writes().kinds("p").contains(WriteKinds::LAZY));
 }
 
 #[test]
@@ -2296,7 +2409,7 @@ fn test_sourced_report_write_targets_computed_through_imports() {
     let source = "p <- \"a.R\"\nnm <- c(\"q\")\nassign(nm, \"b.R\")\n";
     let index = index_with_base(source);
     assert!(index.export_writes().has_dynamic_exports());
-    assert_eq!(index.export_values().get("p"), None);
+    assert_eq!(export_value(&index, "p"), None);
     // Standalone, `c()` is base's and `p` keeps its value.
     assert_eq!(sourced_paths(&format!("{source}source(p)\n")), ["a.R"]);
 
@@ -2343,7 +2456,7 @@ fn test_value_source_establishes_exported_constants() {
         ),
         ["set.R"]
     );
-    // A lazy_targets name gets no value.
+    // Forcing the earlier argument could overwrite the imported `data_file`.
     assert_eq!(
         sourced_paths_with_set(
             "ignore(data_file <- \"b.R\")\nsource(\"set.R\")\nsource(data_file)\n",
@@ -2518,10 +2631,7 @@ fn test_value_source_dir_combines_each_file_report() {
     // Files run in load order. The second file establishes a constant after
     // the first file's unknown write. A write to `p` in the third invalidates it.
     let resolver = |third: ExportWrites| {
-        let unknown_write = ExportWrites {
-            non_exported_targets: NameSet::incomplete(),
-            ..ExportWrites::default()
-        };
+        let unknown_write = writes_of(WriteKinds::NON_EXPORTED, NameSet::incomplete());
         with_candidate_files(TestImportsResolver::with_base()).with_source_dir_reports(
             "R",
             DirWalk::Shallow,
@@ -3550,7 +3660,7 @@ impl ScopeContext for BaseOnlyScope {
         CalleeResolution::settled(CalleeOrigin::Import, declaration)
     }
 
-    fn static_value(&self, _name: &str) -> Option<Result<&StaticValue, &Lookups>> {
+    fn static_value(&self, _name: &str) -> Option<Result<Cow<'_, StaticValue>, Cow<'_, Lookups>>> {
         None
     }
 }
@@ -4067,7 +4177,7 @@ impl ScopeContext for LocalOnlyScope {
         CalleeResolution::settled(CalleeOrigin::Local, None)
     }
 
-    fn static_value(&self, _name: &str) -> Option<Result<&StaticValue, &Lookups>> {
+    fn static_value(&self, _name: &str) -> Option<Result<Cow<'_, StaticValue>, Cow<'_, Lookups>>> {
         None
     }
 }
@@ -7909,7 +8019,7 @@ fn test_local_helpers_keep_exports() {
         let index = index_with_base(&source);
         assert_eq!(
             (
-                index.export_values().get("root"),
+                export_value(&index, "root"),
                 callee_dependencies(&index, &source)
             ),
             (Some(&path_value("x")), vec![])

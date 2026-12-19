@@ -502,6 +502,221 @@ for (i in xs) {     # def 1 (i)
     assert_not!(bindings.may_be_unbound());
 }
 
+// A use in an eager block reads the snapshot of the enclosing scope taken
+// when the block runs, so the back edge must reach that snapshot too.
+#[test]
+fn test_loop_carried_def_reaches_an_eager_block() {
+    let index = crate::common::index_with_base(
+        "\
+x <- 0              # def 0
+for (i in xs) {     # def 1 (i)
+    local(x)        # block use 0: sees {def 0, def 2}
+    x <- 1          # def 2
+}
+",
+    );
+    let (scope, bindings) = index
+        .enclosing_bindings(ScopeId::from(1), UseId::from(0))
+        .unwrap();
+    assert_eq!(scope, ScopeId::from(0));
+    assert_eq!(bindings.definitions(), &[
+        DefinitionId::from(0),
+        DefinitionId::from(2)
+    ]);
+}
+
+// The inner block reads the file's `x`. The loop must carry `x <<- 1`
+// to that file-scope snapshot even though the loop is in the outer block.
+#[test]
+fn test_loop_carried_super_def_reaches_an_eager_block_in_a_block() {
+    let index = crate::common::index_with_base(
+        "\
+x <- 0                  # file def 0
+local({
+    for (i in xs) {
+        local(x)        # inner block use 0: sees {file def 0, file def 1}
+        x <<- 1         # file def 1
+    }
+})
+",
+    );
+    let (scope, bindings) = index
+        .enclosing_bindings(ScopeId::from(2), UseId::from(0))
+        .unwrap();
+    assert_eq!(scope, ScopeId::from(0));
+    assert_eq!(bindings.definitions(), &[
+        DefinitionId::from(0),
+        DefinitionId::from(1)
+    ]);
+}
+
+// Every iteration overwrites `x` before `local(x)` can read either the
+// initial binding or the previous iteration's last write.
+#[test]
+fn test_loop_carried_def_killed_before_an_eager_block() {
+    let index = crate::common::index_with_base(
+        "\
+x <- 0              # def 0
+for (i in xs) {     # def 1 (i)
+    x <- 1          # def 2
+    local(x)        # block use 0: sees {def 2}
+    x <- 2          # def 3
+}
+",
+    );
+    let (scope, bindings) = index
+        .enclosing_bindings(ScopeId::from(1), UseId::from(0))
+        .unwrap();
+    assert_eq!(scope, ScopeId::from(0));
+    assert_eq!(bindings.definitions(), &[DefinitionId::from(2)]);
+}
+
+// A write followed by `break` never supplies another iteration.
+#[test]
+fn test_break_only_def_does_not_reach_an_eager_block() {
+    let index = crate::common::index_with_base(
+        "\
+x <- 0              # def 0
+for (i in xs) {     # def 1 (i)
+    local(x)        # block use 0: sees {def 0}
+    if (k) {
+        x <- 1      # def 2
+        break
+    }
+}
+",
+    );
+    let (scope, bindings) = index
+        .enclosing_bindings(ScopeId::from(1), UseId::from(0))
+        .unwrap();
+    assert_eq!(scope, ScopeId::from(0));
+    assert_eq!(bindings.definitions(), &[DefinitionId::from(0)]);
+}
+
+// A lazy snapshot taken in a loop body still sees every definition of the
+// name through its watcher, before and after the loop.
+#[test]
+fn test_lazy_snapshot_in_a_loop_sees_every_definition() {
+    let index = crate::common::index_with_base(
+        "\
+x <- 0                  # def 0
+for (i in xs) {         # def 1 (i)
+    f <- function() x   # def 2, function use 0: sees {def 0, def 3, def 4}
+    x <- 1              # def 3
+}
+x <- 2                  # def 4
+",
+    );
+    let (scope, bindings) = index
+        .enclosing_bindings(ScopeId::from(1), UseId::from(0))
+        .unwrap();
+    assert_eq!(scope, ScopeId::from(0));
+    assert_eq!(bindings.definitions(), &[
+        DefinitionId::from(0),
+        DefinitionId::from(3),
+        DefinitionId::from(4)
+    ]);
+}
+
+// Oak treats `x <<- 1` as a possible write once `f` is defined. It can
+// therefore reach `local(x)` on a later iteration, not the first.
+#[test]
+fn test_loop_carried_super_def_from_a_function_reaches_an_eager_block() {
+    let index = crate::common::index_with_base(
+        "\
+x <- 0                              # def 0
+for (i in xs) {                     # def 1 (i)
+    local(x)                        # block use 0: sees {def 0, def 2}
+    f <- function() x <<- 1         # `<<-` target def 2, f def 3
+}
+",
+    );
+    let (scope, bindings) = index
+        .enclosing_bindings(ScopeId::from(1), UseId::from(0))
+        .unwrap();
+    assert_eq!(scope, ScopeId::from(0));
+    assert_eq!(bindings.definitions(), &[
+        DefinitionId::from(0),
+        DefinitionId::from(2)
+    ]);
+}
+
+// `x <<- 1` updates the outer block, not the inner block or the file.
+// The read sees `x <- 0` on the first iteration and `x <<- 1` on later ones.
+#[test]
+fn test_loop_carried_super_def_reaches_an_intermediate_block() {
+    let index = crate::common::index_with_base(
+        "\
+local({
+    x <- 0                  # outer def 0
+    local({
+        for (i in xs) {
+            local(x)        # innermost use 0: sees {outer def 0, outer def 1}
+            x <<- 1         # outer def 1
+        }
+    })
+})
+",
+    );
+    let (scope, bindings) = index
+        .enclosing_bindings(ScopeId::from(3), UseId::from(0))
+        .unwrap();
+    assert_eq!(scope, ScopeId::from(1));
+    assert_eq!(bindings.definitions(), &[
+        DefinitionId::from(0),
+        DefinitionId::from(1)
+    ]);
+}
+
+// The loop must also carry `x <<- 1` to the next read when the nearest
+// binding belongs to the enclosing function.
+#[test]
+fn test_loop_carried_super_def_reaches_an_intermediate_function() {
+    let index = crate::common::index_with_base(
+        "\
+f <- function() {
+    x <- 0                  # function def 0
+    local({
+        for (i in xs) {
+            local(x)        # innermost use 0: sees {function def 0, function def 1}
+            x <<- 1         # function def 1
+        }
+    })
+}
+",
+    );
+    let (scope, bindings) = index
+        .enclosing_bindings(ScopeId::from(3), UseId::from(0))
+        .unwrap();
+    assert_eq!(scope, ScopeId::from(1));
+    assert_eq!(bindings.definitions(), &[
+        DefinitionId::from(0),
+        DefinitionId::from(1)
+    ]);
+}
+
+// The second arm starts from the outer block's `x <- 0`, not from the first
+// arm's `<<-`.
+#[test]
+fn test_super_def_in_one_arm_does_not_reach_the_other_arm_of_an_intermediate_block() {
+    let index = crate::common::index_with_base(
+        "\
+local({
+    x <- 0                  # outer def 0
+    local({
+        if (k) x <<- 1      # outer def 1
+        else local(x)       # innermost use 0: sees {outer def 0}
+    })
+})
+",
+    );
+    let (scope, bindings) = index
+        .enclosing_bindings(ScopeId::from(3), UseId::from(0))
+        .unwrap();
+    assert_eq!(scope, ScopeId::from(1));
+    assert_eq!(bindings.definitions(), &[DefinitionId::from(0)]);
+}
+
 #[test]
 fn test_direct_jump_dead_writes_do_not_notify_live_watchers() {
     let index =

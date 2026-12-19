@@ -23,6 +23,7 @@ use oak_db::OakDatabase;
 use oak_ide::goto_definition;
 use oak_ide::NavigationTarget;
 use oak_scan::DbScan;
+use oak_types::SemanticModel;
 
 use crate::support::cell_url;
 use crate::support::file_url;
@@ -453,6 +454,57 @@ fn target(file: File, name: &str, range: TextRange) -> NavigationTarget {
         full_range: range,
         focus_range: range,
     }
+}
+
+/// Go-to-definition on the final `p` follows a global `source()` into
+/// `config.R`. With `local = TRUE` inside `local()`, the import is private
+/// to the block, so navigation stays in `main.R`.
+#[test]
+fn test_navigates_to_the_binding_a_block_leaves_in_the_script() {
+    for (main, in_config) in [
+        ("p <- \"old.R\"; source(\"config.R\"); p", true),
+        ("p <- \"old.R\"; local(source(\"config.R\")); p", true),
+        (
+            "p <- \"old.R\"; local(source(\"config.R\", local = TRUE)); p",
+            false,
+        ),
+    ] {
+        let mut db = OakDatabase::new();
+        let config = upsert(&mut db, "config.R", "p <- \"data.R\"\n");
+        let script = upsert(&mut db, "main.R", main);
+        let targets = goto_definition(&db, script, offset_of(&db, script, "p"));
+        let expected = if in_config {
+            target(config, "p", range(0, 1))
+        } else {
+            target(script, "p", range(0, 1))
+        };
+        assert_eq!(targets, vec![expected]);
+    }
+}
+
+/// On the second iteration, `print(p)` reads the `p` that `p <<- 1` bound
+/// in the script on the first iteration. The read should have type `1` and
+/// navigate to that assignment. But `p` is unbound when the walk reaches
+/// the read, so it registers no file-scope snapshot for the loop's back
+/// edge to update.
+#[test]
+#[ignore = "a loop can't repair an enclosing snapshot that was never registered"]
+fn test_loop_carried_super_def_reaches_a_read_before_it() {
+    let mut db = OakDatabase::new();
+    let script = upsert(
+        &mut db,
+        "main.R",
+        "local({\n  for (i in 1:2) {\n    if (i > 1) print(p)\n    p <<- 1\n  }\n})\n",
+    );
+    let read = offset_of(&db, script, "p)");
+    let write = u32::from(offset_of(&db, script, "p <<-"));
+    assert_eq!(goto_definition(&db, script, read), vec![target(
+        script,
+        "p",
+        range(write, write + 1)
+    )]);
+    let ty = SemanticModel::new(&db, script).type_at(read).unwrap();
+    assert_eq!(ty.display(&db).to_string(), "1");
 }
 
 #[test]

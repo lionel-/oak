@@ -108,6 +108,18 @@ pub(crate) fn load_kind(db: &dyn SourceDb, file: File) -> LoadKind {
     load_context(db, file, CollationView::Deferred).kind
 }
 
+/// The scan treats the file frame as global only for standalone scripts.
+/// [`loader()`] doesn't read the semantic index, so the scan can ask this
+/// question while building that index.
+///
+/// This query invalidates the index only when the boolean changes.
+/// Reordering a package's files can rerun the query without changing
+/// whether the package loads `file`.
+#[salsa::tracked(returns(copy))]
+pub(crate) fn file_frame_is_global(db: &dyn SourceDb, file: File) -> bool {
+    loader(db, file).is_none()
+}
+
 /// Resolver context selected by the loader.
 ///
 /// Separate from [`SearchPathKind`] because testthat uses the package
