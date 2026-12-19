@@ -715,7 +715,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let rank = self
             .enclosing_lazy_scope(self.current_scope)
             .is_none()
-            .then(|| self.walk.use_def_maps[ScopeId::from(0)].record_source_call(call_offset));
+            .then(|| self.walk.use_def_maps[ScopeId::from(0)].record_source_call());
         // All targets share one rank and one attach input. The first
         // `Source` slot marks where that input ends, since even the first
         // target can forward attaches between `Source` slots.

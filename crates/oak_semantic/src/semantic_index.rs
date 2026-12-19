@@ -561,23 +561,9 @@ impl SemanticIndex {
         &self.diagnostics
     }
 
-    /// The rank of the load-time `source()` call starting at `offset`.
-    ///
-    /// Returns `None` if no load-time call starts there. Calls in lazy bodies
-    /// have no rank because they can run after the file's top level finishes.
-    pub fn source_rank(&self, offset: TextSize) -> Option<SourceRank> {
-        self.source_calls.rank(offset)
-    }
-
-    /// A single-file call at file scope, outside loops and dead code.
-    pub fn direct_source_rank(&self, offset: TextSize) -> Option<SourceRank> {
-        self.source_rank(offset)
-            .filter(|&rank| self.direct_source(rank))
-    }
-
     /// Whether `rank` identifies a resolved single-file call into file
-    /// scope outside loops and dead code. See [`Self::direct_source_rank()`]
-    /// for lookup by offset.
+    /// scope outside loops and dead code. [`SemanticCall::source_operation()`]
+    /// supplies `rank` only for load-time `Source` sites.
     pub fn direct_source(&self, rank: SourceRank) -> bool {
         self.source_calls.direct_target(rank).is_some()
     }

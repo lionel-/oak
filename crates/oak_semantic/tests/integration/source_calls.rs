@@ -6,6 +6,7 @@ use oak_semantic::semantic_index::ScopeId;
 use oak_semantic::semantic_index::SemanticCallKind;
 use oak_semantic::semantic_index::SemanticIndex;
 use oak_semantic::semantic_index::SourceRank;
+use oak_semantic::source_operation::SourceOperationLink;
 use oak_semantic::use_def_map::Bindings;
 use oak_semantic::ExportWrites;
 
@@ -56,12 +57,32 @@ fn at_read(index: &SemanticIndex, source: &str, marker: &str, name: &str) -> (Ve
     describe(index, source, bindings)
 }
 
+/// Returns the rank at the zero-based `nth` occurrence of `call`.
+/// The test requires at least one `Source` site at that offset, and all
+/// `Source` sites there must share one load-time rank.
 fn rank_of(index: &SemanticIndex, source: &str, call: &str, nth: usize) -> SourceRank {
-    let offset = offset_of(source, call, nth);
-    match index.source_rank(offset) {
-        Some(rank) => rank,
-        None => panic!("no load-time `source()` call at `{call}`"),
-    }
+    let operations = operations_at(index, offset_of(source, call, nth));
+    let Some(Some(first)) = operations.first() else {
+        panic!("no load-time `source()` operation at `{call}`");
+    };
+    assert!(operations
+        .iter()
+        .all(|operation| operation.map(|link| link.rank) == Some(first.rank)));
+    first.rank
+}
+
+/// One entry per `Source` site at `offset`, in target load order.
+/// A lazy call contributes `None` per target so tests can distinguish an
+/// unranked site from a missing one.
+fn operations_at(index: &SemanticIndex, offset: TextSize) -> Vec<Option<SourceOperationLink>> {
+    index
+        .semantic_calls()
+        .iter()
+        .filter(|call| {
+            matches!(call.kind(), SemanticCallKind::Source { .. }) && call.offset() == offset
+        })
+        .map(|call| call.source_operation())
+        .collect()
 }
 
 fn offset_of(source: &str, needle: &str, nth: usize) -> TextSize {
@@ -167,7 +188,9 @@ source('b.R')
 fn test_call_in_function_body_has_no_rank() {
     let source = "f <- function() source('h.R')\n";
     let index = index(source);
-    assert_eq!(index.source_rank(offset_of(source, "source(", 0)), None);
+    assert_eq!(operations_at(&index, offset_of(source, "source(", 0)), [
+        None
+    ]);
 }
 
 // --- Loops ---
@@ -403,7 +426,6 @@ source('h.R')
         at_call(&index, source, "source(", 1, "x"),
         (lines(&["line 2"]), true)
     );
-    assert_eq!(index.source_rank(TextSize::from(1)), None);
 }
 
 // --- Attaches reaching an operation ---
@@ -586,7 +608,9 @@ fn test_eager_local_source_is_an_operation() {
 fn test_lazy_source_has_no_operation() {
     let source = "f <- function() { library(p); source('h.R') }";
     let index = build_with(source, attach_resolver());
-    assert_eq!(index.source_rank(offset_of(source, "source(", 0)), None);
+    assert_eq!(operations_at(&index, offset_of(source, "source(", 0)), [
+        None
+    ]);
     assert!(index
         .semantic_calls()
         .iter()

@@ -5,6 +5,7 @@
 //! [`SourceCallView`]: crate::SourceCallView
 
 use biome_rowan::TextSize;
+use oak_semantic::semantic_index::SourceRank;
 use salsa::Setter;
 
 use crate::recovery;
@@ -93,11 +94,10 @@ fn deferred_writes_reach_every_suffix() {
         ("w/h.R", "x <- 1\nf <- function() x\n"),
     ]);
     let caller = files[0];
-    let suffix = |nth| {
-        let rank = caller
-            .semantic_index(&db)
-            .source_rank(offset_of(main, "source", nth))
-            .unwrap();
+    let ranks = operation_ranks(&db, caller);
+    assert_eq!(ranks.len(), 2);
+    let suffix = |nth: usize| {
+        let rank = ranks[nth];
         // Unlike x, f is only imported, even on the first suffix.
         assert!(!caller.has_writes_after_source(&db, rank, Name::new(&db, "f")));
         caller
@@ -133,13 +133,29 @@ fn a_single_directory_entry_is_not_a_direct_call() {
         ("w/main.R", main),
         ("w/helpers/h.R", "f <- function() x\n"),
     ]);
-    assert_eq!(files[0].source_sites(&db)[0].target(), Some(files[1]));
-    assert_eq!(
-        files[0]
-            .semantic_index(&db)
-            .direct_source_rank(TextSize::from(0)),
-        None
-    );
+    let [site] = files[0].source_sites(&db).as_slice() else {
+        panic!("expected one source site");
+    };
+    assert_eq!(site.target(), Some(files[1]));
+    let Some(operation) = site.operation() else {
+        panic!("a file-scope directory source is a load-time operation");
+    };
+    assert!(!files[0].semantic_index(&db).direct_source(operation.rank));
+}
+
+/// Each load-time rank in `file`'s `Source` sites, once, in walk order.
+/// A directory call's targets appear together and share one rank.
+fn operation_ranks(db: &TestDb, file: File) -> Vec<SourceRank> {
+    let mut ranks: Vec<SourceRank> = Vec::new();
+    for site in file.source_sites(db) {
+        let Some(operation) = site.operation() else {
+            continue;
+        };
+        if ranks.last() != Some(&operation.rank) {
+            ranks.push(operation.rank);
+        }
+    }
+    ranks
 }
 
 // == Coverage ==

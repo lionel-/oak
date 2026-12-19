@@ -722,13 +722,15 @@ enum AttachView {
     /// Conditional attaches remain limited to their arm, and child or sibling
     /// bodies do not reach `scope_id`.
     Lazy { offset: TextSize, scope_id: ScopeId },
-    /// Attaches in eager scopes that are visible at `offset`: a cursor in an
-    /// eager scope, or one load-time `source()` call.
+    /// Attaches in eager scopes that are visible at `offset`, for a cursor or
+    /// a use in an eager scope.
     ///
     /// Attaches in lazy bodies and after the offset are excluded. A file
-    /// sourced from several calls sees the union of each call's attaches
-    /// ([`PinnedCalls::attaches()`]), since the calls may have different
-    /// attach views:
+    /// sourced at load time doesn't use this view. It sees the attaches the
+    /// scan chose before each call that sources it, joined over those calls
+    /// ([`PinnedCalls::attaches()`]). An offset can't stand for such a call,
+    /// since one helper call can run several `source()` and `library()`
+    /// calls. The calls may also see different attaches:
     ///
     /// ```r
     /// library(pkga)
