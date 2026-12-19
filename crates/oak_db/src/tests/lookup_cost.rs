@@ -1439,7 +1439,6 @@ fn repeated_calls_share_the_rank_index_replay_and_projection() {
             assert_eq!(db.executions_of("File::caller_attach_events"), replays);
             assert_eq!(db.executions_of("attach_replay"), replays);
             assert_eq!(db.executions_of("attach_suppliers"), replays);
-            assert_eq!(db.executions_of("File::source_attach_offsets"), replays);
         }
     }
 }

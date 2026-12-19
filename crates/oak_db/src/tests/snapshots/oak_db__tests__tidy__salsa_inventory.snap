@@ -141,7 +141,6 @@ file_imports.rs: fn File::inherited_layers(self, db: &dyn Db, view: CollationVie
 file_imports/replay.rs: fn File::attach_layers(self, db: &'db dyn Db, scope: ScopeId, use_id: UseId, context: ReplayContext) -> Arc<[LookupLayer<'db>]> [returns(deref)]
 file_imports/replay.rs: fn File::caller_attach_events(self, db: &'db dyn Db, calls: CallerCalls<'db>) -> Band [returns(ref)]
 file_imports/replay.rs: fn File::caller_attach_view(self, db: &'db dyn Db, view: CallerView) -> CallerCalls<'db> [returns(copy)]
-file_imports/replay.rs: fn File::source_attach_offsets(self, db: &'db dyn Db) -> FxHashMap<SourceRank, TextSize> [returns(ref)]
 file_imports/replay.rs: fn attach_replay(db: &'db dyn Db, key: ReplayKey<'db>) -> Replay [returns(ref)]
 file_imports/replay.rs: fn attach_suppliers(db: &'db dyn Db, key: ReplayKey<'db>, name: Name<'db>, kind: UseKind) -> Arc<[LookupLayer<'db>]> [returns(ref)]
 file_imports/source_call_view.rs: fn File::binding_at_source_call(self, db: &'db dyn Db, rank: SourceRank, name: Name<'db>) -> Option<BindingAtSourceCall<'db>> [returns(ref)]

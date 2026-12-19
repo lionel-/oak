@@ -58,6 +58,7 @@ use crate::effects::QuoteHole;
 use crate::effects::ResolvedArgumentEffect;
 use crate::effects::TargetAccess;
 use crate::resolver::ImportsResolver;
+use crate::semantic_index::AttachOccurrence;
 use crate::semantic_index::AttachRegion;
 use crate::semantic_index::CapturedRegion;
 use crate::semantic_index::Definition;
@@ -81,6 +82,7 @@ use crate::semantic_index::Use;
 use crate::semantic_index::UseId;
 use crate::semantic_index::UseKind;
 use crate::semantic_index::UseRole;
+use crate::source_operation::SourceOperationLink;
 use crate::use_def_map::FlowSnapshot;
 use crate::use_def_map::LoopEntry;
 use crate::use_def_map::WriteTiming;
@@ -570,13 +572,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     // Handle effects recognised by the scan and emit semantic calls
     fn walk_semantic_call(&mut self, call: &aether_syntax::RCall) {
         let range = call.syntax().text_trimmed_range();
-        if let Some((package, coverage)) = self
+        if let Some((package, coverage, occurrence)) = self
             .records
             .call_resolutions
             .get(&range)
             .and_then(|resolution| resolution.attach.clone())
         {
-            self.walk_attach_call(call, package, coverage);
+            self.walk_attach_call(call, package, coverage, occurrence);
         }
 
         if self
@@ -614,15 +616,32 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         call: &aether_syntax::RCall,
         package: String,
         coverage: Option<PathCoverage>,
+        occurrence: AttachOccurrence,
     ) {
         // A runtime attach is global. Index it in the call's scope: a lazy
         // body need not run, and a disputed eager call need not attach.
         let range = call.syntax().text_trimmed_range();
         let region = self.attach_region(range.start(), &package, coverage);
+        self.push_attach(package, region, range, occurrence);
+    }
+
+    /// Each emitted occurrence needs its own slot, even when two targets
+    /// of one `sourceDir()` call forward the same package.
+    fn push_attach(
+        &mut self,
+        package: String,
+        region: AttachRegion,
+        range: TextRange,
+        occurrence: AttachOccurrence,
+    ) {
+        let slot = self.walk.semantic_calls.len();
+        let previous = self.walk.attach_slots.insert(occurrence, slot);
+        stdext::soft_assert!(previous.is_none());
         self.walk.semantic_calls.push(SemanticCall {
             kind: SemanticCallKind::Attach { package, region },
             range,
             scope: self.current_scope,
+            operation: None,
         });
     }
 
@@ -697,6 +716,20 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .enclosing_lazy_scope(self.current_scope)
             .is_none()
             .then(|| self.walk.use_def_maps[ScopeId::from(0)].record_source_call(call_offset));
+        // All targets share one rank and one attach input. The first
+        // `Source` slot marks where that input ends, since even the first
+        // target can forward attaches between `Source` slots.
+        if let Some(rank) = rank {
+            let input = self
+                .records
+                .call_resolutions
+                .get_mut(&range)
+                .and_then(|resolution| resolution.operation_input.take())
+                .unwrap_or_default();
+            stdext::soft_assert!(rank.index() == self.walk.source_operations.len());
+            let first_source_slot = self.walk.semantic_calls.len();
+            self.walk.source_operations.push((first_source_slot, input));
+        }
         // A direct call marks where later writes in the caller's file
         // frame begin. A global `source()` in an eager block can mark that
         // point too. In a loop, a write after one call can precede the next,
@@ -708,11 +741,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 !self.walk.cursor.dead
         });
 
-        for SourcedFile {
-            path,
-            resolution,
-            coverage,
-        } in sourced
+        for (
+            position,
+            SourcedFile {
+                path,
+                resolution,
+                coverage,
+                attaches,
+            },
+        ) in sourced.into_iter().enumerate()
         {
             // Record every sourced file, independent of whether it resolved.
             // `resolved` pins the canonical URL when resolution succeeded so
@@ -723,6 +760,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 kind: SemanticCallKind::Source { path, resolved },
                 range,
                 scope: owner,
+                operation: rank.map(|rank| SourceOperationLink { rank, position }),
             });
 
             let Some(resolution) = resolution else {
@@ -761,16 +799,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             // A sourced `library()` attaches to R's global search path. Model it
             // as an `Attach` in this `source()` call's scope so import resolution
             // handles it like a local `library()` call.
-            for pkg in resolution.packages {
+            stdext::soft_assert!(attaches.len() == resolution.packages.len());
+            for (pkg, occurrence) in resolution.packages.into_iter().zip(attaches) {
                 let region = self.attach_region(call_offset, &pkg, coverage);
-                self.walk.semantic_calls.push(SemanticCall {
-                    kind: SemanticCallKind::Attach {
-                        package: pkg,
-                        region,
-                    },
-                    range,
-                    scope: self.current_scope,
-                });
+                self.push_attach(pkg, region, range, occurrence);
             }
             // The call's own imports aren't later writes. Start the suffix
             // only after publishing them.

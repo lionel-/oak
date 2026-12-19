@@ -34,6 +34,7 @@ use rustc_hash::FxHashSet;
 use super::assignment_name;
 use super::assignment_root;
 use super::attaches::FlowAttaches;
+use super::attaches::OperationInput;
 use super::attaches::PossibleAttaches;
 use super::body_names::BodyNames;
 use super::control::ActualPlacement;
@@ -82,6 +83,7 @@ use crate::resolver::ExportFact;
 use crate::resolver::ImportsResolver;
 use crate::resolver::SourceResolution;
 use crate::resolver::WriteKinds;
+use crate::semantic_index::AttachOccurrence;
 use crate::semantic_index::AttachSite;
 use crate::semantic_index::CalleeContinuation;
 use crate::semantic_index::CalleeKind;
@@ -708,7 +710,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.end_attach_effects(dropped, alternative_end);
 
         for site in rejoined {
-            self.scan.attached_so_far.push(site.package, site.range);
+            self.scan
+                .attached_so_far
+                .push(site, &mut self.scan.chosen_chains);
         }
     }
 
@@ -781,7 +785,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         };
         self.end_attach_effects(dropped, Some(end));
         for site in rejoined {
-            self.scan.attached_so_far.push(site.package, site.range);
+            self.scan
+                .attached_so_far
+                .push(site, &mut self.scan.chosen_chains);
         }
         self.scan.attached_so_far.join_candidates(prefix, [
             (&fallthrough, &self.scan.bound_so_far),
@@ -1119,7 +1125,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             // `%<>%` rebind its target.
             let call_range = call.syntax().text_trimmed_range();
             for package in attach_candidates {
-                self.record_attach(&package, call_range, None);
+                let occurrence = self.record_attach(&package, call_range, None);
+                self.scan.slotless_candidates.insert(occurrence);
             }
         }
 
@@ -1133,12 +1140,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             }
             let coverage = (!dynamic_attach && effect_selection != EffectSelection::Disputed)
                 .then_some(PathCoverage::Full);
-            self.record_attach(&package, call_range, coverage);
+            let occurrence = self.record_attach(&package, call_range, coverage);
             self.records
                 .call_resolutions
                 .entry(call_range)
                 .or_default()
-                .attach = Some((package, coverage));
+                .attach = Some((package, coverage, occurrence));
         }
 
         // Cache each recognized path with its resolution. The walk reads them
@@ -1162,12 +1169,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             let coverage = (effect_selection == EffectSelection::Settled &&
                 !self.scan.in_delayed_value)
                 .then_some(PathCoverage::Full);
-            // The pinned view needs the same reaching candidates as a use
-            // in this branch, including calls with a qualified head.
-            if !self.scan.cursor.dead && self.in_eager_attach_flow() {
-                self.scan
-                    .attached_so_far
-                    .record_candidates(range.start(), &mut self.records.attach_candidates);
+            // Attaches in the arguments reach the sourced files but not
+            // the call head. Keep this input separate from the candidates
+            // at the head's offset, and exclude the targets' own effects.
+            if self.in_eager_attach_flow() {
+                self.records
+                    .call_resolutions
+                    .entry(range)
+                    .or_default()
+                    .operation_input = Some(self.scan.attached_so_far.operation_input());
             }
             let single_path = paths.len() == 1;
             for sourced in paths {
@@ -1190,15 +1200,21 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         path: sourced.path,
                         coverage,
                         resolution: None,
+                        attaches: Vec::new(),
                     });
                     continue;
                 }
 
-                entries.extend(resolutions.into_iter().map(|resolution| SourcedFile {
-                    path: sourced.path.clone(),
-                    coverage,
-                    resolution: Some(resolution),
-                }));
+                entries.extend(
+                    resolutions
+                        .into_iter()
+                        .map(|(resolution, attaches)| SourcedFile {
+                            path: sourced.path.clone(),
+                            coverage,
+                            resolution: Some(resolution),
+                            attaches,
+                        }),
+                );
             }
         }
 
@@ -2038,7 +2054,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     /// Resolve one `sourced` path, bind the names it brings in, and return its
-    /// resolutions and whether it names a file. A directory yields one per R file
+    /// resolutions and whether it names a file. Each resolution includes the
+    /// attach occurrences it forwards. A directory yields one resolution per R file
     /// in it, in load order; a file yields at most one. Empty when the resolver
     /// can't locate the target.
     fn scan_source_call(
@@ -2048,10 +2065,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         env: SelectedEnv,
         destination: SourceDestination,
         coverage: Option<PathCoverage>,
-    ) -> (Vec<SourceResolution>, bool) {
+    ) -> (Vec<(SourceResolution, Vec<AttachOccurrence>)>, bool) {
         // FileOrDir prefers a file. A directory with only one entry is
         // still a directory, not a direct call of that file.
-        let (mut resolutions, is_file) = match sourced.target {
+        let (resolutions, is_file) = match sourced.target {
             SourceTarget::File => (
                 self.resolver
                     .resolve_source(&sourced.path)
@@ -2068,10 +2085,20 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             },
         };
 
-        for resolution in &mut resolutions {
-            self.note_sourced_global_writes(resolution, env);
-            self.record_source_resolution(resolution, source_range, env, destination, coverage);
-        }
+        let resolutions = resolutions
+            .into_iter()
+            .map(|mut resolution| {
+                self.note_sourced_global_writes(&resolution, env);
+                let attaches = self.record_source_resolution(
+                    &mut resolution,
+                    source_range,
+                    env,
+                    destination,
+                    coverage,
+                );
+                (resolution, attaches)
+            })
+            .collect();
         (resolutions, is_file)
     }
 
@@ -2196,7 +2223,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         env: SelectedEnv,
         destination: SourceDestination,
         coverage: Option<PathCoverage>,
-    ) {
+    ) -> Vec<AttachOccurrence> {
         let writes = &resolution.writes;
         // The scan treats file scope as global here. Only a source into
         // a nested caller needs separate handling for global writes.
@@ -2383,23 +2410,29 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             self.unknown_write();
         }
 
+        let mut occurrences = Vec::with_capacity(resolution.packages.len());
         for package in &resolution.packages {
             // A function or lazy NSE scope has no pinned caller. Its
             // forwarded packages can mask a callee but cannot establish a
             // new declaration. File hooks share the file's arena scope.
-            if coverage == Some(PathCoverage::Full) &&
-                self.scopes[self.current_scope].kind.is_lazy()
-            {
+            let mask_only = coverage == Some(PathCoverage::Full) &&
+                self.scopes[self.current_scope].kind.is_lazy();
+            if mask_only {
                 self.scan.mask_only_attaches.insert(source_range);
+            }
+            // Full coverage applies only to paths that reach the call. A
+            // forwarded attach can still end at the close of an `if` arm.
+            let occurrence = self.record_attach(package, source_range, coverage);
+            if mask_only {
                 self.scan.attached_so_far.include(AttachSite {
                     package: package.clone(),
                     range: source_range,
+                    occurrence,
                 });
             }
-            // Even a fully covered source needs an interval: the call can
-            // be inside one arm of an `if`.
-            self.record_attach(package, source_range, coverage);
+            occurrences.push(occurrence);
         }
+        occurrences
     }
 
     /// Account for a global write reported by a file sourced into a private
@@ -2437,7 +2470,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// it may attach a package other than `package`. An attach of a package
     /// already attached on every path leaves it in place, so it cannot
     /// change which function a later call finds.
-    fn record_attach(&mut self, package: &str, range: TextRange, coverage: Option<PathCoverage>) {
+    ///
+    /// The returned ID links this evaluation to its `Attach` slot if the
+    /// walk emits one.
+    fn record_attach(
+        &mut self,
+        package: &str,
+        range: TextRange,
+        coverage: Option<PathCoverage>,
+    ) -> AttachOccurrence {
         let status = if coverage.is_none() {
             AttachStatus::Unconfirmed
         } else if self
@@ -2459,11 +2500,21 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 EffectSite::from_coverage(coverage, range),
             ));
         }
+        let occurrence = AttachOccurrence(self.scan.next_attach_occurrence);
+        self.scan.next_attach_occurrence += 1;
+        let site = AttachSite {
+            package: package.to_owned(),
+            range,
+            occurrence,
+        };
         if coverage == Some(PathCoverage::Full) {
-            self.scan.attached_so_far.push(package.to_owned(), range);
+            self.scan
+                .attached_so_far
+                .push(site, &mut self.scan.chosen_chains);
         } else {
-            self.scan.attached_so_far.unconfirmed(package, range);
+            self.scan.attached_so_far.unconfirmed(site);
         }
+        occurrence
     }
 
     /// Whether the current evaluation frame binds `name` (see [`scan_scope`]).
@@ -2527,12 +2578,18 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         BodyScan {
             seed: self.scan.bound_so_far.body_seed(body),
             attached_inherited: self.scan.attach_search_path().into_owned(),
+            // Match `attached_before_here()` without losing occurrence IDs.
             attached_on_entry: self
-                .attached_before_here()
-                .map(|(package, range)| AttachSite {
-                    package: package.clone(),
-                    range,
-                })
+                .scan
+                .attached_on_entry
+                .iter()
+                .cloned()
+                .chain(
+                    self.scan
+                        .attached_so_far
+                        .sites_since(self.scan.attach_entry)
+                        .filter(|site| !self.scan.mask_only_attaches.contains(&site.range)),
+                )
                 .collect(),
             possible: self.scan.attached_so_far.possible(),
         }
@@ -2930,8 +2987,10 @@ fn names_unknown_binding(name: &str) -> bool {
 pub(super) struct CallResolution {
     pub(super) continuation: CalleeContinuation,
     pub(super) arguments: ArgumentEffects,
-    pub(super) attach: Option<(String, Option<PathCoverage>)>,
+    pub(super) attach: Option<(String, Option<PathCoverage>, AttachOccurrence)>,
     pub(super) source: Vec<SourcedFile>,
+    /// All targets of a load-time `source()` call share this attach input.
+    pub(super) operation_input: Option<OperationInput>,
     pub(super) single_file: bool,
     /// Where the scan placed the code of a resolved `source()` call, so the
     /// walk binds its imports in the same frame.
@@ -3010,6 +3069,8 @@ pub(super) struct SourcedFile {
     pub(super) coverage: Option<PathCoverage>,
     pub(super) path: String,
     pub(super) resolution: Option<SourceResolution>,
+    /// The occurrence of each package in `resolution.packages`, in order.
+    pub(super) attaches: Vec<AttachOccurrence>,
 }
 
 /// Backs a [`CallContext`]'s [`ScopeContext`] with live scan state. Resolving

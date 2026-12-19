@@ -2,11 +2,12 @@
 
 use std::iter;
 
-use biome_rowan::TextSize;
+use oak_index_vec::Idx;
+use oak_semantic::semantic_index::SemanticCallKind;
 use oak_semantic::semantic_index::SourceRank;
+use oak_semantic::source_operation::SelectedNode;
 use rustc_hash::FxHashMap;
 
-use super::attach_calls;
 use super::AttachView;
 use super::CollationView;
 use super::LazySourceCalls;
@@ -33,6 +34,9 @@ pub(crate) struct SourcingEdges {
     attaches: Vec<AttachOccurrence>,
     /// The attaches [`AttachView::Eof`] sees.
     at_end_of_file: AttachSet,
+    /// Calls share prefixes of these chains. Each call stores only the
+    /// [`SelectedNode`] at the end of its chain.
+    selected: Vec<SelectedLink>,
     has_dropped: bool,
     /// Each eager `source()` call with a resolved workspace target, in call
     /// order. Lazy calls are only a flag in [`TargetCalls`].
@@ -55,6 +59,12 @@ struct AttachIndex(usize);
 #[derive(Debug, PartialEq, Eq)]
 struct AttachSet(Vec<AttachIndex>);
 
+#[derive(Debug, PartialEq, Eq)]
+struct SelectedLink {
+    attach: AttachIndex,
+    parent: Option<SelectedNode>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CallIndex(usize);
 
@@ -69,8 +79,9 @@ struct SourceCall {
     /// records. Every eager call has one.
     rank: SourceRank,
     direct: bool,
-    /// The attaches visible at the call.
-    sees: AttachSet,
+    /// The last link in [`SourcingEdges::selected`] for the packages that
+    /// reach this call on every path.
+    sees: Option<SelectedNode>,
     /// The call's resolved workspace targets in load order: one for
     /// `source()`, the directory's files for `sourceDir()`.
     targets: Vec<File>,
@@ -102,59 +113,81 @@ impl File {
     pub(crate) fn sourcing_edges(self, db: &dyn Db) -> SourcingEdges {
         let index = self.semantic_index(db);
 
-        // `attach_calls()` yields the latest call first.
-        let mut occurrences: Vec<_> = if index.has_attaches() {
-            attach_calls(index).collect()
+        // Keep ascending slot order for the binary search below. This is
+        // the walk's evaluation order, not search path lookup order.
+        let occurrences: Vec<_> = if index.has_attaches() {
+            index
+                .attach_calls()
+                .filter_map(|(slot, call)| match call.kind() {
+                    SemanticCallKind::Attach { package, region } => {
+                        Some((slot, call, package, region))
+                    },
+                    SemanticCallKind::Source { .. } => None,
+                })
+                .collect()
         } else {
             Vec::new()
         };
-        occurrences.reverse();
         let attach_set = |view: AttachView| {
             let indices = occurrences
                 .iter()
                 .enumerate()
-                .filter(|(_, (call, _, region))| view.sees(index, call, region))
+                .filter(|(_, (_, call, _, region))| view.sees(index, call, region))
                 .map(|(position, _)| AttachIndex(position))
                 .collect();
             AttachSet(indices)
         };
         let at_end_of_file = attach_set(AttachView::Eof);
-        let has_dropped = occurrences.iter().any(|(call, _, region)| {
+        let has_dropped = occurrences.iter().any(|(_, call, _, region)| {
             index.scope_is_eager(call.scope()) && !index.attach_is_certain(call.scope(), region)
         });
+        // Calls and parent links keep their original `SelectedNode` IDs,
+        // so positions must stay aligned with those IDs. Each link must
+        // name an `Attach` slot in this file's semantic index.
+        let selected = index
+            .selected_links()
+            .map(|(_, link)| {
+                let position =
+                    match occurrences.binary_search_by_key(&link.slot, |(slot, ..)| *slot) {
+                        Ok(position) => position,
+                        Err(_) => panic!("Selected slot {} is not an attach", link.slot),
+                    };
+                SelectedLink {
+                    attach: AttachIndex(position),
+                    parent: link.parent,
+                }
+            })
+            .collect();
         let mut calls: Vec<SourceCall> = Vec::new();
         let mut by_target: FxHashMap<File, TargetCalls> = FxHashMap::default();
-        // The sites of one call share its offset and are consecutive. The
-        // current call is `None` when it is lazy.
-        let mut current: Option<(TextSize, Option<CallIndex>)> = None;
+        // One operation's sites are consecutive, so only the current rank
+        // can repeat. Calls in lazy scopes can run at any time and have no rank.
+        let mut current: Option<(SourceRank, CallIndex)> = None;
         for site in self.source_sites(db) {
             let Some(target) = site.target() else {
                 continue;
             };
-            let offset = site.offset();
-            let call_index = match current {
-                Some((call_offset, call_index)) if call_offset == offset => call_index,
-                _ => {
-                    // The walk records a rank exactly for the calls outside
-                    // every lazy scope, so the rank decides the call's kind.
-                    let call_index = index.source_rank(offset).map(|rank| {
-                        calls.push(SourceCall {
-                            rank,
-                            direct: index.direct_source_rank(offset).is_some(),
-                            sees: attach_set(AttachView::Eager(offset)),
-                            targets: Vec::new(),
-                        });
-                        CallIndex(calls.len() - 1)
-                    });
-                    current = Some((offset, call_index));
-                    call_index
-                },
-            };
-
             let entry = by_target.entry(target).or_default();
-            let Some(call_index) = call_index else {
+            let Some(operation) = site.operation() else {
                 entry.lazy = true;
                 continue;
+            };
+            let call_index = match current {
+                Some((rank, call_index)) if rank == operation.rank => call_index,
+                _ => {
+                    let rank = operation.rank;
+                    calls.push(SourceCall {
+                        rank,
+                        direct: index.direct_source(rank),
+                        sees: index
+                            .source_selection(rank)
+                            .and_then(|selection| selection.selected()),
+                        targets: Vec::new(),
+                    });
+                    let call_index = CallIndex(calls.len() - 1);
+                    current = Some((rank, call_index));
+                    call_index
+                },
             };
             let call = &mut calls[call_index.0];
             let position = call.targets.len();
@@ -170,7 +203,7 @@ impl File {
 
         let attaches = occurrences
             .iter()
-            .map(|(call, package, _)| AttachOccurrence {
+            .map(|(_, call, package, _)| AttachOccurrence {
                 name: (*package).clone(),
                 in_body: !index.scope_is_eager(call.scope()),
             })
@@ -180,6 +213,7 @@ impl File {
             file: self,
             attaches,
             at_end_of_file,
+            selected,
             has_dropped,
             calls,
             by_target,
@@ -317,8 +351,7 @@ impl<'a> PinnedCalls<'a> {
     pub(crate) fn attaches(&self) -> OwnAttaches<'a> {
         let mut indices: Vec<AttachIndex> = self
             .entries()
-            .flat_map(|entry| self.edges.call(entry.call).sees.0.as_slice())
-            .copied()
+            .flat_map(|entry| self.edges.selected_since(self.edges.call(entry.call).sees))
             .collect();
         indices.sort_unstable();
         indices.dedup();
@@ -378,6 +411,15 @@ impl SourcingEdges {
     }
     fn call(&self, call: CallIndex) -> &SourceCall {
         &self.calls[call.0]
+    }
+
+    /// The selected attaches of the chain ending at `head`, latest first.
+    fn selected_since(
+        &self,
+        head: Option<SelectedNode>,
+    ) -> impl Iterator<Item = AttachIndex> + use<'_> {
+        iter::successors(head, |node| self.selected[node.index()].parent)
+            .map(|node| self.selected[node.index()].attach)
     }
 
     /// The attaches at `indices`, which ascend, as the names

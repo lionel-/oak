@@ -10,6 +10,7 @@ use oak_semantic::semantic_index::SemanticCallKind;
 use oak_semantic::semantic_index::SemanticIndex;
 use oak_semantic::semantic_index::SourceRank;
 use oak_semantic::semantic_index::UseKind;
+use oak_semantic::source_operation::SourceSelection;
 use oak_semantic::UseId;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
@@ -387,22 +388,29 @@ impl<'db> File {
         if !index.has_attaches() {
             return CallerCalls::new(db, Vec::new(), CallerBand::Selected);
         }
-        let offset_at = |rank| self.source_attach_offsets(db).get(&rank).copied();
         let calls = match view {
-            CallerView::Pinned(rank) => offset_at(rank).map_or_else(Vec::new, |offset| {
-                eligible(index, AttachView::Eager(offset))
-            }),
+            // Replay needs possible attaches as well as the selected ones
+            // that `SourcingEdges` stores.
+            CallerView::Pinned(rank) => index
+                .source_selection(rank)
+                .map_or_else(Vec::new, |selection| selected(&selection)),
             CallerView::Deferred(child) => {
                 let mut calls = eligible(index, AttachView::Eof);
                 let edge = self.sourcing_edge_to(db, child, CollationView::Deferred);
-                if let Some(offset) = edge.first_rank().and_then(offset_at) {
-                    // Earlier calls must reach this site. At the same offset
-                    // are the attaches forwarded by this call, including
-                    // sourceDir() siblings. Later calls lack branch membership
-                    // and can include a call in the other arm.
-                    let before = eligible(index, AttachView::Eager(offset));
+                if let Some(selection) = edge
+                    .first_rank()
+                    .and_then(|rank| index.source_selection(rank))
+                {
+                    // Earlier attaches must reach the first operation that
+                    // sources this child. A deferred read can also see the
+                    // attaches that operation's targets forward, including
+                    // `sourceDir()` siblings, and later attaches in the
+                    // caller. Those carry no branch membership, so they can
+                    // include an attach in the other arm.
+                    let cut = selection.first_source_slot();
+                    let before = selected(&selection);
                     calls.retain(|call| {
-                        index.semantic_calls()[call.slot].range().start() >= offset ||
+                        call.slot >= cut ||
                             before
                                 .binary_search_by_key(&call.slot, |entry| entry.slot)
                                 .is_ok()
@@ -432,25 +440,15 @@ impl<'db> File {
             calls.band(db),
         )
     }
+}
 
-    /// All eager call offsets keyed by rank, one per call even for sourceDir().
-    #[salsa::tracked(returns(ref))]
-    fn source_attach_offsets(self, db: &'db dyn Db) -> FxHashMap<SourceRank, TextSize> {
-        let index = self.semantic_index(db);
-        let mut offsets = FxHashMap::default();
-        let mut previous = None;
-        for site in self.source_sites(db) {
-            let offset = site.offset();
-            if previous == Some(offset) {
-                continue;
-            }
-            previous = Some(offset);
-            if let Some(rank) = index.source_rank(offset) {
-                offsets.insert(rank, offset);
-            }
-        }
-        offsets
-    }
+/// An operation's selected and possible occurrences in slot order.
+fn selected(selection: &SourceSelection) -> Vec<Occurrence> {
+    selection
+        .occurrences()
+        .into_iter()
+        .map(|(slot, visible)| Occurrence { slot, visible })
+        .collect()
 }
 
 impl InheritedLayers {

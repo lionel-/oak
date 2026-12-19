@@ -11,6 +11,7 @@ use rustc_hash::FxHashSet;
 use super::scan::FlowState;
 use crate::name_set::NameSet;
 use crate::semantic_index::AttachCandidates;
+use crate::semantic_index::AttachOccurrence;
 use crate::semantic_index::AttachSite;
 use crate::semantic_index::UseKind;
 
@@ -20,7 +21,7 @@ pub(super) type PossibleAttaches = Arc<FxHashSet<AttachSite>>;
 pub(super) struct FlowAttaches {
     // Parallel so the imports resolver can borrow the chosen package order.
     packages: Vec<String>,
-    ranges: Vec<TextRange>,
+    chosen: Vec<Chosen>,
     possible: PossibleAttaches,
     // The possible sites at entry to this scan unit. Only sites added
     // since then belong to this unit for diagnostic purposes.
@@ -29,6 +30,49 @@ pub(super) struct FlowAttaches {
     // An intersection need not be either arm's order. It can still index a
     // call, but cannot be used as the known prefix of a new witness.
     chosen_unwitnessed: bool,
+}
+
+/// One entry in the chosen package order. Its `node` in [`ChosenChains`]
+/// links back to the preceding entry.
+#[derive(Clone, Copy)]
+struct Chosen {
+    range: TextRange,
+    occurrence: AttachOccurrence,
+    node: u32,
+}
+
+/// Truncating a chosen order leaves its links intact so earlier `source()`
+/// calls keep their selections. At a join, the scan reuses the common
+/// prefix and adds links only for entries it keeps beyond that prefix.
+#[derive(Default)]
+pub(super) struct ChosenChains {
+    links: Vec<(AttachOccurrence, Option<u32>)>,
+}
+
+impl ChosenChains {
+    fn push(&mut self, occurrence: AttachOccurrence, parent: Option<u32>) -> u32 {
+        let node = self.links.len() as u32;
+        self.links.push((occurrence, parent));
+        node
+    }
+
+    pub(super) fn link(&self, node: u32) -> (AttachOccurrence, Option<u32>) {
+        self.links[node as usize]
+    }
+
+    #[cfg(feature = "testing")]
+    pub(super) fn len(&self) -> usize {
+        self.links.len()
+    }
+}
+
+/// The attaches reaching a `source()` operation. Until the walk assigns a
+/// rank, the scan keeps this input with the call's resolution.
+#[derive(Default)]
+pub(super) struct OperationInput {
+    /// The last entry of the chosen order, in [`ChosenChains`].
+    pub(super) selected: Option<u32>,
+    pub(super) possible: Option<PossibleAttaches>,
 }
 
 /// A child can append packages but cannot change the parent's prefix.
@@ -84,7 +128,7 @@ impl FlowAttaches {
     pub(super) fn leave_lazy(&mut self, parent: LazyParent) {
         stdext::soft_assert!(self.len() >= parent.len);
         self.packages.truncate(parent.len);
-        self.ranges.truncate(parent.len);
+        self.chosen.truncate(parent.len);
         self.possible = parent.possible;
         self.inherited = parent.inherited;
         self.arms = parent.arms;
@@ -98,7 +142,7 @@ impl FlowAttaches {
     pub(super) fn packages_since(&self, mark: usize) -> impl Iterator<Item = (&String, TextRange)> {
         self.packages
             .iter()
-            .zip(self.ranges.iter().copied())
+            .zip(self.chosen.iter().map(|chosen| chosen.range))
             .skip(mark)
     }
 
@@ -106,24 +150,31 @@ impl FlowAttaches {
         self.packages.len()
     }
 
-    pub(super) fn push(&mut self, package: String, range: TextRange) {
-        self.packages.push(package);
-        self.ranges.push(range);
+    pub(super) fn push(&mut self, site: AttachSite, chains: &mut ChosenChains) {
+        let parent = self.chosen.last().map(|chosen| chosen.node);
+        self.chosen.push(Chosen {
+            range: site.range,
+            occurrence: site.occurrence,
+            node: chains.push(site.occurrence, parent),
+        });
+        self.packages.push(site.package);
     }
 
+    /// Compares written ranges, which identify one evaluation each as long
+    /// as a scan unit visits each written attach once.
     pub(super) fn common_prefix(&self, other: &Self) -> usize {
-        self.ranges
+        self.chosen
             .iter()
-            .zip(&other.ranges)
+            .zip(&other.chosen)
             .zip(self.packages.iter().zip(&other.packages))
-            .take_while(|((a, b), (p, q))| a == b && p == q)
+            .take_while(|((a, b), (p, q))| a.range == b.range && p == q)
             .count()
     }
 
     pub(super) fn prefix(&self, end: usize) -> Self {
         Self {
             packages: self.packages[..end].to_vec(),
-            ranges: self.ranges[..end].to_vec(),
+            chosen: self.chosen[..end].to_vec(),
             inherited: self.inherited.as_ref().map(Arc::clone),
             ..Default::default()
         }
@@ -131,7 +182,7 @@ impl FlowAttaches {
 
     pub(super) fn truncate(&mut self, watermark: usize) {
         self.packages.truncate(watermark);
-        self.ranges.truncate(watermark);
+        self.chosen.truncate(watermark);
         self.arms.retain(|arm| arm.replaced.end <= watermark);
     }
 
@@ -139,8 +190,12 @@ impl FlowAttaches {
         self.packages[mark..]
             .iter()
             .cloned()
-            .zip(self.ranges[mark..].iter().copied())
-            .map(|(package, range)| AttachSite { package, range })
+            .zip(&self.chosen[mark..])
+            .map(|(package, chosen)| AttachSite {
+                package,
+                range: chosen.range,
+                occurrence: chosen.occurrence,
+            })
     }
 
     pub(super) fn split_off(&mut self, mark: usize) -> Vec<AttachSite> {
@@ -148,9 +203,22 @@ impl FlowAttaches {
         self.packages
             .split_off(mark)
             .into_iter()
-            .zip(self.ranges.split_off(mark))
-            .map(|(package, range)| AttachSite { package, range })
+            .zip(self.chosen.split_off(mark))
+            .map(|(package, chosen)| AttachSite {
+                package,
+                range: chosen.range,
+                occurrence: chosen.occurrence,
+            })
             .collect()
+    }
+
+    /// Each operation shares both the chosen chain and the possible set
+    /// with the scan, even if many calls see the same attaches.
+    pub(super) fn operation_input(&self) -> OperationInput {
+        OperationInput {
+            selected: self.chosen.last().map(|chosen| chosen.node),
+            possible: self.possible(),
+        }
     }
 
     pub(super) fn possible(&self) -> Option<PossibleAttaches> {
@@ -231,11 +299,8 @@ impl FlowAttaches {
         }
     }
 
-    pub(super) fn unconfirmed(&mut self, package: &str, range: TextRange) {
-        self.include(AttachSite {
-            package: package.to_owned(),
-            range,
-        });
+    pub(super) fn unconfirmed(&mut self, site: AttachSite) {
+        self.include(site);
         self.invalidate_order();
     }
 

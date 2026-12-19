@@ -11,6 +11,7 @@ use biome_rowan::TextSize;
 use salsa::Setter;
 
 use crate::test_path::file_path;
+use crate::testing::install_library;
 use crate::tests::source_call_view::definition_line;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
@@ -175,4 +176,56 @@ fn test_inserting_and_removing_a_call_ahead_matches_a_fresh_lookup() {
         "main.R: x <- 1",
         "main.R: x <- 2"
     ]);
+}
+
+#[test]
+fn test_attaches_reaching_the_operation_backdate_across_edits() {
+    let (mut db, main, helpers) = setup("library(p); source('helpers.R')\n");
+    install_library(&mut db, &[
+        ("base", "export(library, source)", None, ""),
+        ("p", "export(x)", Some("x <- 1"), ""),
+        ("q", "export(x)", Some("x <- 2"), ""),
+    ]);
+    // The count is cumulative. Edits that preserve the reaching attaches
+    // should not rerun `eager_resolve()`.
+    for (text, expected, executions) in [
+        ("library(p); source('helpers.R')\n", &["p.R: x <- 1"][..], 1),
+        (
+            "# comment\nlibrary(p); source('helpers.R')\n",
+            &["p.R: x <- 1"],
+            1,
+        ),
+        (
+            "z <- 0; library(p); source('helpers.R')\n",
+            &["p.R: x <- 1"],
+            1,
+        ),
+        // Moving `library(p)` into `echo` changes what reaches the call
+        // head, but not what reaches `helpers.R`.
+        (
+            "source('helpers.R', echo = { library(p); FALSE })\n",
+            &["p.R: x <- 1"],
+            1,
+        ),
+        ("source('helpers.R'); library(p)\n", &[], 2),
+        (
+            "source('helpers.R', echo = { library(q); FALSE })\n",
+            &["q.R: x <- 2"],
+            3,
+        ),
+        (
+            "if (k) library(p); source('helpers.R', echo = { library(q); FALSE })\n",
+            &["q.R: x <- 2"],
+            4,
+        ),
+        (
+            "# comment\nif (k) library(p); source('helpers.R', echo = { library(q); FALSE })\n",
+            &["q.R: x <- 2"],
+            4,
+        ),
+    ] {
+        edit(&mut db, main, text);
+        assert_eq!(targets(&db, helpers), expected);
+        assert_eq!(db.executions(CALLER), executions);
+    }
 }

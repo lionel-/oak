@@ -1420,3 +1420,178 @@ fn a_dataset_that_stops_the_walk_also_ends_the_supplier_path() {
     assert!(supplier.ends_path());
     assert_eq!(report.supplying_package(&db), Some("front"));
 }
+
+const OPERATION_LIBRARIES: [Library; 5] = [
+    ("base", "export(library, source)", None, ""),
+    ("splines", "export(bs)", Some("bs <- function(x) x\n"), ""),
+    ("p", "export(bs)", Some("bs <- function(x) NULL\n"), ""),
+    ("q", "export(bs)", Some("bs <- function(x) 1\n"), ""),
+    (
+        "h",
+        "export(source)",
+        Some("source <- function(...) NULL\n"),
+        "",
+    ),
+];
+
+fn operation_files(main: &str, child: &str) -> (TestDb, File, File) {
+    let mut db = TestDb::new();
+    install_library(&mut db, &OPERATION_LIBRARIES);
+    let files = workspace_scripts(&mut db, &[("main.R", main), ("b.R", child)]);
+    (db, files[0], files[1])
+}
+
+fn bs_in_child(main: &str, child: &str) -> Readers {
+    let (db, _, child_file) = operation_files(main, child);
+    readers(&db, child_file, last(&db, child_file, "bs"))
+}
+
+#[test]
+fn a_source_operation_sees_the_attaches_that_reach_it_after_its_arguments() {
+    let splines = paths(&[
+        ("own", &["unindexed base?"]),
+        ("main.R", &["definitions splines splines.R:1:1"]),
+    ]);
+    for (main, expected) in [
+        (
+            "x <- 'old'\nsource('b.R', echo = { x <- 'new'; library(splines); FALSE })",
+            &splines,
+        ),
+        // `p` also exports `bs()`, but `splines` attaches in front of it.
+        (
+            "library(p); source('b.R', echo = { library(splines); FALSE })",
+            &splines,
+        ),
+        (
+            "if (k) library(p); source('b.R', echo = { library(splines); FALSE })",
+            &splines,
+        ),
+        (
+            "if (k) library(p) else source('b.R', echo = { library(splines); FALSE })",
+            &splines,
+        ),
+        (
+            "source('b.R', echo = { if (k) library(splines) else library(splines); FALSE })",
+            &splines,
+        ),
+        // `h` may supply `source()` but does not export `bs()`, so it
+        // cannot change which package supplies `bs()` in `b.R`.
+        (
+            "if (k) library(h); source('b.R', echo = { library(splines); FALSE })",
+            &splines,
+        ),
+        // Attaching `splines` again leaves it behind `p`.
+        (
+            "library(splines); library(p); source('b.R', echo = { library(splines); FALSE })",
+            &paths(&[
+                ("own", &["unindexed base?"]),
+                ("main.R", &["definitions p p.R:1:1"]),
+            ]),
+        ),
+    ] {
+        assert_eq!(bs_in_child(main, "bs(1)\n").paths, *expected);
+    }
+}
+
+#[test]
+fn the_head_of_a_source_call_keeps_its_own_candidates() {
+    // An attach in the arguments runs after the head is looked up.
+    let (db, main, _) = operation_files("source('b.R', echo = { if (k) library(h); FALSE })", "");
+    assert_eq!(
+        readers(&db, main, TextSize::from(0)).paths,
+        paths(&[("own", &["export base"])])
+    );
+
+    // If `h` attaches first, its `source()` competes with `base::source()`.
+    let (db, main, _) = operation_files(
+        "if (k) library(h); source('b.R', echo = { library(splines); FALSE })",
+        "",
+    );
+    assert_eq!(
+        readers(&db, main, last(&db, main, "source")).paths,
+        paths(&[("own", &["definitions h h.R:1:1?", "export base"])])
+    );
+}
+
+#[test]
+fn a_repeated_attach_is_a_separate_occurrence() {
+    // If `k`, `p` stays behind `q`. Otherwise the second `library(p)` puts
+    // it in front.
+    assert_eq!(
+        bs_in_child(
+            "if (k) library(p); library(q); library(p); source('b.R')",
+            "bs(1)\n"
+        )
+        .paths,
+        paths(&[
+            ("own", &["unindexed base?"]),
+            ("main.R", &[
+                "definitions p p.R:1:1?",
+                "definitions q q.R:1:1",
+            ])
+        ])
+    );
+    // With the repeat after `source()`, `q` wins on both paths.
+    assert_eq!(
+        bs_in_child(
+            "if (k) library(p); library(q); source('b.R'); library(p)",
+            "bs(1)\n"
+        )
+        .paths,
+        paths(&[
+            ("own", &["unindexed base?"]),
+            ("main.R", &["definitions q q.R:1:1",])
+        ])
+    );
+}
+
+#[test]
+fn alternating_operations_each_see_their_own_attaches() {
+    let readers = bs_in_child(
+        "library(p); source('b.R'); library(splines); source('b.R')",
+        "bs(1)\n",
+    );
+    assert_eq!(
+        readers.paths,
+        paths(&[
+            ("own", &["unindexed base?"]),
+            ("main.R", &["definitions p p.R:1:1"]),
+            ("main.R", &["definitions splines splines.R:1:1"]),
+        ])
+    );
+}
+
+#[test]
+fn the_child_sees_its_own_forwarded_attach_once() {
+    assert_eq!(
+        bs_in_child("source('b.R')", "library(splines)\nbs(1)\n").paths,
+        paths(&[
+            ("own", &["definitions splines splines.R:1:1"]),
+            ("main.R", &["definitions splines splines.R:1:1"]),
+        ])
+    );
+}
+
+#[test]
+fn a_deferred_read_keeps_attaches_before_the_operation_that_reach_it() {
+    let child = "f <- function() bs(1)\n";
+    assert_eq!(
+        bs_in_child(
+            "if (k) library(p); source('b.R', echo = { library(splines); FALSE }); library(q)",
+            child
+        )
+        .paths,
+        paths(&[
+            ("own", &["unindexed base?"]),
+            ("main.R", &["definitions q q.R:1:1",])
+        ])
+    );
+    // A sibling arm does not reach the operation.
+    assert_eq!(
+        bs_in_child("if (k) library(p) else source('b.R')", child).paths,
+        paths(&[
+            ("own", &["unindexed base?"]),
+            ("main.R", &["unindexed base?"])
+        ])
+    );
+}

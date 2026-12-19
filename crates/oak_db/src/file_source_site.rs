@@ -1,6 +1,7 @@
 use aether_path::FilePath;
 use biome_rowan::TextSize;
 use oak_semantic::semantic_index::SemanticCallKind;
+use oak_semantic::source_operation::SourceOperationLink;
 use oak_semantic::ScopeId;
 use rustc_hash::FxHashMap;
 
@@ -20,6 +21,7 @@ pub struct SourceSite {
     path: String,
     offset: TextSize,
     scope: ScopeId,
+    operation: Option<SourceOperationLink>,
 }
 
 impl SourceSite {
@@ -51,6 +53,12 @@ impl SourceSite {
     pub fn scope(&self) -> ScopeId {
         self.scope
     }
+
+    /// The load-time operation's rank and this target's position in load
+    /// order, including unresolved targets. `None` for a call in a lazy scope.
+    pub(crate) fn operation(&self) -> Option<SourceOperationLink> {
+        self.operation
+    }
 }
 
 #[salsa::tracked]
@@ -81,6 +89,7 @@ impl File {
                     path: path.clone(),
                     offset: call.offset(),
                     scope: call.scope(),
+                    operation: call.source_operation(),
                 })
             })
             .collect()

@@ -49,7 +49,9 @@ use aether_syntax::RNamespaceExpression;
 use aether_syntax::RRoot;
 use aether_syntax::RStringValue;
 use aether_syntax::RSyntaxKind;
+use attaches::ChosenChains;
 use attaches::FlowAttaches;
+use attaches::OperationInput;
 use biome_rowan::AstNode;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
@@ -96,6 +98,7 @@ use crate::resolver::ExportFact;
 use crate::resolver::ExportWrites;
 use crate::resolver::ImportsResolver;
 use crate::resolver::WriteKinds;
+use crate::semantic_index::AttachOccurrence;
 use crate::semantic_index::AttachSite;
 use crate::semantic_index::CalleeKind;
 use crate::semantic_index::CapturedRegion;
@@ -119,6 +122,9 @@ use crate::semantic_index::SymbolTableBuilder;
 use crate::semantic_index::Use;
 use crate::semantic_index::UseId;
 use crate::semantic_index::UseKind;
+#[cfg(feature = "testing")]
+use crate::source_operation::SelectionCounts;
+use crate::source_operation::SourceOperations;
 use crate::use_def_map::Bindings;
 use crate::use_def_map::UseDefMapBuilder;
 use crate::value::Value;
@@ -254,6 +260,13 @@ struct ScanState {
     // Package order on every path so far, possible sites and direct branch
     // witnesses. A lazy body inherits masks but not the parent's witnesses.
     attached_so_far: FlowAttaches,
+    // `attached_so_far` and its copies share the links of their chosen orders.
+    chosen_chains: ChosenChains,
+    next_attach_occurrence: u32,
+    // Candidates of a dynamic attach that names no package. The walk emits
+    // no `Attach` call for them, so they are the only occurrences without
+    // a slot.
+    slotless_candidates: FxHashSet<AttachOccurrence>,
     // Attach sites from the hooks of the current scan unit, the file or a
     // lazy owner. Each hook scanned later starts with them as possible
     // sites, and `end_scan()` merges them for the walk of the unit's lazy
@@ -319,6 +332,10 @@ struct WalkState {
     // ancestor scope)`.
     lazy_snapshots: FxHashMap<(ScopeId, SymbolId, ScopeId), EnclosingSnapshotId>,
     semantic_calls: Vec<SemanticCall>,
+    // Only occurrences in `ScanState::slotless_candidates` may lack a slot.
+    attach_slots: FxHashMap<AttachOccurrence, usize>,
+    // Each operation's first `Source` slot and scan input, indexed by `SourceRank`.
+    source_operations: Vec<(usize, OperationInput)>,
     namespace_accesses: Vec<NamespaceAccess>,
 }
 
@@ -373,6 +390,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 import_dependent_write: false,
                 frames_with_unordered_hooks: FxHashSet::default(),
                 attached_so_far: FlowAttaches::default(),
+                chosen_chains: ChosenChains::default(),
+                next_attach_occurrence: 0,
+                slotless_candidates: FxHashSet::default(),
                 hook_masks: FxHashSet::default(),
                 mask_only_attaches: FxHashSet::default(),
                 back_edges: Vec::new(),
@@ -397,6 +417,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 enclosing_snapshots: FxHashMap::default(),
                 lazy_snapshots: FxHashMap::default(),
                 semantic_calls: Vec::new(),
+                attach_slots: FxHashMap::default(),
+                source_operations: Vec::new(),
                 namespace_accesses: Vec::new(),
             },
         }
@@ -514,6 +536,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .clone();
         let (export_writes, export_values, export_callees) =
             self.sourced_report(&file_final_bindings);
+        let source_operations = self.publish_source_operations();
 
         let symbol_tables = self
             .walk
@@ -556,10 +579,65 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             export_callees,
             self.walk.independent_skips,
             source_calls,
+            source_operations,
         );
         #[cfg(feature = "testing")]
         let index = index.with_static_reads(records.static_reads);
         index
+    }
+
+    /// Only attaches the walk emits enter the chosen order, so every selected
+    /// occurrence must have a slot. Of the possible occurrences, only those
+    /// in `slotless_candidates` may lack a slot and be omitted.
+    fn publish_source_operations(&mut self) -> SourceOperations {
+        // `operations` owns every input until publication ends. No two
+        // possible sets can reuse the same `Arc` address during that time,
+        // so the address identifies a shared set.
+        let operations = std::mem::take(&mut self.walk.source_operations);
+        let chains = &self.scan.chosen_chains;
+        let slots = &self.walk.attach_slots;
+        let slotless = &self.scan.slotless_candidates;
+        let mut builder = SourceOperations::builder();
+        #[cfg(feature = "testing")]
+        let mut counts = SelectionCounts {
+            selected: chains.len(),
+            possible: 0,
+        };
+        #[cfg(feature = "testing")]
+        let mut counted = FxHashSet::default();
+        for (first_source_slot, input) in &operations {
+            let selected = builder.publish_chain(input.selected, |node| {
+                let (occurrence, parent) = chains.link(node);
+                match slots.get(&occurrence) {
+                    Some(&slot) => (slot, parent),
+                    None => panic!("Selected attach occurrence {occurrence:?} has no slot"),
+                }
+            });
+            let possible = input.possible.as_ref().and_then(|possible| {
+                let key = Arc::as_ptr(possible) as usize;
+                #[cfg(feature = "testing")]
+                if counted.insert(key) {
+                    counts.possible += possible.len();
+                }
+                builder.publish_possible(key, || {
+                    possible
+                        .iter()
+                        .filter_map(|site| match slots.get(&site.occurrence) {
+                            Some(&slot) => Some(slot),
+                            None if slotless.contains(&site.occurrence) => None,
+                            None => panic!(
+                                "Possible attach occurrence {:?} has no slot",
+                                site.occurrence
+                            ),
+                        })
+                        .collect()
+                })
+            });
+            builder.push(*first_source_slot, selected, possible);
+        }
+        #[cfg(feature = "testing")]
+        builder.set_construction_counts(counts);
+        builder.finish()
     }
 
     /// Report non-exported writes, closure `<<-` targets, delayed writes and

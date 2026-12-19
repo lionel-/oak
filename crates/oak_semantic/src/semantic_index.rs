@@ -23,6 +23,13 @@ use url::Url;
 use crate::effects::FrameReads;
 use crate::resolver::ExportFact;
 use crate::resolver::ExportWrites;
+use crate::source_operation::SelectedLink;
+use crate::source_operation::SelectedNode;
+#[cfg(feature = "testing")]
+use crate::source_operation::SelectionCounts;
+use crate::source_operation::SourceOperationLink;
+use crate::source_operation::SourceOperations;
+use crate::source_operation::SourceSelection;
 use crate::use_def_map::Bindings;
 use crate::use_def_map::SourceCallBindings;
 use crate::use_def_map::UseDefMap;
@@ -136,6 +143,7 @@ pub struct SemanticIndex {
     independent_skips: FxHashMap<(ScopeId, DefinitionId), CalleeKind>,
 
     source_calls: SourceCallBindings,
+    source_operations: SourceOperations,
 
     // See `SemanticIndex::static_reads()`.
     #[cfg(feature = "testing")]
@@ -166,12 +174,14 @@ impl SemanticIndex {
         export_callees: FxHashMap<String, ExportFact<CalleeKind>>,
         independent_skips: FxHashMap<(ScopeId, DefinitionId), CalleeKind>,
         source_calls: SourceCallBindings,
+        source_operations: SourceOperations,
     ) -> Self {
         let has_attaches = semantic_calls
             .iter()
             .any(|call| matches!(call.kind, SemanticCallKind::Attach { .. }));
         let partial_attach_slots = (has_attaches &&
             (!attach_candidates.is_empty() ||
+                source_operations.has_possible() ||
                 semantic_calls.iter().any(|call| {
                     matches!(call.kind, SemanticCallKind::Attach {
                         region: AttachRegion::Unknown | AttachRegion::Conditional { .. },
@@ -209,6 +219,7 @@ impl SemanticIndex {
             export_callees,
             independent_skips,
             source_calls,
+            source_operations,
             #[cfg(feature = "testing")]
             static_reads: Vec::new(),
         }
@@ -511,8 +522,10 @@ impl SemanticIndex {
             )
     }
 
-    /// Candidates reaching this exact use or source-call start. A sibling
-    /// arm's attaches do not reach the call even when they precede it in text.
+    /// Candidates reaching this use, excluding attaches in a sibling arm
+    /// even if they occur earlier in the text. At the head of `source()`,
+    /// this excludes argument effects. See [`Self::source_selection()`]
+    /// for the attaches that reach the sourced files.
     pub fn attach_candidates_at_start(
         &self,
         start: TextSize,
@@ -559,7 +572,38 @@ impl SemanticIndex {
     /// A single-file call at file scope, outside loops and dead code.
     pub fn direct_source_rank(&self, offset: TextSize) -> Option<SourceRank> {
         self.source_rank(offset)
-            .filter(|&rank| self.source_calls.direct_target(rank).is_some())
+            .filter(|&rank| self.direct_source(rank))
+    }
+
+    /// Whether `rank` identifies a resolved single-file call into file
+    /// scope outside loops and dead code. See [`Self::direct_source_rank()`]
+    /// for lookup by offset.
+    pub fn direct_source(&self, rank: SourceRank) -> bool {
+        self.source_calls.direct_target(rank).is_some()
+    }
+
+    /// The attaches reaching load-time `source()` operation `rank`, including
+    /// those from its arguments but excluding those forwarded by its targets.
+    /// Returns `None` for an unrecorded rank.
+    pub fn source_selection(&self, rank: SourceRank) -> Option<SourceSelection<'_>> {
+        self.source_operations.selection(rank)
+    }
+
+    /// All links reachable from [`SourceSelection::selected()`], in node
+    /// order. Each parent precedes its children.
+    pub fn selected_links(&self) -> impl Iterator<Item = (SelectedNode, &SelectedLink)> {
+        self.source_operations.links().iter()
+    }
+
+    /// Counts for the scan and the published index, respectively. The scan
+    /// counts all chosen links, even those no operation uses, and the
+    /// possible sets referenced by operations.
+    #[cfg(feature = "testing")]
+    pub fn selection_counts(&self) -> (SelectionCounts, SelectionCounts) {
+        (
+            self.source_operations.construction_counts(),
+            self.source_operations.published_counts(),
+        )
     }
 
     /// Possible file-scope writes after a direct call, ordered writes
@@ -1598,6 +1642,7 @@ pub struct SemanticCall {
     pub(crate) kind: SemanticCallKind,
     pub(crate) range: TextRange,
     pub(crate) scope: ScopeId,
+    pub(crate) operation: Option<SourceOperationLink>,
 }
 
 /// Coverage established by flow. Lack of evidence for full coverage does not
@@ -1613,7 +1658,15 @@ pub enum PathCoverage {
 pub(crate) struct AttachSite {
     pub(crate) package: String,
     pub(crate) range: TextRange,
+    pub(crate) occurrence: AttachOccurrence,
 }
+
+/// Identifies one attach evaluation in the scan. A package and range alone
+/// cannot distinguish two files that forward the same package through one
+/// `sourceDir()` call. The walk maps each emitted occurrence to its own
+/// `Attach` slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct AttachOccurrence(pub(crate) u32);
 
 /// Consecutive uses share a single reaching set until attach flow changes.
 pub(crate) type AttachCandidates = FxHashMap<TextSize, Arc<FxHashSet<AttachSite>>>;
@@ -1696,6 +1749,13 @@ impl SemanticCall {
 
     pub fn scope(&self) -> ScopeId {
         self.scope
+    }
+
+    /// The rank for [`SemanticIndex::source_selection()`] and this target's
+    /// position in load order. Returns `None` for an attach or a `source()`
+    /// call in a lazy scope.
+    pub fn source_operation(&self) -> Option<SourceOperationLink> {
+        self.operation
     }
 }
 

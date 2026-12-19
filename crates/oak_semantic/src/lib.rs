@@ -7,6 +7,7 @@ pub mod name_set;
 pub mod resolver;
 pub mod semantic_index;
 pub mod signature;
+pub mod source_operation;
 pub mod stubs;
 pub mod use_def_map;
 pub mod value;
