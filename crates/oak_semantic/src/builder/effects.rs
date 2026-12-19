@@ -37,12 +37,8 @@ use crate::name_set::NameSet;
 use crate::resolver::ImportsResolver;
 use crate::semantic_index::AmbiguityReason;
 use crate::semantic_index::CalleeContinuation;
-use crate::semantic_index::CalleeDependency;
-use crate::semantic_index::CalleeSite;
-use crate::semantic_index::CalleeUsage;
 use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
-use crate::semantic_index::SemanticDiagnostic;
 use crate::semantic_index::UseKind;
 
 /// What the scan needs from a call's declaration.
@@ -580,15 +576,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// one call, attach and lazy reasons are recorded before local ones, and
     /// a witness from a loop's back edge comes last.
     fn record_ambiguity(&mut self, name: &str, call_range: TextRange, reason: AmbiguityReason) {
-        if self.scan.cursor.dead || !self.scan.ambiguous_calls.insert(call_range) {
+        if self.scan.cursor.dead {
             return;
         }
-        self.diagnostics
-            .push(SemanticDiagnostic::AmbiguousCalleeResolution {
-                name: name.to_string(),
-                call_range,
-                reason,
-            });
+        self.records.add_first_ambiguity(name, call_range, reason);
     }
 
     /// Report the immediate ambiguity of the callees a declaration's static
@@ -604,10 +595,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             return;
         }
         for import in callee_imports {
-            if !self
-                .value_lookups
-                .insert((import.call_range, import.continuation))
-            {
+            if !self.records.record_value_lookup(&import) {
                 continue;
             }
             if let Some(reason) = import.ambiguity {
@@ -620,23 +608,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     competitor,
                 );
             }
-            self.scan
-                .call_resolutions
-                .entry(import.call_range)
-                .or_default()
-                .value_dependencies
-                .push(self.callee_dependencies.len());
-            self.callee_dependencies.push(CalleeDependency {
-                frame_reads: FrameReads::default(),
-                name: import.name,
-                range: import.call_range,
-                usage: CalleeUsage::Value,
-                site: CalleeSite::ScanOnly {
-                    head: import.head,
-                    kind: import.kind,
-                },
-                continuation: import.continuation,
-            });
         }
     }
 }

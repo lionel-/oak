@@ -125,7 +125,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.scan.write_summaries.clear();
 
         // Each lazy body is scanned once, so its entry can be consumed.
-        match self.scan.body_scans.remove(&range) {
+        match self.records.body_scans.remove(&range) {
             // The file scope has no entry: nothing is inherited, so start clean.
             None => {
                 self.scan.bound_so_far.clear();
@@ -328,7 +328,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if !self.scan.cursor.dead && self.in_eager_attach_flow() {
             self.scan.attached_so_far.record_candidates(
                 node.text_trimmed_range().start(),
-                &mut self.scan.attach_candidates,
+                &mut self.records.attach_candidates,
             );
         }
     }
@@ -386,7 +386,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     this.assignment_value(value)
                 });
                 if assigned.kind().skips(UseKind::Function) && assigned.lookups().is_empty() {
-                    self.scan.independent_skips.insert(range, assigned.kind());
+                    self.records
+                        .independent_skips
+                        .insert(range, assigned.kind());
                 }
                 assigned
             },
@@ -513,7 +515,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let root = if is_super_assignment(bin) {
             None
         } else {
-            replacement_root(target, &self.scan.call_resolutions)
+            replacement_root(target, &self.records.call_resolutions)
         };
         let Some(root) = root else {
             self.invalidate_target(Some(target));
@@ -748,7 +750,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             return;
         }
 
-        self.diagnostics
+        self.records
+            .diagnostics
             .push(SemanticDiagnostic::AmbiguousAttachOrder {
                 packages: kept.into_iter().map(String::from).collect(),
                 consequence_packages: consequence.into_iter().map(String::from).collect(),
@@ -776,7 +779,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             return;
         };
         for site in sites {
-            self.scan
+            self.records
                 .attach_effect_ends
                 .entry(site.range.start())
                 .or_default()
@@ -866,7 +869,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             return;
         }
         let entry = self
-            .scan
+            .records
             .call_resolutions
             .entry(call.syntax().text_trimmed_range())
             .or_default();
@@ -919,7 +922,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             continuation,
         } = effects;
         if source.is_some() || attach.is_some() {
-            self.scan
+            self.records
                 .call_resolutions
                 .entry(call.syntax().text_trimmed_range())
                 .or_default()
@@ -960,8 +963,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             return;
         }
 
-        self.scan.has_dynamic_source |= dynamic_source;
-        self.scan.has_dynamic_attach |= dynamic_attach;
+        self.records.has_dynamic_source |= dynamic_source;
+        self.records.has_dynamic_attach |= dynamic_attach;
         if dynamic_attach && attach.is_none() {
             self.scan.attached_so_far.invalidate_order();
             // Not attached, but each candidate may supply a later callee:
@@ -984,7 +987,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             let coverage = (!dynamic_attach && effect_selection != EffectSelection::Disputed)
                 .then_some(PathCoverage::Full);
             self.record_attach(&package, call_range, coverage);
-            self.scan
+            self.records
                 .call_resolutions
                 .entry(call_range)
                 .or_default()
@@ -1008,13 +1011,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             if !self.scan.cursor.dead && self.in_eager_attach_flow() {
                 self.scan
                     .attached_so_far
-                    .record_candidates(range.start(), &mut self.scan.attach_candidates);
+                    .record_candidates(range.start(), &mut self.records.attach_candidates);
             }
             let single_path = paths.len() == 1;
             for sourced in paths {
                 let (resolutions, is_file) =
                     self.scan_source_call(&sourced, range, destination, coverage);
-                let call = self.scan.call_resolutions.entry(range).or_default();
+                let call = self.records.call_resolutions.entry(range).or_default();
                 call.single_file = single_path && is_file;
                 let entries = &mut call.source;
 
@@ -1106,7 +1109,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.scan_quoted_block_in_caller(quoted, expr);
             }
         }
-        self.scan
+        self.records
             .call_resolutions
             .entry(call.syntax().text_trimmed_range())
             .or_default()
@@ -1164,7 +1167,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let Ok(args) = call.arguments() else { return };
         let items = args.items();
         let string_sites: Vec<_> = self
-            .scan
+            .records
             .call_resolutions
             .get(&call.syntax().text_trimmed_range())
             .map(|resolution| {
@@ -1260,7 +1263,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             self.scan.enclosing_selection = enclosing;
         }
         let resolution = self
-            .scan
+            .records
             .call_resolutions
             .entry(call.syntax().text_trimmed_range())
             .or_default();
@@ -1405,7 +1408,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                                 self.record_sites(name.clone(), site, competitor);
                             }
                         }
-                        self.scan.eager_bindings.insert(range, scope.bindings);
+                        self.records.eager_bindings.insert(range, scope.bindings);
                     }
                 },
 
@@ -1425,7 +1428,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// ambiguity diagnostics for calls it would have annotated go silent
     /// instead of firing; this stands in for that missing signal.
     fn record_uninstalled_package(&mut self, package: String, call_range: TextRange) {
-        self.diagnostics
+        self.records
+            .diagnostics
             .push(SemanticDiagnostic::UninstalledPackage {
                 package,
                 range: call_range,
@@ -1584,7 +1588,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             } else {
                 self.record_binding(binding.name.clone(), range, |_| FlowValue::unknown());
             }
-            self.scan
+            self.records
                 .call_resolutions
                 .entry(range)
                 .or_default()
@@ -1604,7 +1608,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     fn scan_super_binding_package(&mut self, name: &str, range: TextRange) {
         let attached = self.scan.attach_search_path();
         if let Some(package) = self.resolver.binding_package(name, &attached) {
-            self.scan.super_binding_packages.insert(range, package);
+            self.records.super_binding_packages.insert(range, package);
         }
     }
 
@@ -1896,7 +1900,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// definition can rule out a mask (see `ScanState::attached_on_entry`).
     fn record_enclosing_flow(&mut self, body: &RSyntaxNode) {
         let entry = self.body_scan(body);
-        self.scan
+        self.records
             .body_scans
             .insert(body.text_trimmed_range(), entry);
     }
@@ -2136,7 +2140,6 @@ fn names_unknown_binding(name: &str) -> bool {
 ///   once by the walk.
 #[derive(Default)]
 pub(super) struct CallResolution {
-    pub(super) value_dependencies: Vec<usize>,
     pub(super) continuation: CalleeContinuation,
     pub(super) arguments: ArgumentEffects,
     pub(super) attach: Option<(String, Option<PathCoverage>)>,
@@ -2260,7 +2263,10 @@ impl<R: ImportsResolver> ScopeContext for ScanBindings<'_, R> {
 
     #[cfg(feature = "testing")]
     fn record_static_read(&mut self, range: TextRange, value: &Value) {
-        self.builder.scan.static_reads.push((range, value.clone()));
+        self.builder
+            .records
+            .static_reads
+            .push((range, value.clone()));
     }
 }
 

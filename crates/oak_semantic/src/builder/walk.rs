@@ -51,15 +51,11 @@ use super::CallHead;
 use super::SemanticIndexBuilder;
 use crate::effects::AssignBinding;
 use crate::effects::EffectSite;
-use crate::effects::FrameReads;
 use crate::effects::QuoteHole;
 use crate::effects::ResolvedArgumentEffect;
 use crate::effects::TargetAccess;
 use crate::resolver::ImportsResolver;
 use crate::semantic_index::AttachRegion;
-use crate::semantic_index::CalleeDependency;
-use crate::semantic_index::CalleeSite;
-use crate::semantic_index::CalleeUsage;
 use crate::semantic_index::CapturedRegion;
 use crate::semantic_index::Definition;
 use crate::semantic_index::DefinitionId;
@@ -135,7 +131,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     self.walk_assignment(bin);
                 } else {
                     let range = bin.syntax().text_trimmed_range();
-                    let reads_lhs = match self.scan.call_resolutions.get(&range) {
+                    let reads_lhs = match self.records.call_resolutions.get(&range) {
                         Some(resolution) if !resolution.assign.is_empty() => {
                             // Pure binding operators such as `x := expr` do not
                             // read their LHS. `%<>%` is compound and acts like
@@ -259,38 +255,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         match (function_head(head.clone()), head) {
             (CallHead::Bare { name, range, kind }, _) => {
                 let id = self.add_use(&name, range, kind);
-                let Some(resolution) = self.scan.call_resolutions.get(&call) else {
-                    return;
-                };
-                for &slot in &resolution.value_dependencies {
-                    let dependency = match self.callee_dependencies.get_mut(slot) {
-                        Some(dependency) => dependency,
-                        None => panic!("Missing callee dependency at slot {slot}"),
-                    };
-                    dependency.site = CalleeSite::Indexed(id);
-                }
-                if resolution.attach.is_some() || !resolution.source.is_empty() {
-                    self.callee_dependencies.push(CalleeDependency {
-                        name: name.to_string(),
-                        site: CalleeSite::Indexed(id),
-                        continuation: resolution.continuation,
-                        range: call,
-                        usage: CalleeUsage::Effects,
-                        frame_reads: FrameReads::default(),
-                    });
-                }
-                // The lookups recorded at the arguments rely on the callee's
-                // declaration, which a sourcing context can shadow.
-                if !resolution.lookups.is_empty() {
-                    self.callee_dependencies.push(CalleeDependency {
-                        name: name.to_string(),
-                        site: CalleeSite::Indexed(id),
-                        continuation: resolution.continuation,
-                        range: call,
-                        usage: CalleeUsage::Lookups,
-                        frame_reads: resolution.frame_reads.clone(),
-                    });
-                }
+                self.records.link_call_head(call, &name, id);
             },
             // An escaped identifier still has a use even when the scan
             // cannot resolve its spelling to a declaration.
@@ -488,7 +453,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let scope = self.current_scope;
         let first_target_use = self.walk.uses[scope].len();
         // Walking the target consumes its argument effects.
-        let root = replacement_root(target, &self.scan.call_resolutions);
+        let root = replacement_root(target, &self.records.call_resolutions);
         self.walk_expression(target);
 
         let Some(root) = root else {
@@ -573,7 +538,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     fn walk_semantic_call(&mut self, call: &aether_syntax::RCall) {
         let range = call.syntax().text_trimmed_range();
         if let Some((package, coverage)) = self
-            .scan
+            .records
             .call_resolutions
             .get(&range)
             .and_then(|resolution| resolution.attach.clone())
@@ -582,7 +547,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
 
         if self
-            .scan
+            .records
             .call_resolutions
             .get(&range)
             .is_some_and(|resolution| !resolution.source.is_empty())
@@ -591,7 +556,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
 
         if self
-            .scan
+            .records
             .call_resolutions
             .get(&range)
             .is_some_and(|resolution| !resolution.assign.is_empty())
@@ -628,10 +593,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if coverage != Some(PathCoverage::Full) {
             return AttachRegion::Unknown;
         }
-        let end = self.scan.attach_effect_ends.get(&offset).and_then(|ends| {
-            ends.iter()
-                .find_map(|(site_package, end)| (site_package == package).then_some(*end))
-        });
+        let end = self
+            .records
+            .attach_effect_ends
+            .get(&offset)
+            .and_then(|ends| {
+                ends.iter()
+                    .find_map(|(site_package, end)| (site_package == package).then_some(*end))
+            });
 
         match end {
             Some(end) => AttachRegion::Conditional { end },
@@ -660,7 +629,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // Read back what the scan cached: the sourced files, each with its
         // resolution. The scan is the single point that extracts the paths and
         // consults `resolve_source`, so the walk never re-parses or re-resolves.
-        let (sourced, single_file) = match self.scan.call_resolutions.get(&range) {
+        let (sourced, single_file) = match self.records.call_resolutions.get(&range) {
             Some(resolution) => (resolution.source.clone(), resolution.single_file),
             None => return,
         };
@@ -761,7 +730,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
         // Read back the bindings the scan extracted (their presence is what the
         // caller checked before dispatching here).
-        let bindings = match self.scan.call_resolutions.get(&range) {
+        let bindings = match self.records.call_resolutions.get(&range) {
             Some(resolution) => resolution.assign.clone(),
             None => return,
         };
@@ -773,7 +742,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// scan recognized, after its operands were collected as uses.
     fn walk_assign_operator(&mut self, bin: &RBinaryExpression) {
         let range = bin.syntax().text_trimmed_range();
-        let bindings = match self.scan.call_resolutions.get(&range) {
+        let bindings = match self.records.call_resolutions.get(&range) {
             Some(resolution) if !resolution.assign.is_empty() => resolution.assign.clone(),
             _ => return,
         };
@@ -864,7 +833,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // Install the scanned names the descent recorded for this body,
                 // before collecting so lazy children inside can see them via
                 // `scope_binds_anywhere()`.
-                match self.scan.eager_bindings.remove(&range) {
+                match self.records.eager_bindings.remove(&range) {
                     Some(bound) => self.scan.bound_anywhere[scope] = bound,
                     None => {
                         // An eager NSE scope is reachable only through the scan
@@ -926,7 +895,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     fn take_argument_lookups(&mut self, call: &RCall) -> Vec<PublishedLookup> {
-        self.scan
+        self.records
             .call_resolutions
             .get_mut(&call.syntax().text_trimmed_range())
             .map(|resolution| mem::take(&mut resolution.lookups))
@@ -935,7 +904,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
     fn take_argument_effects(&mut self, call: &RCall) -> ArgumentEffects {
         let Some(resolution) = self
-            .scan
+            .records
             .call_resolutions
             .get_mut(&call.syntax().text_trimmed_range())
         else {
@@ -1015,7 +984,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.add_possible_caller_definition(self.current_scope, name, kind, range, false);
             }
         }
-        if let Some(proof) = self.scan.independent_skips.get(&range) {
+        if let Some(proof) = self.records.independent_skips.get(&range) {
             self.walk
                 .independent_skips
                 .insert((self.current_scope, def_id), *proof);
@@ -1305,7 +1274,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 .scope_binding_site(target, name, UseKind::Value)
                 .and_then(EffectSite::witness)
             {
-                self.diagnostics
+                self.records
+                    .diagnostics
                     .push(SemanticDiagnostic::AmbiguousSuperAssignment {
                         name: name.to_string(),
                         range,
@@ -1326,11 +1296,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// The scan recorded the package at the site (`scan_super_binding_package()`),
     /// since by now `attached_so_far` also holds attaches made later in the unit.
     fn super_name_is_locked(&mut self, name: &str, range: TextRange) -> bool {
-        let Some(package) = self.scan.super_binding_packages.remove(&range) else {
+        let Some(package) = self.records.super_binding_packages.remove(&range) else {
             return false;
         };
 
-        self.diagnostics
+        self.records
+            .diagnostics
             .push(SemanticDiagnostic::LockedSuperAssignment {
                 name: name.to_string(),
                 package,

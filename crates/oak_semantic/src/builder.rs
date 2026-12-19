@@ -64,12 +64,12 @@ use oak_core::syntax_ext::RCallExt;
 use oak_core::syntax_ext::RIdentifierExt;
 use oak_index_vec::Idx;
 use oak_index_vec::IndexVec;
+use records::SiteRecords;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 use scan::ArgumentEffects;
 use scan::AttachStatus;
 use scan::BindingSites;
-use scan::BodyScan;
 use scan::CallResolution;
 use scan::DeferredBody;
 use scan::FileExit;
@@ -91,10 +91,7 @@ use crate::effects::ResolvedArgumentEffect;
 use crate::name_set::NameSet;
 use crate::resolver::ExportWrites;
 use crate::resolver::ImportsResolver;
-use crate::semantic_index::AttachCandidates;
 use crate::semantic_index::AttachSite;
-use crate::semantic_index::CalleeContinuation;
-use crate::semantic_index::CalleeDependency;
 use crate::semantic_index::CalleeKind;
 use crate::semantic_index::CapturedRegion;
 use crate::semantic_index::CapturedRegions;
@@ -110,7 +107,6 @@ use crate::semantic_index::Scope;
 use crate::semantic_index::ScopeId;
 use crate::semantic_index::ScopeKind;
 use crate::semantic_index::SemanticCall;
-use crate::semantic_index::SemanticDiagnostic;
 use crate::semantic_index::SemanticIndex;
 use crate::semantic_index::SymbolFlags;
 use crate::semantic_index::SymbolId;
@@ -127,6 +123,7 @@ mod body_names;
 mod callee;
 mod control;
 mod effects;
+mod records;
 mod scan;
 mod super_targets;
 mod walk;
@@ -158,22 +155,28 @@ struct SemanticIndexBuilder<R: ImportsResolver> {
     resolver: R,
     scopes: IndexVec<ScopeId, Scope>,
     current_scope: ScopeId,
-    // Diagnostics collected during the build and logged on `finish()`. A minimal
-    // channel for now, no user-facing surface.
-    diagnostics: Vec<SemanticDiagnostic>,
-    // Both passes contribute: the scan records the callees static evaluation
-    // consulted as soon as their effects resolve, and the walk records the
-    // callees of the attach and source calls it emits. Sorted on `finish()`.
-    callee_dependencies: Vec<CalleeDependency>,
-    // Several effects can read one binding's lookups. Deduplicate their
-    // `CalleeUsage::Value` dependencies by call range and continuation. Keep effect
-    // dependencies at the same range separate.
-    value_lookups: FxHashSet<(TextRange, CalleeContinuation)>,
+    // Both passes write records: the scan its decisions about written sites
+    // and the callees static evaluation consulted, the walk the dependencies
+    // of the heads it indexes and its own diagnostics.
+    records: SiteRecords,
     scan: ScanState,
     walk: WalkState,
 }
 
-/// State owned by the scan pass.
+/// The scan's evaluation state and the facts the whole file shares.
+///
+/// A record of a written site that the walk or `finish()` consumes belongs in
+/// [`SiteRecords`], not here. Some state here still refers to written sites:
+///
+/// - `attach_status` and `mask_only_attaches` are keyed by attach range, but
+///   only the scan's own attach lookups read them.
+/// - `bound_anywhere` holds each arena scope's binding sites, which the walk
+///   also reads.
+/// - `back_edges`, the sites in `attached_so_far` and `deferred_bodies` queue
+///   work that records later (in `flush_loop_disputes()`, at a join that ends
+///   an attach, in `scan_deferred_bodies()`). That work writes to the
+///   `SiteRecords` installed when it runs, not the one installed when it was
+///   queued.
 ///
 /// Binding state comes in two views, because eager and lazy code ask
 /// different questions.
@@ -196,8 +199,6 @@ struct SemanticIndexBuilder<R: ImportsResolver> {
 struct ScanState {
     cursor: control::Cursor<scan::ScanPredecessor>,
     frames: scan::Frames,
-    has_dynamic_attach: bool,
-    has_dynamic_source: bool,
     bound_anywhere: IndexVec<ScopeId, BindingSites>,
     bound_so_far: FlowState,
     order: ScanOrder,
@@ -217,7 +218,6 @@ struct ScanState {
     super_targets: NameSet,
     // What the file's top-level scan leaves, for a file sourcing this one.
     file_exit: FileExit,
-    independent_skips: FxHashMap<TextRange, CalleeKind>,
     // A source path, assigned name or evaluation frame depends on imports,
     // as in `nm <- c("q"); assign(nm, v)` or `evalq(x <- 1, environment())`.
     // A sourcing file may resolve the call differently and make the write
@@ -232,10 +232,6 @@ struct ScanState {
     // Scopes the scan has entered that are not yet allocated in the arena,
     // innermost last.
     open_scopes: Vec<OpenScope>,
-    // In `local(function() x)` the eager argument and the lazy literal
-    // have the same range. The walk consumes their entries separately.
-    eager_bindings: FxHashMap<TextRange, BindingSites>,
-    body_scans: FxHashMap<TextRange, BodyScan>,
     // Package order on every path so far, possible sites and direct branch
     // witnesses. A lazy body inherits masks but not the parent's witnesses.
     attached_so_far: FlowAttaches,
@@ -249,15 +245,6 @@ struct ScanState {
     // kept at a join with such a source. Each range identifies one site
     // throughout the file, so these marks need no restoration on scope exit.
     mask_only_attaches: FxHashSet<TextRange>,
-    // Where a conditional attach stops holding, keyed by the attaching call's
-    // offset, holding the (package, end) pairs recorded at that offset (almost
-    // always one; a `source()` forwarding several packages can produce
-    // several). Written when a branch or loop join drops the attach from
-    // `attached_so_far`, and read by the walk onto the `SemanticCall` so an
-    // offset-based consumer narrows the same way the scan does.
-    attach_effect_ends: FxHashMap<TextSize, Vec<(String, TextSize)>>,
-    attach_candidates: AttachCandidates,
-    ambiguous_calls: FxHashSet<TextRange>,
     back_edges: Vec<scan::BackEdge>,
     // The parent's lookup path at the definition. It includes packages
     // attached in a guarding branch, but can also include later attaches
@@ -286,21 +273,9 @@ struct ScanState {
     // package. One range can record a package more than once, for example
     // from an attach and a source in one call, or from a directory source.
     attach_status: FxHashMap<TextRange, Vec<(String, AttachStatus)>>,
-    // Per-call facts resolved by the scanner in flow order, keyed by the call's
-    // range. See `CallResolution`.
-    call_resolutions: FxHashMap<TextRange, CallResolution>,
-    // The package supplying the first search-path binding of each `<<-`
-    // target, keyed by the assigned name's range. Recorded by the scan because
-    // only the scan sees the attaches made before the site. By the time the
-    // walk reaches the site, `attached_so_far` also holds later attaches in the
-    // unit. Sites whose name no package binds have no entry.
-    super_binding_packages: FxHashMap<TextRange, String>,
     // `Current + Lazy` bodies (e.g. `rlang::on_load()`) queued at their call
     // sites, scanned when their enclosing scan unit finishes.
     deferred_bodies: Vec<DeferredBody>,
-    // See `SemanticIndex::static_reads()` for ordering and duplicate reads.
-    #[cfg(feature = "testing")]
-    static_reads: Vec<(TextRange, Value)>,
 }
 
 /// State written by the walk pass: the per-scope arenas and the flat outputs
@@ -357,18 +332,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         Self {
             scopes,
             current_scope: file_scope,
-            diagnostics: Vec::new(),
-            callee_dependencies: Vec::new(),
-            value_lookups: FxHashSet::default(),
+            records: SiteRecords::default(),
             resolver,
             scan: ScanState {
                 cursor: Default::default(),
                 frames: Default::default(),
-                has_dynamic_attach: false,
-                has_dynamic_source: false,
                 bound_anywhere,
-                call_resolutions: FxHashMap::default(),
-                super_binding_packages: FxHashMap::default(),
                 bound_so_far: FlowState::default(),
                 order: ScanOrder::AtSite,
                 write_timing: EvalTiming::Eager,
@@ -376,17 +345,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 write_summaries: Vec::new(),
                 super_targets: NameSet::default(),
                 file_exit: FileExit::default(),
-                independent_skips: FxHashMap::default(),
                 import_dependent_write: false,
                 frames_with_unordered_hooks: FxHashSet::default(),
-                eager_bindings: FxHashMap::default(),
-                body_scans: FxHashMap::default(),
                 attached_so_far: FlowAttaches::default(),
                 hook_masks: FxHashSet::default(),
                 mask_only_attaches: FxHashSet::default(),
-                attach_effect_ends: FxHashMap::default(),
-                attach_candidates: Default::default(),
-                ambiguous_calls: FxHashSet::default(),
                 back_edges: Vec::new(),
                 attached_inherited: Vec::new(),
                 attach_entry: 0,
@@ -395,8 +358,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 attach_status: FxHashMap::default(),
                 open_scopes: Vec::new(),
                 deferred_bodies: Vec::new(),
-                #[cfg(feature = "testing")]
-                static_reads: Vec::new(),
             },
             walk: WalkState {
                 in_delayed_value: false,
@@ -542,11 +503,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .map(|b| Arc::new(b.finish()))
             .collect();
 
-        // The scan saves slots in this vector. Keep it append-only until the
-        // walk finishes linking uses. A stable sort then puts value and effect
-        // entries in source order, preserving recording order at equal ranges.
-        self.callee_dependencies
-            .sort_by_key(|dependency| (dependency.range.start(), dependency.range.end()));
+        let mut records = self.records;
+        let dependencies = records.take_sorted_dependencies();
 
         for (scope, regions) in self.walk.captures {
             self.scopes[scope].captures = CapturedRegions::new(regions);
@@ -560,12 +518,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             use_def_maps,
             self.walk.enclosing_snapshots,
             self.walk.semantic_calls,
-            self.scan.attach_candidates,
-            self.scan.has_dynamic_attach,
-            self.scan.has_dynamic_source,
-            self.callee_dependencies,
+            records.attach_candidates,
+            records.has_dynamic_attach,
+            records.has_dynamic_source,
+            dependencies,
             self.walk.namespace_accesses,
-            self.diagnostics,
+            records.diagnostics,
             file_final_bindings,
             export_writes,
             export_values,
@@ -574,7 +532,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             source_calls,
         );
         #[cfg(feature = "testing")]
-        let index = index.with_static_reads(self.scan.static_reads);
+        let index = index.with_static_reads(records.static_reads);
         index
     }
 
@@ -1156,18 +1114,26 @@ fn is_super_assignment(bin: &RBinaryExpression) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::mem;
     use std::ops::Range;
 
     use aether_parser::parse;
     use aether_parser::RParserOptions;
     use aether_syntax::AnyRExpression;
     use aether_syntax::RCall;
+    use aether_syntax::RFunctionDefinition;
     use biome_rowan::AstNode;
+    use biome_rowan::TextRange;
+    use biome_rowan::TextSize;
 
+    use super::build_index;
     use super::call_head;
     use super::frame_writes;
+    use super::super_targets;
     use super::writer_argument;
+    use super::BindingSites;
     use super::CallHead;
+    use super::OpenScope;
     use super::SemanticIndexBuilder;
     use crate::effects::CalleeOrigin;
     use crate::effects::DeclarationTable;
@@ -1175,7 +1141,12 @@ mod tests {
     use crate::effects::LookupFrames;
     use crate::resolver::ImportedEffects;
     use crate::semantic_index::CalleeSite;
+    use crate::semantic_index::CalleeUsage;
+    use crate::semantic_index::EvalEnv;
+    use crate::semantic_index::EvalTiming;
     use crate::semantic_index::ScopeId;
+    use crate::semantic_index::ScopeKind;
+    use crate::semantic_index::SemanticDiagnostic;
     use crate::semantic_index::UseKind;
     use crate::stubs::bundled_declarations;
     use crate::stubs::parse_stub;
@@ -1290,6 +1261,100 @@ mod tests {
             });
             assert_eq!(flags, expected);
         }
+    }
+
+    #[test]
+    fn test_separate_records_leave_written_records_alone() {
+        let source = r#"if (flag) library(pkg)
+f <- function() {
+    if (flag) c <- identity
+    n <- 1
+    local({ y <- 1 })
+    g <- function() 1
+    source(c("a.R"))
+}
+"#;
+        let text_range = |text: &str| {
+            let Some(start) = source.find(text) else {
+                panic!("Missing `{text}`")
+            };
+            TextRange::at(TextSize::from(start as u32), TextSize::of(text))
+        };
+        let tree = parse(source, RParserOptions::default()).tree();
+        let reference = build_index(&tree, BaseImports);
+
+        let mut builder =
+            SemanticIndexBuilder::new(tree.syntax().text_trimmed_range(), BaseImports);
+        builder.scan.super_targets = super_targets::collect(&tree, &builder.resolver);
+        builder.scan_file(&tree.statements());
+
+        // Scan `f`'s body into a separate record set before its written scan,
+        // then restore the evaluation state the visit changes. The kind of
+        // the pushed frame is arbitrary scaffolding, not the semantics of a
+        // call: it only needs to own the body's bindings so they stay out of
+        // the file scope's `bound_anywhere`.
+        let Some(body) = tree
+            .syntax()
+            .descendants()
+            .find_map(RFunctionDefinition::cast)
+            .and_then(|function| function.body().ok())
+        else {
+            panic!("Missing function body")
+        };
+        let written = mem::take(&mut builder.records);
+        let cursor = mem::take(&mut builder.scan.cursor);
+        let bound_so_far = builder.scan.bound_so_far.clone();
+        let import_dependent_write = builder.scan.import_dependent_write;
+        builder.scan.open_scopes.push(OpenScope {
+            kind: ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Eager),
+            bindings: BindingSites::new(),
+        });
+        builder.scan_expression(&body);
+        builder.scan.open_scopes.pop();
+        builder.scan.import_dependent_write = import_dependent_write;
+        builder.scan.bound_so_far = bound_so_far;
+        builder.scan.cursor = cursor;
+        let separate = mem::replace(&mut builder.records, written);
+
+        builder.walk_statement_list(&tree.statements());
+        assert_eq!(builder.finish(), reference);
+
+        let body_range = body.syntax().text_trimmed_range();
+        assert_eq!(separate.body_scans.keys().collect::<Vec<_>>(), [
+            &text_range("function() 1")
+        ]);
+        let Some(eager) = separate.eager_bindings.get(&text_range("{ y <- 1 }")) else {
+            panic!("Missing eager bindings")
+        };
+        assert!(eager.binds("y"));
+        let n = TextRange::at(text_range("n <- 1").start(), TextSize::from(1));
+        assert_eq!(separate.independent_skips.keys().collect::<Vec<_>>(), [&n]);
+        assert_eq!(separate.call_resolutions.keys().collect::<Vec<_>>(), [
+            &text_range("local({ y <- 1 })")
+        ]);
+        // `c` may be `identity`, so the source path is unknown.
+        assert!(separate.has_dynamic_source);
+        assert!(!separate.attach_candidates.is_empty());
+        assert!(separate
+            .attach_candidates
+            .keys()
+            .all(|offset| body_range.contains(*offset)));
+        let [diagnostic] = &separate.diagnostics[..] else {
+            panic!("Expected one diagnostic")
+        };
+        assert!(matches!(
+            diagnostic,
+            SemanticDiagnostic::AmbiguousCalleeResolution { name, call_range, .. }
+                if name == "c" && *call_range == text_range(r#"c("a.R")"#)
+        ));
+        let mut separate = separate;
+        let [value] = &separate.take_sorted_dependencies()[..] else {
+            panic!("Expected one dependency")
+        };
+        assert_eq!(value.name(), "c");
+        assert_eq!(value.range(), text_range(r#"c("a.R")"#));
+        assert_eq!(value.usage(), CalleeUsage::Value);
+        assert!(matches!(value.site(), CalleeSite::ScanOnly { .. }));
     }
 
     struct BaseImports;

@@ -24,6 +24,7 @@ use oak_semantic::resolver::AttachLookup;
 use oak_semantic::resolver::ImportedEffects;
 use oak_semantic::semantic_index::AmbiguityReason;
 use oak_semantic::semantic_index::AttachRegion;
+use oak_semantic::semantic_index::CalleeSite;
 use oak_semantic::semantic_index::CalleeUsage;
 use oak_semantic::semantic_index::DefinitionId;
 use oak_semantic::semantic_index::DefinitionKind;
@@ -1658,6 +1659,24 @@ fn test_value_lookups_of_failed_evaluation_recorded_through_alias() {
         "c(unknown)",
         CalleeUsage::Value
     ),]);
+}
+
+#[test]
+fn test_value_lookup_linked_to_walked_head() {
+    // The walk links the `Value` dependency of the consulted `c("a.R")`
+    // to the use of its head, as it adds the `Effects` dependency of
+    // `source`.
+    let source = "source(c(\"a.R\"))\n";
+    let index = index_with_base(source);
+    assert_eq!(linked_callee_dependencies(&index, source), [
+        (
+            "source",
+            "source(c(\"a.R\"))",
+            CalleeUsage::Effects,
+            Some("source")
+        ),
+        ("c", "c(\"a.R\")", CalleeUsage::Value, Some("c")),
+    ]);
 }
 
 // --- Where values are trusted ---
@@ -4000,6 +4019,33 @@ fn callee_dependencies<'a>(
             let start = u32::from(dependency.range().start()) as usize;
             let end = u32::from(dependency.range().end()) as usize;
             (dependency.name(), &source[start..end], dependency.usage())
+        })
+        .collect()
+}
+
+/// Like [`callee_dependencies()`], with the text of the head use that an
+/// `Indexed` site points to. `None` for a scan-only site.
+fn linked_callee_dependencies<'a>(
+    index: &'a SemanticIndex,
+    source: &'a str,
+) -> Vec<(&'a str, &'a str, CalleeUsage, Option<&'a str>)> {
+    let text = |range: TextRange| &source[Range::<usize>::from(range)];
+    index
+        .callee_dependencies()
+        .iter()
+        .map(|dependency| {
+            let head = match dependency.site() {
+                CalleeSite::Indexed(head) => {
+                    Some(text(index.uses(head.scope)[head.use_id].range()))
+                },
+                CalleeSite::ScanOnly { .. } => None,
+            };
+            (
+                dependency.name(),
+                text(dependency.range()),
+                dependency.usage(),
+                head,
+            )
         })
         .collect()
 }
