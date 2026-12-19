@@ -2495,6 +2495,77 @@ evalq(t <- 1, new.env())
     );
 }
 
+#[test]
+fn test_returned_path_reaches_the_end_of_its_target_only() {
+    let code = "f <- function() {\n  p <- 1\n  if (k) {\n    p <- 2\n    return(p)\n  }\n  p\n  return(p)\n  q <- 3\n  q\n}\n";
+    assert_eq!(reaching_lines(code, "p\n  return"), ["p <- 1"]);
+    // The code after a certain `return()` is still indexed for navigation.
+    assert_eq!(reaching_lines(code, "q\n}"), ["q <- 3"]);
+}
+
+#[test]
+fn test_tagged_return_reads_its_operand() {
+    // R ignores the tag but evaluates the expression to its right.
+    let code = "f <- function() {\n  result <- 1\n  alpha <- 2\n  if (k) return(result = result)\n  return(params = c(alpha))\n}\n";
+    assert_eq!(reaching_lines(code, "result)\n"), ["result <- 1"]);
+    assert_eq!(reaching_lines(code, "alpha))"), ["alpha <- 2"]);
+}
+
+#[test]
+fn test_return_operand_write_reaches_the_end_of_its_target() {
+    // The write in the operand reaches the end of `evalq()` with or without
+    // a tag, and `p <- "x.R"` never runs. A write in a call argument is not
+    // an exact input to an effect, so the path stays unresolved.
+    for call in ["return(p <- \"b.R\")", "return(result = p <- \"b.R\")"] {
+        let code = format!("p <- \"a.R\"\nevalq({{\n  {call}\n  p <- \"x.R\"\n}})\nsource(p)\n");
+        assert_eq!(
+            (call, reaching_lines(&code, "p)\n")),
+            (call, vec![call.to_string()])
+        );
+        assert_eq!((call, sourced_paths(&code)), (call, Vec::<String>::new()));
+    }
+}
+
+#[test]
+fn test_ordinary_competitor_of_evalq_keeps_both_return_definitions() {
+    // `base::evalq()` catches `return()` with `p` set to `b.R`. Forcing
+    // the argument under `identity()` exits `f()` before `source(p)`. Oak
+    // also keeps `a.R` because it doesn't assume an ordinary argument is
+    // forced. No path reaches `p <- "x.R"`.
+    let code = "f <- function() {\n  if (k) evalq <- identity\n  p <- \"a.R\"\n  evalq({\n    p <- \"b.R\"\n    return(NULL)\n    p <- \"x.R\"\n  })\n  source(p)\n}\n";
+    assert_eq!(reaching_lines(code, "p)\n"), [
+        "p <- \"a.R\"",
+        "p <- \"b.R\""
+    ]);
+}
+
+#[test]
+fn test_return_passed_on_from_unplaced_block_keeps_its_caller_definitions() {
+    // The local function forces the block in the global environment, so
+    // `q <- "b.R"` reaches the outer return. With `base::evalq()`, the
+    // outer body continues to `q <- "x.R"`. Oak also keeps `a.R` on the
+    // return path because it can't prove the write in `e` binds global `q`.
+    let code = "q <- \"a.R\"\nevalq({\n  if (k) evalq <- function(expr, envir) expr\n  evalq({\n    q <- \"b.R\"\n    return(1)\n  }, e)\n  q <- \"x.R\"\n})\nsource(q)\n";
+    assert_eq!(reaching_lines(code, "q)\n"), [
+        "q <- \"a.R\"",
+        "q <- \"b.R\"",
+        "q <- \"x.R\""
+    ]);
+}
+
+#[test]
+fn test_default_that_may_return_keeps_the_unforced_path() {
+    // The default may never be forced, so the body also reads the file's
+    // `p`. A callee in a default has no fixed lookup point, so `return()`
+    // there is only a possible transfer and `p <- 3` may run.
+    let code = "p <- 0\nf <- function(x = {\n  p <- 1\n  return(2)\n  p <- 3\n}) {\n  p\n}\n";
+    assert_eq!(reaching_lines(code, "p\n}"), ["p <- 0", "p <- 3"]);
+
+    // Without a transfer, the default counts as forced before the body.
+    let code = "p <- 0\nf <- function(x = {\n  p <- 1\n}) {\n  p\n}\n";
+    assert_eq!(reaching_lines(code, "p\n}"), ["p <- 1"]);
+}
+
 /// `package`'s bundled stub with each `declare(oak(...))` written as
 /// `~declare(oak(...))`.
 fn tilde_stub(package: &str) -> ParsedStub {

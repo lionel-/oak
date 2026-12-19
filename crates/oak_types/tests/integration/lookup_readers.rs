@@ -3959,3 +3959,136 @@ fn test_sourcing_keeps_both_typed_results() {
     assert_eq!(type_at(&db, files[1], "x"), shown("1"));
     assert_eq!(files[1].source_sites(&db).len(), 1);
 }
+
+/// `mask` and `other` each export an ordinary `return()` that masks base's.
+const RETURN_MASK: Library = (
+    "mask",
+    "export(return)\n",
+    Some("return <- function(x) x\n"),
+    "",
+);
+const RETURN_OTHER: Library = (
+    "other",
+    "export(return)\n",
+    Some("return <- function(y) y\n"),
+    "",
+);
+
+/// The type and steps at `return(1)` in the second `evalq()` body, after
+/// a first body that ends with `first`.
+fn after_return_join(first: &str) -> (Option<String>, Vec<String>) {
+    let source = format!("evalq({{ {first} }}); evalq({{ return(1); source('a.R') }})");
+    script_case(&[RETURN_MASK, RETURN_OTHER], &source, "return(1)")
+}
+
+#[test]
+fn test_return_join_keeps_a_package_both_paths_attach() {
+    let mask = (
+        shown("function(x)"),
+        steps(&[
+            "own chain",
+            "top level: undefined",
+            "package mask: definite",
+        ]),
+    );
+    let possible_mask = (
+        shown("function(x) | function(value = NULL)"),
+        steps(&[
+            "own chain",
+            "top level: undefined",
+            "possible attach mask: possible",
+            "base stub: definite",
+        ]),
+    );
+    assert_eq!(
+        after_return_join("if (k) { library(mask); base::return() } else library(mask)"),
+        mask
+    );
+    assert_eq!(
+        after_return_join("if (k) { library(mask); base::return() } else if (m) library(mask)"),
+        possible_mask
+    );
+    // The paths attach both packages in different orders, so either can
+    // supply `return()`. Oak keeps neither attach certain.
+    assert_eq!(
+        after_return_join(
+            "if (k) { library(mask); library(other); base::return() } \
+                else { library(other); library(mask) }"
+        ),
+        (
+            shown("function(x) | function(y) | function(value = NULL)"),
+            steps(&[
+                "own chain",
+                "top level: undefined",
+                "possible attach mask: possible",
+                "possible attach other: possible",
+                "possible attach mask: possible",
+                "base stub: definite",
+            ])
+        )
+    );
+}
+
+#[test]
+fn test_return_in_a_sibling_arm_attach_lookup() {
+    let libraries = &[RETURN_MASK];
+    let base = (
+        shown("function(value = NULL)"),
+        steps(&["own chain", "top level: undefined", "base stub: definite"]),
+    );
+    let mask = (
+        shown("function(x)"),
+        steps(&[
+            "own chain",
+            "top level: undefined",
+            "package mask: definite",
+        ]),
+    );
+    // The returning arm never attaches `mask`.
+    let first = "evalq({ if (k) library(mask) else return(); return(1); source('a.R') })";
+    assert_eq!(script_case(libraries, first, "return()"), base);
+    let second = "evalq({ if (k) return() else library(mask); return(1); source('a.R') })";
+    assert_eq!(script_case(libraries, second, "return()"), base);
+    assert_eq!(script_case(libraries, second, "return(1)"), mask);
+    // A path that neither attaches nor returns leaves `mask` possible.
+    let missing = "evalq({ if (k) library(mask) else if (m) return(); return(1); source('a.R') })";
+    assert_eq!(
+        script_case(libraries, missing, "return(1)"),
+        (
+            shown("function(x) | function(value = NULL)"),
+            steps(&[
+                "own chain",
+                "top level: undefined",
+                "possible attach mask: possible",
+                "base stub: definite",
+            ])
+        )
+    );
+}
+
+#[test]
+#[ignore = "known gap: an attach interval can't skip a sibling arm that returns"]
+fn test_return_in_a_sibling_arm_keeps_the_first_arm_attached() {
+    // Every path that reaches `return(1)` has attached `mask` in the first
+    // arm, and the scan relies on `mask::return()`. Typed lookup must agree.
+    // The first arm's interval ends at its close so that it doesn't cover
+    // the `return()` in the second arm. Lookup after the `if` sees `mask`
+    // only as a possible attach and also reaches base.
+    //
+    // An attach region would need holes for the sibling arms that return.
+    // Here one excluded range would do, but not in general:
+    // `if (a) { if (b) library(mask) else return(); f() } else return(); g()`
+    // needs two disjoint holes.
+    let source = "evalq({ if (k) library(mask) else return(); return(1); source('a.R') })";
+    assert_eq!(
+        script_case(&[RETURN_MASK], source, "return(1)"),
+        (
+            shown("function(x)"),
+            steps(&[
+                "own chain",
+                "top level: undefined",
+                "package mask: definite"
+            ])
+        )
+    );
+}

@@ -531,6 +531,9 @@ pub struct MatchedArguments<'s> {
     values: Vec<SuppliedValue>,
     /// The call has no argument list, which only a malformed tree lacks.
     malformed: bool,
+    /// A call matched by position writes `...` or an empty argument in a
+    /// slot (see [`match_arguments_by_position()`]). Evaluating either fails.
+    evaluation_fails: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -556,6 +559,43 @@ pub struct MatchedArgument<'a> {
 /// Match `call`'s arguments to `signature` (see [`match_supplied()`]). Types
 /// play no part.
 pub fn match_arguments<'s>(signature: &'s Signature, call: &RCall) -> MatchedArguments<'s> {
+    match_call(signature, call, Slots::Closure)
+}
+
+/// Match by position, ignoring argument tags as R does for `return(result = x)`.
+/// Even an empty tagged argument takes a slot. In `return(value = , x)`,
+/// `x` is an extra argument rather than a value for the empty slot, so the
+/// match rejects the call. Alone, the empty argument in `return(value = )`
+/// is not an omitted operand: R evaluates the missing argument, which is
+/// an error, so the match rejects that call too. Only `return()` supplies
+/// no argument.
+///
+/// [`MatchedArgument::is_named`] still reports whether a tag was written.
+/// Malformed argument items are handled as in [`match_arguments()`].
+///
+/// The primitive `return()` counts `...` as one argument without expanding
+/// it. R rejects `return(..., x)` and `return(x, ...)` before evaluating
+/// `x`, even when the dots are empty. In `return(...)`, R tries to evaluate
+/// the symbol `...` itself, which fails even if the dots hold one value.
+/// Oak rejects both forms so neither supplies a return value or an exit.
+pub fn match_arguments_by_position<'s>(
+    signature: &'s Signature,
+    call: &RCall,
+) -> MatchedArguments<'s> {
+    match_call(signature, call, Slots::Written)
+}
+
+/// How the written arguments of a call become slots to match.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slots {
+    /// R uses tags for name matching and expands `...` in closure calls.
+    Closure,
+    /// Match by position, ignoring tags. Each written argument takes one
+    /// slot, including `...`.
+    Written,
+}
+
+fn match_call<'s>(signature: &'s Signature, call: &RCall, slots: Slots) -> MatchedArguments<'s> {
     let Ok(arguments) = call.arguments() else {
         return MatchedArguments {
             signature,
@@ -567,6 +607,7 @@ pub fn match_arguments<'s>(signature: &'s Signature, call: &RCall) -> MatchedArg
             },
             values: Vec::new(),
             malformed: true,
+            evaluation_fails: false,
         };
     };
     let items: Vec<Option<RArgument>> = arguments.items().iter().map(|item| item.ok()).collect();
@@ -592,10 +633,11 @@ pub fn match_arguments<'s>(signature: &'s Signature, call: &RCall) -> MatchedArg
             (None, _) => SuppliedArgument::Malformed,
             // R expands `...` whatever name it is given, so `junk = ...` may
             // supply nothing.
-            (Some(item), _) if matches!(item.value(), Some(AnyRExpression::RDots(_))) => {
+            (Some(item), _) if is_dots(item) && slots == Slots::Closure => {
                 SuppliedArgument::ForwardedDots
             },
             (Some(_), None) => SuppliedArgument::Positional,
+            (Some(_), Some(_)) if slots == Slots::Written => SuppliedArgument::Positional,
             (Some(item), Some(Some(name))) => SuppliedArgument::Named {
                 name,
                 empty: item.value().is_none(),
@@ -604,6 +646,11 @@ pub fn match_arguments<'s>(signature: &'s Signature, call: &RCall) -> MatchedArg
         })
         .collect();
 
+    let evaluation_fails = slots == Slots::Written &&
+        items
+            .iter()
+            .flatten()
+            .any(|item| is_dots(item) || item.value().is_none());
     let matches = match_supplied(signature, &supplied);
     let values = items
         .into_iter()
@@ -620,7 +667,12 @@ pub fn match_arguments<'s>(signature: &'s Signature, call: &RCall) -> MatchedArg
         matches,
         values,
         malformed: false,
+        evaluation_fails,
     }
+}
+
+fn is_dots(item: &RArgument) -> bool {
+    matches!(item.value(), Some(AnyRExpression::RDots(_)))
 }
 
 impl<'s> MatchedArguments<'s> {
@@ -630,9 +682,12 @@ impl<'s> MatchedArguments<'s> {
 
     /// Whether R rejects the call before evaluating any argument: two
     /// arguments match one formal, a partial name is ambiguous, or an
-    /// argument is unused. A call without an argument list counts too.
+    /// argument is unused. Oak also rejects calls without an argument list.
+    /// For [`match_arguments_by_position()`], a bare `...` or an empty
+    /// argument in any slot counts as a rejection even when the error
+    /// occurs during evaluation.
     pub fn is_rejected(&self) -> bool {
-        self.malformed || self.matches.is_rejected()
+        self.malformed || self.evaluation_fails || self.matches.is_rejected()
     }
 
     /// Whether the call forwards `...`, whose arguments R places by names

@@ -424,7 +424,14 @@ impl<'db> CalleePoint<'db> {
         }
         let declaration = resolved.declaration.filter(|declaration| match self.usage {
             CalleeUsage::Value => declaration.has_value(),
-            CalleeUsage::Effects => declaration.has_source() || declaration.has_attach(),
+            // The index records an `Effects` dependency for `ReturnEarly()`
+            // only where replacing the callee with an ordinary function
+            // could make the code after the call reachable.
+            CalleeUsage::Effects => {
+                declaration.has_source() ||
+                    declaration.has_attach() ||
+                    declaration.has_return_early()
+            },
             CalleeUsage::Lookups => declaration.publishes_argument_lookups(),
         });
         Some(Treatment {

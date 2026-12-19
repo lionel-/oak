@@ -60,7 +60,7 @@ impl LoopVisitor<()> for Collector<'_> {
     fn snapshot(&self) {}
     fn resume(&mut self, (): (), _: TextSize) {}
     fn enter_loop(&mut self, _: &AnyRExpression) {}
-    fn leave_loop(&mut self, (): (), _: Option<()>, _: Option<&mut ()>) {}
+    fn leave_loop(&mut self, (): (), _: Option<()>, _: Option<&mut ()>, _: Option<&mut ()>) {}
     fn repeated(&mut self, expr: &AnyRExpression) {
         self.visit(expr);
     }

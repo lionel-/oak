@@ -1160,6 +1160,10 @@ mod tests {
 
     use super::build_index;
     use super::call_head;
+    use super::control::LoopVisitor;
+    use super::control::ReturnBoundary;
+    use super::control::Scan;
+    use super::control::Walk;
     use super::frame_writes;
     use super::super_targets;
     use super::writer_argument;
@@ -1387,6 +1391,43 @@ f <- function() {
         assert_eq!(value.range(), text_range(r#"c("a.R")"#));
         assert_eq!(value.usage(), CalleeUsage::Value);
         assert!(matches!(value.site(), CalleeSite::ScanOnly { .. }));
+    }
+
+    /// The scan and walk must agree on whether a disputed return can leave
+    /// the argument, even at script level where there is no enclosing target.
+    #[test]
+    fn test_disputed_boundary_forwards_only_to_a_target() {
+        let tree = parse("NULL", RParserOptions::default()).tree();
+        let mut builder =
+            SemanticIndexBuilder::new(tree.syntax().text_trimmed_range(), BaseImports);
+        let end = tree.syntax().text_trimmed_range().end();
+        let mut boundaries = Vec::new();
+        boundaries.push(LoopVisitor::<Scan>::boundary_at_call(
+            &mut builder,
+            ReturnBoundary::Disputed,
+        ));
+        boundaries.push(LoopVisitor::<Walk>::boundary_at_call(
+            &mut builder,
+            ReturnBoundary::Disputed,
+        ));
+        LoopVisitor::<Scan>::in_return_target(&mut builder, end, |builder| {
+            boundaries.push(LoopVisitor::<Scan>::boundary_at_call(
+                builder,
+                ReturnBoundary::Disputed,
+            ));
+        });
+        LoopVisitor::<Walk>::in_return_target(&mut builder, end, |builder| {
+            boundaries.push(LoopVisitor::<Walk>::boundary_at_call(
+                builder,
+                ReturnBoundary::Disputed,
+            ));
+        });
+        assert_eq!(boundaries, [
+            ReturnBoundary::Catches,
+            ReturnBoundary::Catches,
+            ReturnBoundary::Disputed,
+            ReturnBoundary::Disputed
+        ]);
     }
 
     struct BaseImports;

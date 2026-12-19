@@ -115,6 +115,9 @@ fn environment_result(operand: &Operand) -> bool {
     }
 }
 
+/// The result type for a call accepted by a `ReturnEarly()` declaration.
+static NEVER: TypeExpr = TypeExpr::Never;
+
 /// What the declaration says about this call's result. `Combine` supplies
 /// its operands in call order, without evaluating them.
 pub enum DeclaredResult<'a> {
@@ -169,6 +172,14 @@ impl CallMatch<'_> {
     }
 
     fn selected_result(&self, reader: &mut dyn ArgumentReader) -> DeclaredResult<'_> {
+        // The operand supplies the enclosing body's result. The call
+        // itself contributes no value to the expression that contains it.
+        if self.declaration.has_return_early() {
+            if self.matched.is_rejected() {
+                return DeclaredResult::Withheld;
+            }
+            return DeclaredResult::Type(&NEVER);
+        }
         let Some(operand) = self.declaration.return_operand() else {
             return self.combine_result();
         };

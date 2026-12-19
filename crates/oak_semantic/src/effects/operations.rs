@@ -111,9 +111,16 @@ impl EvalQScope {
 
 impl Declaration {
     /// Whether a call has an effect the scan applies: an argument visit, an
-    /// attach, a source, an assign, a binding operator, or an evaluated
-    /// value.
+    /// attach, a source, an assign, a binding operator, an evaluated value
+    /// or an early return.
     pub fn has_effects(&self) -> bool {
+        self.has_effects_besides_return() || self.has_return_early()
+    }
+
+    /// [`Self::has_effects()`] without an early return. An early return
+    /// changes nothing where no function or evaluated body encloses the
+    /// call, so the scan asks separately whether it applies.
+    pub fn has_effects_besides_return(&self) -> bool {
         self.has_argument_effects() ||
             self.has_attach() ||
             self.has_source() ||
@@ -147,6 +154,22 @@ impl Declaration {
                     EnvOperation::GlobalEnv
                 )))
             )
+    }
+
+    /// Whether to ignore argument tags, as R does for `return(result = x)`.
+    /// The primitive has no formals. Its synthetic `value = NULL` names the
+    /// operand and gives its default, not a name callers must match.
+    ///
+    /// Oak uses [`match_arguments_by_position()`](crate::signature::match_arguments_by_position)
+    /// when `ReturnEarly()` forces the declaration's only formal and that
+    /// formal isn't `...`. Other declarations use closure matching with
+    /// [`match_arguments()`](crate::signature::match_arguments).
+    pub fn matches_by_position(&self) -> bool {
+        let [formal] = self.signature().formals() else {
+            return false;
+        };
+        // With one formal, the forced hole can only name it.
+        formal.name() != "..." && matches!(self.return_early(), Some(Operand::Hole(Hole::Force(_))))
     }
 
     /// Whether the scan selects this declaration as a handler. Tags, lookup
@@ -345,6 +368,7 @@ impl CallMatch<'_> {
                 unplaced: elsewhere == Some(CallEnv::Unknown),
                 order,
                 delayed_value: delayed.is_some_and(|(value, _)| argument.formal == Some(value)),
+                competitor_catches_return: false,
             });
         }
         Some(arguments)
@@ -969,6 +993,7 @@ fn inert_arguments(count: usize) -> Vec<ArgumentEffect> {
         unplaced: false,
         order: ArgumentOrder::Written,
         delayed_value: false,
+        competitor_catches_return: false,
     };
     vec![inert; count]
 }

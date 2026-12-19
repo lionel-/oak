@@ -86,6 +86,7 @@ const OPERATIONS: &[&str] = &[
     "MatchFun",
     "Combine",
     "Returns",
+    "ReturnEarly",
 ];
 const TAGS: &[&str] = &["PackageName"];
 const COMBINE_PARAMETERS: &[&str] = &["...", "recursive", "use.names"];
@@ -98,7 +99,8 @@ const EXPECTED_TYPE: &str =
     "A type is `Never`, `Environment` or an atomic type name such as `Character`.";
 const NAMESPACE_LITERAL: &str =
     "`asNamespace()` in a hole takes a string literal, as in `.(asNamespace(\"base\"))`.";
-const EXPECTED_OPERATION: &str = "A statement is an operation such as `Attach()`, `Source()`, `Assign()`, `BindingOperator`, `Eval()`, `Bquote()`, `Substitute()`, `Get()`, `GetFunction()` or `MatchFun()`, a `.()` hole, or `Returns()`.";
+const EXPECTED_OPERATION: &str = "A statement is an operation such as `Attach()`, `Source()`, `Assign()`, `BindingOperator`, `Eval()`, `Bquote()`, `Substitute()`, `Get()`, `GetFunction()` or `MatchFun()`, a `.()` hole, `Returns()` or `ReturnEarly()`.";
+const RETURNS_WITH_RETURN_EARLY: &str = "`Returns()` and `ReturnEarly()` can't be combined: a call that returns early supplies no value to its caller.";
 const EXPECTED_BLOCK: &str =
     "Operations go in one final block, as in `oak({ Attach(.(package)) })`, even for one operation.";
 const EXPECTED_HOLE_CONTENT: &str = "A `.()` hole holds a formal, `substitute()` of a formal, or one of `parent.frame()`, `globalenv()`, `environment()` and `new.env()`.";
@@ -194,6 +196,7 @@ enum HeldOnce {
     IndirectEval,
     Assignment,
     ArgumentHandler,
+    ReturnEarly,
 }
 
 /// What an expression is, as a name of the vocabulary.
@@ -373,6 +376,9 @@ impl Parser {
         let statement = match expr {
             AnyRExpression::RIfStatement(guarded) => self.guarded(guarded, range),
             AnyRExpression::RCall(call) if is_call_to(call, "Returns") => self.returns(call, range),
+            AnyRExpression::RCall(call) if is_call_to(call, "ReturnEarly") => {
+                self.return_early(call, range)
+            },
             _ => match hole_call(expr) {
                 Some(hole) => self.hole_statement(&hole),
                 None => self
@@ -412,8 +418,25 @@ impl Parser {
                 return;
             }
         }
+        let returns_early = matches!(statement, Statement::ReturnEarly(_));
+        if self
+            .statements
+            .iter()
+            .any(|earlier| matches!(earlier, Statement::ReturnEarly(_)))
+        {
+            let message = match is_result(&statement) {
+                true => RETURNS_WITH_RETURN_EARLY,
+                false => "`ReturnEarly()` comes last in the block.",
+            };
+            self.error(range, message);
+            return;
+        }
         if self.statements.iter().any(is_result) {
-            self.error(range, "`Returns()` comes last in the block.");
+            let message = match returns_early {
+                true => RETURNS_WITH_RETURN_EARLY,
+                false => "`Returns()` comes last in the block.",
+            };
+            self.error(range, message);
             return;
         }
         if !self.check_order(&statement, range) {
@@ -497,6 +520,23 @@ impl Parser {
             });
         }
         self.operand(value, Slot::Return).map(Statement::Returns)
+    }
+
+    /// `ReturnEarly()` requires a formal's value, as in `ReturnEarly(.(x))`.
+    /// A type, an environment hole or an unevaluated expression won't do.
+    fn return_early(&mut self, call: &RCall, range: TextRange) -> Option<Statement> {
+        let arguments =
+            self.operation_arguments("ReturnEarly", range, Some(call), &["value"], &["value"])?;
+        match self.operand(arguments[0].as_ref()?, Slot::Value)? {
+            operand @ Operand::Hole(Hole::Force(_)) => Some(Statement::ReturnEarly(operand)),
+            _ => {
+                self.error(
+                    range,
+                    "`ReturnEarly()` takes a formal's value, as in `ReturnEarly(.(value))`.",
+                );
+                None
+            },
+        }
     }
 
     /// `.(x)` consumes a value, `.(substitute(x))` retains an expression.
@@ -776,8 +816,8 @@ impl Parser {
 
     /// Statements apply in the order the scan applies a call's operations.
     /// An `Eval()` of a value takes over the scan of the call, so it can't
-    /// be combined with operations that change the caller or how arguments
-    /// are visited, wherever it is written.
+    /// share a block with operations that change the caller, argument
+    /// evaluation or control flow, in either order.
     fn check_order(&mut self, statement: &Statement, range: TextRange) -> bool {
         let indirect = |statement: &Statement| {
             matches!(statement, Statement::Operation {
@@ -793,6 +833,7 @@ impl Parser {
                 matches!(
                     statement,
                     Statement::Returns(Operand::Hole(Hole::Substitute(_))) |
+                        Statement::ReturnEarly(_) |
                         Statement::Operation {
                             operation: Operation::Hole(Hole::Substitute(_)),
                             ..
@@ -1471,6 +1512,7 @@ impl HeldOnce {
             HeldOnce::ArgumentHandler => {
                 "A declaration holds at most one `Bquote()` or `Substitute()`."
             },
+            HeldOnce::ReturnEarly => "A declaration holds at most one `ReturnEarly()`.",
         }
     }
 }
@@ -1478,8 +1520,10 @@ impl HeldOnce {
 /// The kind an operation is held once as, whether it is a statement or a
 /// result. A second result is already rejected: `Returns()` comes last.
 fn held_once(statement: &Statement) -> Option<HeldOnce> {
-    let Statement::Operation { operation, .. } = statement else {
-        return None;
+    let operation = match statement {
+        Statement::Operation { operation, .. } => operation,
+        Statement::ReturnEarly(_) => return Some(HeldOnce::ReturnEarly),
+        Statement::Returns(_) => return None,
     };
     match operation {
         Operation::Attach { .. } => Some(HeldOnce::Attach),
@@ -1499,6 +1543,7 @@ fn is_result(statement: &Statement) -> bool {
     match statement {
         Statement::Returns(_) => true,
         Statement::Operation { returns, .. } => *returns,
+        Statement::ReturnEarly(_) => false,
     }
 }
 
@@ -1525,8 +1570,10 @@ fn rank(statement: &Statement) -> Option<u8> {
 
 /// How a diagnostic names a statement.
 fn statement_name(statement: &Statement) -> String {
-    let Statement::Operation { operation, .. } = statement else {
-        return String::from("Returns()");
+    let operation = match statement {
+        Statement::Operation { operation, .. } => operation,
+        Statement::Returns(_) => return String::from("Returns()"),
+        Statement::ReturnEarly(_) => return String::from("ReturnEarly()"),
     };
     match operation {
         Operation::Attach { .. } => String::from("Attach()"),

@@ -1,5 +1,7 @@
 use biome_rowan::TextSize;
 use oak_package_metadata::namespace::Namespace;
+use oak_semantic::semantic_index::AttachRegion;
+use oak_semantic::semantic_index::SemanticCallKind;
 use oak_semantic::ScopeId;
 use oak_semantic::UseId;
 use salsa::Setter;
@@ -1339,4 +1341,106 @@ fn test_conditional_binding_before_the_only_call_keeps_the_later_supplier() {
 fn expression_at(db: &TestDb, file: File, offset: TextSize) -> Option<(ScopeId, UseId)> {
     let occurrence = file.semantic_index(db).occurrence_at(offset)?;
     Some((occurrence.scope(), occurrence.expression()?))
+}
+
+/// A lazy body attaches `mask` and `other` in one order before `return()`
+/// and in the other when it falls through. When the body runs, neither
+/// order is certain, even if the enclosing scope attaches `mask` after
+/// the call: the body's scan comes after the enclosing scan, but that
+/// attach isn't in place yet (as in
+/// `test_attach_order_ambiguity_ignores_enclosing_attaches_after_the_call()`).
+/// Then all four sites stay conditional. An attach before the definition
+/// is in place and keeps its position, so only `other` can move and the
+/// fallthrough sites stay open.
+///
+/// At `return(1)`, the file-level `library(mask)` makes `mask` definite
+/// in both file programs: a lazy view treats unconditional top-level
+/// attaches as preceding every body. That attach doesn't reach the
+/// nested body, which only an earlier attach could supply.
+#[test]
+fn test_return_join_in_a_function_compares_orders_after_entry() {
+    let evalq = "base::evalq({ if (k) { library(mask); library(other); base::return() } \
+        else { library(other); library(mask) } })\n\
+        base::evalq({ |return(1); source('a.R') })\n";
+    let function = format!("f <- function(k) {{\n{evalq}}}\nf(k)\n");
+    let nested = format!(
+        "g <- function(k) {{\nh <- function() {{\n{evalq}}}\nresult <- h()\nlibrary(mask)\nresult\n}}\n"
+    );
+    let branches = ["mask branch", "other branch", "other branch", "mask branch"];
+    for (program, coverage, suppliers) in [
+        (
+            format!("{function}library(mask)\n"),
+            [&branches[..], &["mask full"]].concat(),
+            vec!["definitions other?", "definitions mask"],
+        ),
+        (function.clone(), branches.to_vec(), vec![
+            "definitions mask?",
+            "definitions other?",
+            "unknown base",
+        ]),
+        (
+            format!("library(mask)\n{function}"),
+            vec![
+                "mask full",
+                "mask branch",
+                "other branch",
+                "other full",
+                "mask full",
+            ],
+            vec!["definitions other?", "definitions mask"],
+        ),
+        (nested, [&branches[..], &["mask full"]].concat(), vec![
+            "definitions mask?",
+            "definitions other?",
+            "unknown base",
+        ]),
+    ] {
+        let mut db = TestDb::new();
+        install_library(&mut db, &[
+            (
+                "mask",
+                "export(return)\n",
+                Some("return <- function(x) x\n"),
+            ),
+            (
+                "other",
+                "export(return)\n",
+                Some("return <- function(y) y\n"),
+            ),
+        ]);
+        let (file, offset) = script(&mut db, &program);
+        let actual: Vec<String> = file
+            .semantic_index(&db)
+            .semantic_calls()
+            .iter()
+            .filter_map(|call| {
+                let SemanticCallKind::Attach { package, region } = call.kind() else {
+                    return None;
+                };
+                let coverage = match region {
+                    AttachRegion::Unconditional => "full",
+                    AttachRegion::Conditional { .. } => "branch",
+                    AttachRegion::Unknown => "unknown",
+                };
+                Some(format!("{package} {coverage}"))
+            })
+            .collect();
+        assert_eq!(
+            (&program, actual),
+            (
+                &program,
+                coverage.iter().map(|label| label.to_string()).collect()
+            )
+        );
+        let Some(report) = file.suppliers_at(&db, offset) else {
+            panic!("Missing report")
+        };
+        assert_eq!(
+            (&program, own_alternative(&db, &report)),
+            (
+                &program,
+                suppliers.iter().map(|label| label.to_string()).collect()
+            )
+        );
+    }
 }

@@ -701,12 +701,13 @@ impl UseDefMapBuilder {
     /// A read in an eager block uses a snapshot of this scope, so updating
     /// direct uses alone would miss it. Carry definitions to snapshots,
     /// source calls and loop exits only where the binding still depends on
-    /// the loop entry.
+    /// the loop entry. `exits` keeps paths that continue after the loop
+    /// separate from those that leave the enclosing body via `return()`.
     pub(crate) fn finish_loop_defs(
         &mut self,
         entry: &LoopEntry,
         header: &FlowSnapshot,
-        mut exit: Option<&mut FlowSnapshot>,
+        exits: &mut [&mut FlowSnapshot],
         uses: &IndexVec<UseId, Use>,
     ) {
         let LoopEntry {
@@ -746,7 +747,7 @@ impl UseDefMapBuilder {
 
             // A back-edge definition reaches the exit only where the first
             // iteration's exit still depends on the header for this symbol.
-            if let Some(exit) = exit.as_deref_mut() {
+            for exit in exits.iter_mut() {
                 while exit.symbol_states.len() <= i {
                     exit.symbol_states.push(Bindings::unbound());
                 }
@@ -1019,6 +1020,23 @@ pub(crate) struct FlowSnapshot {
 impl FlowSnapshot {
     pub(crate) fn merge(&mut self, other: Self) {
         merge_symbol_states(&mut self.symbol_states, other);
+    }
+
+    /// The definitions of `symbol` that reach this point.
+    pub(crate) fn definitions(&self, symbol: SymbolId) -> &[DefinitionId] {
+        self.symbol_states
+            .get(symbol)
+            .map_or(&[], |bindings| bindings.definitions())
+    }
+
+    /// Add a possible definition of `symbol` at this point, without
+    /// shadowing the others, as `UseDefMapBuilder::record_super_definition()`
+    /// does for the live state.
+    pub(crate) fn add_definition(&mut self, symbol: SymbolId, def_id: DefinitionId) {
+        while self.symbol_states.len() <= symbol.index() {
+            self.symbol_states.push(Bindings::unbound());
+        }
+        self.symbol_states[symbol].add_definition(def_id);
     }
 }
 

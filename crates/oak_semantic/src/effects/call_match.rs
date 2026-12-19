@@ -27,6 +27,7 @@ use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
 use crate::semantic_index::UseKind;
 use crate::signature::match_arguments;
+use crate::signature::match_arguments_by_position;
 use crate::signature::ArgumentMatch;
 use crate::signature::MatchKind;
 use crate::signature::MatchedArgument;
@@ -341,6 +342,10 @@ pub struct ArgumentEffect {
     /// A captured assignment value can run when the binding is forced.
     pub(crate) delayed_value: bool,
     pub(crate) order: ArgumentOrder,
+    /// Oak indexes an ordinary argument, but a competing callee evaluates
+    /// it as a body. A `return()` can therefore end that body instead of
+    /// leaving the enclosing return target.
+    pub(crate) competitor_catches_return: bool,
 }
 
 /// An environment read and the code it places must agree on their order.
@@ -358,10 +363,16 @@ impl ArgumentEffect {
     /// An ordinary argument and an eager block in the caller agree on
     /// where and when the argument runs. Only the block can establish an
     /// exact value, so keep ordinary evaluation if either candidate uses it.
+    ///
+    /// Only the block catches `return()`. When the join selects ordinary
+    /// evaluation, preserve that alternative regardless of candidate order
+    /// or later joins.
     pub(crate) fn join_treatment(&mut self, other: &Self) {
         // Whatever placement the scan keeps, a write either candidate leaves
         // unplaced stays unplaced.
         self.unplaced |= other.unplaced;
+        let catches =
+            self.catches_return() || other.catches_return() || other.competitor_catches_return;
         if self.order != other.order ||
             self.elsewhere != other.elsewhere ||
             self.delayed_value != other.delayed_value
@@ -374,6 +385,17 @@ impl ArgumentEffect {
                 self.uncertain = true;
             }
         }
+        self.competitor_catches_return |= catches && self.effect.is_none();
+    }
+
+    fn catches_return(&self) -> bool {
+        matches!(
+            self.effect,
+            Some(ResolvedArgumentEffect::EvalQ {
+                timing: EvalTiming::Eager,
+                ..
+            })
+        )
     }
 
     fn eager_in_caller(&self) -> bool {
@@ -391,7 +413,10 @@ impl ArgumentEffect {
 
 impl<'a> CallMatch<'a> {
     pub fn new(declaration: &'a Declaration, call: &'a RCall) -> Self {
-        let matched = match_arguments(declaration.signature(), call);
+        let matched = match declaration.matches_by_position() {
+            true => match_arguments_by_position(declaration.signature(), call),
+            false => match_arguments(declaration.signature(), call),
+        };
         // A primitive that checks its arguments after evaluating them, such
         // as `c()`, evaluates every argument of a call that a closure with
         // its signature would reject, and then fails.
@@ -429,6 +454,13 @@ impl<'a> CallMatch<'a> {
 
     pub fn is_rejected(&self) -> bool {
         self.placement == Placement::Rejected
+    }
+
+    /// Whether `ReturnEarly()` applies to these arguments. A rejected
+    /// `return(1, 2)` is an error, not an early return. The caller must
+    /// still check reachability and whether there is a return target.
+    pub fn returns_early(&self) -> bool {
+        self.declaration.has_return_early() && !self.is_rejected()
     }
 
     /// Whether the declaration's effects depend on placement (see
@@ -542,12 +574,17 @@ mod tests {
     use aether_syntax::RCall;
     use biome_rowan::AstNode;
 
+    use super::ArgumentEffect;
+    use super::ArgumentOrder;
     use super::CallMatch;
     use super::FrameReads;
     use super::JoinedUses;
     use super::LookupFrames;
     use crate::builder::CallHead;
     use crate::effects::DeclaredResult;
+    use crate::effects::ResolvedArgumentEffect;
+    use crate::semantic_index::EvalEnv;
+    use crate::semantic_index::EvalTiming;
     use crate::semantic_index::UseKind;
     use crate::semantic_index::UseKind::Function;
     use crate::semantic_index::UseKind::Value;
@@ -789,5 +826,145 @@ mod tests {
             matched("with").declared_result(|_| None),
             DeclaredResult::NoRule
         ));
+    }
+
+    #[test]
+    fn ordinary_join_keeps_a_competing_catch_in_either_order() {
+        let evaluated = |env, elsewhere| ArgumentEffect {
+            effect: Some(ResolvedArgumentEffect::EvalQ {
+                env,
+                timing: EvalTiming::Eager,
+            }),
+            elsewhere,
+            ..ArgumentEffect::default()
+        };
+        let join = |first: &ArgumentEffect, others: &[&ArgumentEffect]| {
+            let mut joined = first.clone();
+            for other in others {
+                joined.join_treatment(other);
+            }
+            (
+                joined.effect.is_none(),
+                joined.uncertain,
+                joined.competitor_catches_return,
+            )
+        };
+        let ordinary = ArgumentEffect::default();
+        // The candidates agree on the frame but not on who catches `return()`.
+        let current = evaluated(EvalEnv::Current, false);
+        assert_eq!(join(&current, &[&ordinary]), (true, false, true));
+        assert_eq!(join(&ordinary, &[&current]), (true, false, true));
+        // Another ordinary candidate can't rule out the earlier catch.
+        assert_eq!(join(&current, &[&ordinary, &ordinary]), (true, false, true));
+        assert_eq!(join(&ordinary, &[&current, &ordinary]), (true, false, true));
+        // Disagreement about the frame or evaluation order also makes the
+        // treatment uncertain, independently of who catches `return()`.
+        let nested = evaluated(EvalEnv::Nested, false);
+        let unplaced = evaluated(EvalEnv::Nested, true);
+        let reordered = ArgumentEffect {
+            order: ArgumentOrder::AfterEnvironment,
+            ..current.clone()
+        };
+        assert_eq!(join(&ordinary, &[&nested]), (true, true, true));
+        assert_eq!(join(&ordinary, &[&unplaced]), (true, true, true));
+        assert_eq!(join(&ordinary, &[&reordered]), (true, true, true));
+        // If Oak indexes the block, the block itself records the catch.
+        assert_eq!(join(&nested, &[&ordinary]), (false, true, false));
+        assert_eq!(join(&ordinary, &[&ordinary]), (true, false, false));
+    }
+
+    #[test]
+    fn return_places_one_argument_whatever_its_tag() {
+        let Some(declaration) = bundled_declarations().lookup_declaration("base", "return") else {
+            panic!("Missing declaration for return")
+        };
+        assert!(declaration.matches_by_position());
+        // Matching ignores the tag, but `is_named` still reports it.
+        for (source, operand, named) in [
+            ("return()", None, vec![]),
+            ("return(x)", Some("x"), vec![false]),
+            ("return(value = x)", Some("x"), vec![true]),
+            ("return(result = g(x))", Some("g(x)"), vec![true]),
+            (r#"return("label" = x)"#, Some("x"), vec![true]),
+            ("base::return(x = x)", Some("x"), vec![true]),
+        ] {
+            let call = first_call(source);
+            let matched = CallMatch::new(declaration, &call);
+            assert!(!matched.is_rejected());
+            let value = matched
+                .matched
+                .get("value")
+                .map(|value| value.syntax().text_trimmed().to_string());
+            assert_eq!((source, value.as_deref()), (source, operand));
+            let tags: Vec<_> = matched
+                .matched
+                .arguments()
+                .map(|argument| argument.is_named)
+                .collect();
+            assert_eq!((source, tags), (source, named));
+        }
+        // R counts an empty tagged argument as a slot and rejects a
+        // second argument before evaluating either. Alone, the empty
+        // argument is an error when R evaluates it, unlike `return()`.
+        for source in [
+            "return(x, y)",
+            "return(x, )",
+            "return(x, extra = y)",
+            "return(value = , x)",
+            "return(value = )",
+            "return(result = )",
+        ] {
+            assert_eq!(
+                (
+                    source,
+                    CallMatch::new(declaration, &first_call(source)).is_rejected()
+                ),
+                (source, true)
+            );
+        }
+        // `return()` counts `...` as one argument even when the dots are
+        // empty, so a second argument is an error before R forces `x`.
+        // With or without a tag, evaluating `...` alone is also an error,
+        // even if the dots hold one value.
+        for source in [
+            "return(..., x)",
+            "return(x, ...)",
+            "return(...)",
+            "return(value = ...)",
+        ] {
+            let call = first_call(source);
+            let matched = CallMatch::new(declaration, &call);
+            assert_eq!((source, matched.is_rejected()), (source, true));
+            assert!(!matched.matched.forwards_dots());
+        }
+    }
+
+    #[test]
+    fn closures_match_tags() {
+        // The same signature without `ReturnEarly()` describes a closure.
+        let stub = parse(
+            "f <- function(value = NULL) declare(oak({ MatchFun(.(value)) }))",
+            RParserOptions::default(),
+        );
+        let stub = parse_stub(&stub.tree());
+        let Some(declaration) = stub.declaration("f") else {
+            panic!("Missing declaration")
+        };
+        assert!(!declaration.matches_by_position());
+        assert!(CallMatch::new(declaration, &first_call("f(params = x)")).is_rejected());
+        // A closure expands a written `...`, which may supply nothing.
+        let call = first_call("f(..., x)");
+        let matched = CallMatch::new(declaration, &call);
+        assert!(!matched.is_rejected());
+        assert!(matched.matched.forwards_dots());
+    }
+
+    fn first_call(source: &str) -> RCall {
+        let parsed = parse(source, RParserOptions::default());
+        assert!(!parsed.has_errors());
+        let Some(call) = parsed.tree().syntax().descendants().find_map(RCall::cast) else {
+            panic!("Missing call")
+        };
+        call
     }
 }

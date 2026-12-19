@@ -580,6 +580,96 @@ fn a_call_is_never_only_if_every_candidate_is() {
 }
 
 #[test]
+fn a_return_call_is_never_for_each_candidate_that_accepts_it() {
+    // `return(1)` gives `1` to the caller of `f()`, not to `x`.
+    assert_eq!(
+        type_in(
+            "f <- function(k) { x <- if (k) return(1) else 2; x }",
+            "x }"
+        ),
+        shown("2")
+    );
+    // `c()` contributes `"a"` whether or not `base::return()` is also
+    // a candidate. `Never` adds no value to the union.
+    assert_eq!(
+        type_in(r#"if (k) return <- c; return("a")"#, r#"("a")"#),
+        shown(r#""a""#)
+    );
+    assert_eq!(
+        type_in(r#"return <- c; return("a")"#, r#"("a")"#),
+        shown(r#""a""#)
+    );
+    // The tag doesn't prevent `return()` from contributing `Never`.
+    assert_eq!(
+        type_in(
+            "f <- function(k) { x <- if (k) return(result = 1) else 2; x }",
+            "x }"
+        ),
+        shown("2")
+    );
+    // Even an empty argument counts toward the limit of one. Alone, it is
+    // an error when R evaluates it, unlike the omitted operand of
+    // `return()`. Rejected calls have no declared result.
+    assert_eq!(type_in("return(1, 2)", "(1"), shown("Unknown"));
+    assert_eq!(type_in("return(value = , 1)", "(value"), shown("Unknown"));
+    assert_eq!(type_in("return(result = )", "(result"), shown("Unknown"));
+    for (call, expected) in [
+        ("return()", "2"),
+        ("return(result = )", "Unknown | 2"),
+        ("return(, )", "Unknown | 2"),
+    ] {
+        let code = format!("f <- function(k) {{ x <- if (k) {call} else 2; x }}");
+        assert_eq!((call, type_in(&code, "x }")), (call, shown(expected)));
+    }
+}
+
+#[test]
+fn code_after_a_return_keeps_its_types() {
+    let code = "f <- function() {\n  x <- \"a\"\n  return(x)\n  y <- x\n  y\n}\n";
+    assert_eq!(type_in(code, "y\n}"), shown(r#""a""#));
+}
+
+#[test]
+fn a_possible_exit_from_a_competing_callee_keeps_both_values() {
+    // If `identity()` forces the argument, `return()` leaves `evalq()`
+    // before `p <- "x.R"`.
+    for call in [
+        "if (k) on.exit <- identity; on.exit(return(1))",
+        "if (k) quote <- identity; quote(return(1))",
+    ] {
+        let code = format!("p <- \"a.R\"; evalq({{ {call}; p <- \"x.R\" }}); p");
+        assert_eq!(
+            (call, type_in(&code, "p")),
+            (call, shown(r#""a.R" | "x.R""#))
+        );
+    }
+}
+
+#[test]
+#[ignore = "known gap: a forwarded return doesn't carry the block's writes to the caller"]
+fn a_forwarded_block_return_carries_its_writes() {
+    // When `identity()` forces the block, it sets the caller's `p` to
+    // `b.R` before `return()` leaves `evalq()`. The type must include `b.R`,
+    // but Oak drops the block's writes when forwarding the return and
+    // infers only `"a.R" | "x.R"`.
+    let code = "p <- \"a.R\"; evalq({ if (k) local <- identity; local({ p <- \"b.R\"; return(1) }); p <- \"x.R\" }); p";
+    assert_eq!(type_in(code, "p"), shown(r#""a.R" | "b.R" | "x.R""#));
+}
+
+#[test]
+#[ignore = "known gap: a competitor's exit doesn't carry the writes of a captured block"]
+fn a_competitor_exit_from_a_capture_carries_its_writes() {
+    // When `identity()` forces the quoted block, it sets `p` to `b.R`
+    // before `return()` leaves `evalq()`. The type must include `b.R`.
+    // Oak infers only `"a.R" | "x.R"`: the walk's copy of the state at the
+    // possible exit lacks the captured write, because Oak indexes no
+    // definition for it. Unlike a forwarded `local()` block, there is no
+    // block definition to carry over.
+    let code = "p <- \"a.R\"; evalq({ if (k) quote <- identity; quote({ p <- \"b.R\"; return(1) }); p <- \"x.R\" }); p";
+    assert_eq!(type_in(code, "p"), shown(r#""a.R" | "b.R" | "x.R""#));
+}
+
+#[test]
 fn forwarded_dots_withhold_only_placement_dependent_results() {
     for (call, expected) in [
         ("c(...)", "Unknown"),

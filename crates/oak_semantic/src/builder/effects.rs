@@ -7,6 +7,8 @@ use biome_rowan::AstSeparatedList;
 use biome_rowan::TextRange;
 use oak_core::syntax_ext::strip_parentheses;
 
+use super::control::LoopVisitor;
+use super::control::Scan;
 use super::frame_writes;
 use super::named_head;
 use super::scan::BackEdge;
@@ -60,6 +62,13 @@ pub(super) struct CallEffects {
     /// as in `assign(c("p"), v)` or `evalq(p <- v, environment())`. A
     /// sourcing file may resolve those callees differently.
     pub(super) target_lookups: bool,
+    /// The selected handler accepts the call and declares `ReturnEarly()`.
+    /// `selection` determines whether the transfer is certain or possible.
+    /// The walk replays this match even in dead code or without a target.
+    pub(super) return_early: bool,
+    /// Only a live call with a return target can make control flow depend
+    /// on the selected handler's `ReturnEarly()` (see [`transfers_at()`]).
+    pub(super) transfers_control: bool,
 }
 
 impl CallEffects {
@@ -165,18 +174,29 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         uses: &JoinedUses,
     ) -> CallEffects {
         let is_global = self.scan_scope_is_global();
-        if let Some(reason) =
-            call_effect_ambiguity(call, resolution, is_global, self.resolver.declarations())
-        {
+        let transfer_site = self.is_transfer_site();
+        let selected = resolution
+            .handler()
+            .map(|declaration| CallMatch::new(declaration, call));
+        let transfers = transfer_site && selected.as_ref().is_some_and(CallMatch::returns_early);
+        if let Some(reason) = call_effect_ambiguity(
+            call,
+            resolution,
+            is_global,
+            self.resolver.declarations(),
+            transfer_site,
+            transfers,
+        ) {
             if let CallHead::Bare { name, .. } = head {
                 self.record_ambiguity(name, call.syntax().text_trimmed_range(), reason);
             }
         }
-        let (effects, changes_arguments) = self.match_call_effects(call, head, resolution, uses);
+        let (effects, changes_arguments) =
+            self.match_call_effects(call, head, resolution, uses, selected, transfers);
         if let (CallHead::Bare { name, kind, .. }, Some(competitor)) =
             (head, resolution.local_competitor)
         {
-            if changes_arguments || effects.has_identified_target() {
+            if changes_arguments || effects.has_identified_target() || effects.transfers_control {
                 self.report_local_competitor(
                     name,
                     *kind,
@@ -189,13 +209,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     /// The effects resolved for this call and whether the handler changes
-    /// argument placement compared with ordinary evaluation.
+    /// argument placement compared with ordinary evaluation. `transfers`
+    /// must describe the same match as `selected` at this call site.
     fn match_call_effects(
         &mut self,
         call: &RCall,
         head: &CallHead,
         resolution: &CalleeResolution,
         uses: &JoinedUses,
+        selected: Option<CallMatch>,
+        transfers: bool,
     ) -> (CallEffects, bool) {
         let selection = if resolution.disputed() || resolution.has_possible_attach() {
             EffectSelection::Disputed
@@ -204,13 +227,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         } else {
             EffectSelection::Settled
         };
-        let selected = resolution
-            .handler()
-            .map(|declaration| CallMatch::new(declaration, call));
+        // Skipping a non-function to reach `return()` matters only if
+        // the call can transfer control. A rejected call can't do so.
         let uses_skip = !resolution.skip_producers.is_empty() &&
-            selected
-                .as_ref()
-                .is_some_and(|matched| matched.declaration().has_effects());
+            (transfers ||
+                selected.as_ref().is_some_and(|matched| {
+                    matched.declaration().has_effects_besides_return()
+                }));
         let mut arguments = None;
         let mut argument_lookups = false;
         if let Some(matched) = &selected {
@@ -340,7 +363,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 .is_some_and(|args| self.changes_argument_index(call, args));
         let writer = declaration.writes_names() || declaration.has_eval();
         if uses_skip {
-            self.consume_effect_skip(resolution, writer || changes_arguments);
+            // In `return <- c(1); return(NULL)`, lookup skips the local
+            // binding only if `c(1)` is known not to be a function. That
+            // can decide whether the enclosing function returns here.
+            self.consume_effect_skip(resolution, writer || changes_arguments || transfers);
         }
         let (attach, dynamic_attach, attach_candidates) = match attach {
             None => (None, false, Vec::new()),
@@ -392,8 +418,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             unknown_write,
             selection,
             target_lookups: target_lookups || argument_lookups || eval_placement,
+            return_early: declaration.has_return_early(),
+            transfers_control: transfers,
         };
         (effects, changes_arguments)
+    }
+
+    /// An early return can change control flow only at a reachable call
+    /// inside a function or evaluated body. A script has no return target.
+    fn is_transfer_site(&mut self) -> bool {
+        !self.scan.cursor.dead && LoopVisitor::<Scan>::has_return_target(self)
     }
 
     fn report_local_competitor(
@@ -697,20 +731,34 @@ fn joined_arguments(
 }
 
 /// A concrete winning supplier can challenge the scope we indexed, but
-/// only when it treats an argument actually present in this call differently.
+/// only if it treats a supplied argument differently or changes whether
+/// the call can leave the enclosing function or evaluated body.
 /// Missing non-argument effects retain their existing ambiguity policy.
+///
+/// Compare each candidate with `chosen_transfers` for the selected handler.
+/// For example, replacing `base::return(1, 2)` with an ordinary function
+/// can't remove an early exit because the primitive rejects the call.
 fn call_effect_ambiguity(
     call: &RCall,
     resolution: &CalleeResolution,
     is_global: bool,
     declarations: &DeclarationTable,
+    transfer_site: bool,
+    chosen_transfers: bool,
 ) -> Option<AmbiguityReason> {
-    resolution.ambiguity_with(Declaration::has_effects, |alternatives| {
+    let transfers =
+        |declaration: Option<&Declaration>| transfers_at(declaration, call, transfer_site);
+    let has_effects = |declaration: &Declaration| {
+        declaration.has_effects_besides_return() || transfers(Some(declaration))
+    };
+    resolution.ambiguity_with(has_effects, |alternatives| {
         if alternatives.is_empty() {
             return None;
         }
         let chosen = argument_treatment(call, resolution.handler(), is_global, declarations);
         alternatives.iter().find(|alternative| {
+            let changes_transfer =
+                transfers(alternative.declaration.as_deref()) != chosen_transfers;
             let changes_arguments = chosen
                 .as_ref()
                 .zip(
@@ -730,9 +778,21 @@ fn call_effect_ambiguity(
                         declaration.has_assign() ||
                         declaration.has_eval()
                 });
-            changes_arguments || missing_effect
+            changes_arguments || missing_effect || changes_transfer
         })
     })
+}
+
+/// Apply the same rule to competing callees that `resolve_effects()` uses
+/// for the selected handler. An early return affects indexing only if
+/// [`CallMatch::returns_early()`] holds and `is_transfer_site()` found a
+/// live call with a return target. Otherwise the scan can record the match
+/// for the walk without depending on the callee for control flow.
+fn transfers_at(declaration: Option<&Declaration>, call: &RCall, transfer_site: bool) -> bool {
+    transfer_site &&
+        declaration.is_some_and(|declaration| {
+            declaration.has_return_early() && CallMatch::new(declaration, call).returns_early()
+        })
 }
 
 /// Compare declarations after matching the actual arguments. Ignore omitted

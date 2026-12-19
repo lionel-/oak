@@ -7,6 +7,7 @@ use std::ops::Range;
 use oak_package_metadata::namespace::Namespace;
 use oak_semantic::semantic_index::CalleeSite;
 use oak_semantic::semantic_index::CalleeUsage;
+use oak_semantic::value::Value;
 use salsa::Setter;
 
 use crate::file_diagnostics::inherited_shadow_diagnostics;
@@ -451,6 +452,79 @@ fn test_skip_producers_in_evaluation() {
         )
     });
     assert_eq!(results, [["c(1)"], ["c(1)"], ["c(1)"]]);
+}
+
+#[test]
+fn test_skip_producers_of_return() {
+    // Lookup skips the number from `base::c()` but stops at `identity()`
+    // from the sourcing file's `c()`. Only inside a function does that
+    // choice change control flow here. Even there, `base::return(1, 2)`
+    // fails before evaluating either argument, so the scan doesn't rely
+    // on skipping the local binding for an early exit.
+    let results = [
+        "f <- function() { return <- c(1); return(NULL) }",
+        "return <- c(1); return(NULL)",
+        "f <- function() { return <- c(1); return(1, 2) }",
+    ]
+    .map(|helper| {
+        inherited_calls(
+            helper,
+            "c <- function(...) identity; source('helpers.R')",
+            "",
+        )
+    });
+    assert_eq!(results, [vec!["c(1)"], vec![], vec![]]);
+}
+
+/// The inherited-shadow findings in `helpers.R` when `main.R` sources it,
+/// with the exact value `helpers.R` exports for `p`, if any.
+fn inherited_return_shadows(helper: &str, caller: &str) -> (Vec<String>, Option<Value>) {
+    let mut db = TestDb::new();
+    let files = workspace_scripts(&mut db, &[
+        ("helpers.R", helper),
+        ("main.R", caller),
+        ("a.R", "x <- 1"),
+        ("b.R", "x <- 2"),
+    ]);
+    let calls = inherited_shadow_diagnostics(&db, files[0])
+        .iter()
+        .map(|diagnostic| helper[Range::<usize>::from(diagnostic.range())].to_string())
+        .collect();
+    let exports = files[0].export_values(&db);
+    (
+        calls,
+        exports.get("p").map(|export| export.indexed().clone()),
+    )
+}
+
+#[test]
+fn test_inherited_rebinding_of_return() {
+    // On its own, `helpers.R` returns from `evalq()` before `p <- 'b.R'`, so
+    // `p` is `a.R`. Sourced by `main.R`, `return()` is `identity()` and `p`
+    // becomes `b.R`. In the function, the same choice decides whether
+    // `source('b.R')` runs.
+    //
+    // Oak indexes `helpers.R` without the caller's bindings, so it reports
+    // the shadow but still exports `a.R` as the exact value of `p`.
+    let rebinding = "return <- identity; source('helpers.R'); source(p)";
+    let evalq = "p <- 'a.R'; base::evalq({ return(NULL); p <- 'b.R' })";
+    let function = "f <- function() { return(NULL); source('b.R') }";
+    let a = Some(Value::Character(vec![Some(String::from("a.R"))]));
+    assert_eq!(
+        inherited_return_shadows(evalq, rebinding),
+        (vec![String::from("return(NULL)")], a.clone())
+    );
+    assert_eq!(inherited_return_shadows(function, rebinding).0, [
+        "return(NULL)"
+    ]);
+
+    // Without the rebinding, every context selects `base::return()`.
+    let plain = "source('helpers.R'); source(p)";
+    assert_eq!(inherited_return_shadows(evalq, plain), (vec![], a));
+    assert_eq!(
+        inherited_return_shadows(function, plain).0,
+        Vec::<String>::new()
+    );
 }
 
 #[test]

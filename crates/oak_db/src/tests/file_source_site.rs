@@ -1,6 +1,7 @@
 use biome_rowan::TextRange;
 use oak_package_metadata::namespace::Namespace;
 use oak_semantic::semantic_index::AmbiguityReason;
+use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::SemanticDiagnostic;
 use oak_semantic::ExportWrites;
 use oak_semantic::ScopeId;
@@ -924,6 +925,112 @@ fn test_direct_jump_argument_and_isolated_function() {
         &[1],
     );
     assert_jump_flow("repeat { local({ break }); p <- 'b.R'; break }", &[], &[1]);
+}
+
+#[test]
+fn test_direct_jump_return_caught_by_evalq() {
+    // `evalq()` catches the `return()`, so `p <- 'b.R'` runs after it, while
+    // the `break` in the same body leaves the loop with `a.R`.
+    assert_jump_flow(
+        "repeat { base::evalq({ if (k) return(NULL); break }); p <- 'b.R'; break }",
+        &[],
+        &[0, 1],
+    );
+}
+
+// `local()` gives `return()` a target even at file scope. Check which
+// files the scan sees `main.R` source and which writes the walk finds at
+// the final `p`. Each helper gives `p` an unknown value, so an import can
+// reach that read without supplying an exact path. `reaching` identifies
+// assignments by statement and imports by file.
+fn assert_return_flow(main: &str, helpers: &[&str], paths: &[&str], reaching: &[&str]) {
+    let mut db = TestDb::new();
+    let helpers: Vec<String> = helpers.iter().map(|name| format!("w/{name}")).collect();
+    let mut scripts = vec![("w/main.R", main)];
+    scripts.extend(helpers.iter().map(|name| (name.as_str(), "p <- f()")));
+    let file = setup_with_candidates(&mut db, &scripts)[0];
+    assert_eq!(sourced_paths(&db, file), paths);
+
+    let index = file.semantic_index(&db);
+    let scope = ScopeId::from(0);
+    let (use_id, _) = index.uses(scope).iter().last().unwrap();
+    let bindings = index.use_def_map(scope).bindings_at_use(use_id);
+    let labels: Vec<String> = bindings
+        .definitions()
+        .iter()
+        .map(|&id| {
+            let definition = &index.definitions(scope)[id];
+            match definition.kind() {
+                DefinitionKind::Import { file, .. } => {
+                    let name = file.path().rsplit('/').next().unwrap_or_default();
+                    format!("import {name}")
+                },
+                _ => {
+                    let start = usize::from(definition.range().start());
+                    main[start..].split(';').next().unwrap().to_string()
+                },
+            }
+        })
+        .collect();
+    assert_eq!(labels, reaching);
+    assert!(!bindings.may_be_unbound());
+}
+
+#[test]
+fn test_return_in_local_keeps_effects_before_and_after_it() {
+    assert_return_flow(
+        "p <- 'old.R'; local({ source('h1.R'); if (k) return(NULL); source('h2.R') }); source(p)",
+        &["h1.R", "h2.R"],
+        &["h1.R", "h2.R"],
+        &["import h1.R", "import h2.R"],
+    );
+}
+
+#[test]
+fn test_disputed_return_in_local_keeps_the_tail_possible() {
+    let main =
+        "p <- 'old.R'; local({ if (k) return <- identity; return(NULL); source('h1.R') }); source(p)";
+    assert_return_flow(main, &["h1.R"], &["h1.R"], &["p <- 'old.R'", "import h1.R"]);
+
+    let mut db = TestDb::new();
+    let file = setup_with_candidates(&mut db, &[("w/main.R", main), ("w/h1.R", "")])[0];
+    let at = |text: &str| {
+        let start = main.find(text).unwrap();
+        TextRange::new((start as u32).into(), ((start + text.len()) as u32).into())
+    };
+    assert_eq!(file.semantic_index(&db).diagnostics(), [
+        SemanticDiagnostic::AmbiguousCalleeResolution {
+            name: "return".into(),
+            call_range: at("return(NULL)"),
+            reason: AmbiguityReason::ConditionalShadow {
+                binding_range: at("return"),
+            },
+        }
+    ]);
+}
+
+#[test]
+fn test_return_out_of_loop_in_local_skips_the_loop_exit() {
+    assert_return_flow(
+        "p <- 'old.R'; local({ repeat { if (k) return(NULL); source('h1.R') }; source('h2.R') }); source(p)",
+        &["h1.R", "h2.R"],
+        &["h1.R"],
+        &["p <- 'old.R'", "import h1.R"],
+    );
+}
+
+#[test]
+fn test_return_in_local_keeps_its_exit_handler_possible() {
+    // The handler sources `h1.R` on both normal and early exit, so the
+    // scan loses the exact path in `p`. The walk should also find
+    // `import h1.R` at the final `p`, but it misses imports from exit
+    // handlers even without `return()`.
+    for main in [
+        "p <- 'old.R'; local({ on.exit(source('h1.R')); if (k) return(NULL) }); source(p)",
+        "p <- 'old.R'; local({ on.exit(source('h1.R')) }); source(p)",
+    ] {
+        assert_return_flow(main, &["h1.R"], &["h1.R"], &["p <- 'old.R'"]);
+    }
 }
 
 #[test]

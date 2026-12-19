@@ -101,6 +101,11 @@ impl Declaration {
                 self.write_operand(f, operand)?;
                 f.write_str(")")
             },
+            Statement::ReturnEarly(operand) => {
+                f.write_str("ReturnEarly(")?;
+                self.write_operand(f, operand)?;
+                f.write_str(")")
+            },
             Statement::Operation { operation, returns } => {
                 if let Operation::Lookup {
                     lookup: LookupOperation::GetFunction { .. },

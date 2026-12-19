@@ -33,7 +33,9 @@ since <- as.Date("2022-04-22")
 
 # `args(c)` reports only `...`, and the stub has the documented default
 # method's signature, so the sources have nothing to compare it with.
-hand_written <- "base::c"
+# The primitive `return()` has no R formals to compare with the stub's
+# synthetic `value = NULL`.
+hand_written <- c("base::c", "base::return")
 
 # The files of `src/library/base/R` that define the stubbed base functions.
 # Listing that directory needs the rate-limited GitHub API, so a newly stubbed
@@ -215,6 +217,7 @@ definitions <- function(version, package, names) {
     }
 
     missing <- setdiff(names, names(defs))
+    missing <- missing[!paste0(package, "::", missing) %in% hand_written]
     if (package == "base" && length(missing)) {
         stop("Add the file defining `", missing[[1L]], "` to `base_files`.")
     }

@@ -40,8 +40,10 @@ use super::control::ActualPlacement;
 use super::control::Cursor;
 use super::control::Evaluation;
 use super::control::LoopVisitor;
+use super::control::ReturnBoundary;
 use super::control::Scan;
 use super::control::Snapshot;
+use super::control::Transfer;
 use super::effects::AssignOutcome;
 use super::effects::CallEffects;
 use super::effects::DeferredCall;
@@ -631,8 +633,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
         let value = if self.scan.cursor.dead {
             // Live control returns to the first arm's state. Its lexical attach
-            // intervals cannot span the sibling that was indexed in between.
-            let sites = first.attaches.sites_since(watermark).collect();
+            // intervals cannot span the sibling that was indexed in between,
+            // so lookup after the `if` can't see these sites as certain.
+            // Record them as possible: an eager lookup then still finds the
+            // package through its attach candidates, and rename links the
+            // uses the package can supply.
+            let sites: Vec<AttachSite> = first.attaches.sites_since(watermark).collect();
+            for site in &sites {
+                first.attaches.include(site.clone());
+            }
             self.end_attach_effects(sites, consequence_end);
             left_value
         } else {
@@ -691,30 +700,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // The `else` arm is the `if`'s final child, so its attach reaches the
         // closing brace. End the consequence attach at its arm so it cannot reach
         // the `else` arm.
-        let attached_in_consequence = |site: &AttachSite| {
-            consequence
-                .iter()
-                .any(|other| other.package == site.package)
-        };
-        let (rejoined, dropped): (Vec<_>, Vec<_>) =
-            alternative.into_iter().partition(attached_in_consequence);
+        let (rejoined, dropped) = self.rejoin_attaches(&consequence, alternative);
 
         self.record_attach_order_ambiguity(&consequence, &rejoined, range);
-
-        // A lazy source on one arm and a direct attach on the other
-        // cover the join, but only the direct attach can select a handler.
-        // Keeping the else site for coverage must not promote it to a
-        // supplier when the other arm only contributes a mask.
-        if !self.scan.mask_only_attaches.is_empty() {
-            for site in &rejoined {
-                if !consequence.iter().any(|other| {
-                    other.package == site.package &&
-                        !self.scan.mask_only_attaches.contains(&other.range)
-                }) {
-                    self.scan.mask_only_attaches.insert(site.range);
-                }
-            }
-        }
 
         self.end_attach_effects(consequence, consequence_end);
         self.end_attach_effects(dropped, alternative_end);
@@ -722,6 +710,92 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         for site in rejoined {
             self.scan.attached_so_far.push(site.package, site.range);
         }
+    }
+
+    /// Split `continuing`, the attaches of the predecessor whose intervals
+    /// can stay open past a join, into those whose package `other` also
+    /// attaches and those it doesn't. Only the first kind holds on every
+    /// path after the join.
+    fn rejoin_attaches(
+        &mut self,
+        other: &[AttachSite],
+        continuing: Vec<AttachSite>,
+    ) -> (Vec<AttachSite>, Vec<AttachSite>) {
+        let (rejoined, dropped): (Vec<_>, Vec<_>) = continuing
+            .into_iter()
+            .partition(|site| other.iter().any(|other| other.package == site.package));
+
+        // A lazy source on one arm and a direct attach on the other
+        // cover the join, but only the direct attach can select a handler.
+        // Keeping the continuing site for coverage must not promote it to a
+        // supplier when the other predecessor only contributes a mask.
+        if !self.scan.mask_only_attaches.is_empty() {
+            for site in &rejoined {
+                if !other.iter().any(|other| {
+                    other.package == site.package &&
+                        !self.scan.mask_only_attaches.contains(&other.range)
+                }) {
+                    self.scan.mask_only_attaches.insert(site.range);
+                }
+            }
+        }
+        (rejoined, dropped)
+    }
+
+    /// Join the states that left a function or evaluated body through
+    /// `return()` with its end. As at an `if`, a package attached on both
+    /// sides holds after the body even when different calls attached it,
+    /// so the fallthrough site stays open. Unlike the consequence of an
+    /// `if`, the returned sites aren't ended here: the branch or `resume()`
+    /// that made the cursor live again after the `return()` ended them.
+    ///
+    /// Only a fallthrough site whose interval is still open can stay. A
+    /// branch whose sibling exits closes the first arm's interval at that
+    /// arm while its package stays in the flow, because an interval can't
+    /// skip the sibling (`scan_branch()`). Keeping such a site would make
+    /// the scan certain of a package that lookup after the body can't see.
+    ///
+    /// If the two sides attach their shared packages in different orders,
+    /// keep none of them: each becomes possible, so a later call that one
+    /// of them supplies stays ambiguous. An `if` instead keeps the `else`
+    /// order and reports `AmbiguousAttachOrder`, which describes `if` arms.
+    fn join_returned_attaches(&mut self, mut returned: ScanPredecessor, end: TextSize) {
+        // Without attaches past the shared prefix on both sides, nothing can
+        // be rejoined, and the ordinary join already ends the fallthrough's
+        // own sites.
+        let prefix = self.scan.attached_so_far.common_prefix(&returned.attaches);
+        if prefix == self.scan.attached_so_far.len() || prefix == returned.attaches.len() {
+            return LoopVisitor::<Scan>::join_arm(self, Some(returned), end);
+        }
+        let fallthrough = std::mem::take(&mut self.scan.attached_so_far);
+        self.scan.attached_so_far = fallthrough.prefix(prefix);
+        let returning: Vec<_> = returned.attaches.sites_since(prefix).collect();
+        let open: Vec<_> = fallthrough
+            .sites_since(prefix)
+            .filter(|site| !self.attach_effect_ended(site))
+            .collect();
+        let (rejoined, dropped) = if self.differing_search_orders(&returning, &open).is_none() {
+            self.rejoin_attaches(&returning, open)
+        } else {
+            (Vec::new(), open)
+        };
+        self.end_attach_effects(dropped, Some(end));
+        for site in rejoined {
+            self.scan.attached_so_far.push(site.package, site.range);
+        }
+        self.scan.attached_so_far.join_candidates(prefix, [
+            (&fallthrough, &self.scan.bound_so_far),
+            (&returned.attaches, &returned.bindings),
+        ]);
+        returned.attaches = self.scan.attached_so_far.clone();
+        LoopVisitor::<Scan>::join_arm(self, Some(returned), end);
+    }
+
+    fn attach_effect_ended(&self, site: &AttachSite) -> bool {
+        self.records
+            .attach_effect_ends
+            .get(&site.range.start())
+            .is_some_and(|ends| ends.iter().any(|(package, _)| *package == site.package))
     }
 
     /// Record a diagnostic when packages attached on both `if` arms have different
@@ -740,37 +814,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         rejoined: &[AttachSite],
         range: TextRange,
     ) {
-        if rejoined.len() < 2 {
-            return;
-        }
-
-        // Packages attached on entry to the arms keep their positions when
-        // `library()` repeats them, so they cannot cause an order disagreement.
         // `join_attaches()` adds `rejoined` to `attached_so_far` after this
         // check, so `attached_before_here()` holds only attaches before the
         // `if`.
-        let before_if: FxHashSet<&str> = self
-            .attached_before_here()
-            .map(|(package, _)| package.as_str())
-            .collect();
-
+        //
         // `File::diagnostics()` excludes packages attached before the file runs
         // to avoid an indexing cycle (see `SemanticDiagnostic::AmbiguousAttachOrder`).
         // Equal orders remain equal after that filtering, so returning early
         // here cannot suppress a diagnostic that would survive it.
-        let packages: FxHashSet<&str> = rejoined
-            .iter()
-            .map(|site| site.package.as_str())
-            .filter(|package| !before_if.contains(package))
-            .collect();
-        if packages.len() < 2 {
+        let Some((consequence, kept)) = self.differing_search_orders(consequence, rejoined) else {
             return;
-        }
-        let kept = search_order(rejoined, &packages);
-        let consequence = search_order(consequence, &packages);
-        if consequence == kept {
-            return;
-        }
+        };
 
         self.records
             .diagnostics
@@ -779,6 +833,39 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 consequence_packages: consequence.into_iter().map(String::from).collect(),
                 range,
             });
+    }
+
+    /// The orders in which `left` and `right` first attach the packages they
+    /// share, if the orders differ. Packages attached before here keep their
+    /// positions when `library()` repeats them, so they can't cause a
+    /// disagreement. `attached_so_far` isn't that basis in a function body:
+    /// it can hold attaches the enclosing unit makes after defining or
+    /// calling the body, which would hide a disagreement.
+    fn differing_search_orders<'a>(
+        &self,
+        left: &'a [AttachSite],
+        right: &'a [AttachSite],
+    ) -> Option<(Vec<&'a str>, Vec<&'a str>)> {
+        // Two orders can differ only if each side attaches two packages.
+        if left.len() < 2 || right.len() < 2 {
+            return None;
+        }
+        let before_here: FxHashSet<&str> = self
+            .attached_before_here()
+            .map(|(package, _)| package.as_str())
+            .collect();
+        let packages: FxHashSet<&str> = right
+            .iter()
+            .map(|site| site.package.as_str())
+            .filter(|package| left.iter().any(|site| site.package == *package))
+            .filter(|package| !before_here.contains(package))
+            .collect();
+        if packages.len() < 2 {
+            return None;
+        }
+        let left_order = search_order(left, &packages);
+        let right_order = search_order(right, &packages);
+        (left_order != right_order).then_some((left_order, right_order))
     }
 
     /// Packages that can supply declarations on every path so far:
@@ -941,13 +1028,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             selection,
             target_lookups,
             continuation,
+            return_early,
+            transfers_control,
         } = effects;
-        if source.is_some() || attach.is_some() {
-            self.records
+        if source.is_some() || attach.is_some() || transfers_control {
+            let resolution = self
+                .records
                 .call_resolutions
                 .entry(call.syntax().text_trimmed_range())
-                .or_default()
-                .continuation = continuation;
+                .or_default();
+            resolution.continuation = continuation;
+            resolution.transfers_control = transfers_control;
         }
         // A placed `eval(quote(...))` returns before ordinary call effects.
         if !self.scan.cursor.dead {
@@ -1000,6 +1091,20 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             },
             None => None,
         };
+
+        // An unfixed callee may be rebound on a later iteration, so like a
+        // disputed one it leaves the code after the call reachable.
+        let transfer = return_early.then_some(match selection {
+            EffectSelection::Settled => Transfer::Certain,
+            EffectSelection::Unfixed | EffectSelection::Disputed => Transfer::Possible,
+        });
+        if transfer.is_some() {
+            self.records
+                .call_resolutions
+                .entry(call.syntax().text_trimmed_range())
+                .or_default()
+                .return_early = transfer;
+        }
 
         if self.scan.cursor.dead {
             return;
@@ -1126,6 +1231,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if let Some(writes) = quoted_writes {
             self.invalidate_writes(&writes);
         }
+        // The returned state must include writes by the arguments and
+        // the call itself.
+        if let Some(transfer) = transfer {
+            LoopVisitor::<Scan>::return_early(self, transfer);
+        }
     }
 
     /// Scan an `Eval` call whose expression, `expr`, is returned as syntax by
@@ -1153,6 +1263,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 unplaced: false,
                 effect: None,
                 placement: ActualPlacement::Selected,
+                competitor_catches_return: false,
                 before_code: item
                     .ok()
                     .and_then(|arg| arg.value())
@@ -1196,6 +1307,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     elsewhere: false,
                     unplaced: false,
                     order: ArgumentOrder::Written,
+                    competitor_catches_return: false,
                 }
             })
             .collect();
@@ -1269,6 +1381,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     effect: argument.effect,
                     placement,
                     before_code: !argument.uncertain && argument.order == ArgumentOrder::BeforeCode,
+                    competitor_catches_return: argument.competitor_catches_return,
                 }
             })
             .collect();
@@ -1308,7 +1421,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             LoopVisitor::<Scan>::in_actual(self, actual.placement, &value, |this| {
                 if elsewhere {
                     this.scan.write_summaries.push(NameSet::default());
-                    this.without_lookup_point(|this| this.scan_argument(&value, actual));
+                    let returned =
+                        this.without_lookup_point(|this| this.scan_argument(&value, actual));
                     if unplaced_eager_body {
                         this.unknown_write();
                     }
@@ -1321,18 +1435,30 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         this.note_unplaced_writes(&writes);
                     }
                     this.invalidate_writes(&writes);
+                    // Without a lookup point, the body's writes may affect
+                    // the caller on either path. Invalidate the same names
+                    // on early return as on fallthrough.
+                    if let Some(mut returned) = returned {
+                        let live =
+                            std::mem::replace(&mut this.scan.bound_so_far, returned.bindings);
+                        this.invalidate_writes(&writes);
+                        returned.bindings = std::mem::replace(&mut this.scan.bound_so_far, live);
+                        LoopVisitor::<Scan>::forward_return(this, returned);
+                    }
                 } else {
                     // Another candidate may run the argument elsewhere. The
                     // writes it would make there are those of its syntax.
                     if actual.unplaced {
                         this.note_unplaced_writes(&frame_writes(&value, &this.resolver));
                     }
-                    this.scan_argument(&value, actual);
+                    let returned = this.scan_argument(&value, actual);
+                    stdext::soft_assert!(returned.is_none());
                     // The walk records lookups only at ordinary arguments.
                     if actual.effect.is_none() {
                         this.record_string_lookup(&value, &string_sites);
                     }
                 }
+                this.exit_if_competitor_forces(&value, actual);
             });
             self.scan.enclosing_selection = enclosing;
         }
@@ -1342,6 +1468,34 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .entry(call.syntax().text_trimmed_range())
             .or_default();
         resolution.arguments = ArgumentEffects::Scanned(actuals);
+    }
+
+    /// After `if (k) quote <- identity`, `quote(return(1))` may leave the
+    /// enclosing function or evaluated body. The scan indexes the argument
+    /// as quoted, so it would miss the exit through `identity()`.
+    ///
+    /// For a disputed quoted or deferred argument, keep both fallthrough
+    /// and a possible exit from the call site after applying the argument's
+    /// write vetoes. Neither pass needs to visit the argument a second time.
+    ///
+    /// With a return target, `has_no_transfer_syntax()` rules out an exit
+    /// only when it finds neither a call nor a `repeat`. Even `quote(g())`
+    /// gets a possible exit because syntax alone can't rule out `g()` as
+    /// an alias for `return()`. This check assumes no particular binding
+    /// for `g()`, so it reports no ambiguity about that binding.
+    fn exit_if_competitor_forces(&mut self, value: &AnyRExpression, actual: &Actual) {
+        if !actual.uncertain ||
+            !actual.is_unvisited_at_call() ||
+            self.scan.cursor.dead ||
+            !LoopVisitor::<Scan>::has_return_target(self) ||
+            LoopVisitor::<Scan>::has_no_transfer_syntax(self, value)
+        {
+            return;
+        }
+        self.records
+            .competitor_exits
+            .insert(value.syntax().text_trimmed_range());
+        LoopVisitor::<Scan>::return_early(self, Transfer::Possible);
     }
 
     /// A lookup at a string needs the attach candidates at its position, as
@@ -1361,37 +1515,52 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         });
     }
 
-    fn scan_argument(&mut self, value: &AnyRExpression, actual: &Actual) {
+    /// Only a disputed return in an unidentified environment needs more
+    /// work from the caller. See [`Self::pass_on_return()`].
+    fn scan_argument(
+        &mut self,
+        value: &AnyRExpression,
+        actual: &Actual,
+    ) -> Option<ScanPredecessor> {
         if !actual.uncertain {
             return self.scan_chosen_argument(value, actual);
         }
         // If another callee might receive a promise, its writes can outlive
         // this call. For a selected capture or deferred body whose syntax is
         // not visited now, also account for the alternate's named targets.
-        if matches!(
-            actual.effect,
-            Some(
-                ResolvedArgumentEffect::Quote { .. } |
-                    ResolvedArgumentEffect::EvalQ {
-                        timing: EvalTiming::Lazy,
-                        ..
-                    }
-            )
-        ) {
+        if actual.is_unvisited_at_call() {
             self.veto_argument_writes(value);
         }
-        self.with_promise_writes(|this| this.scan_chosen_argument(value, actual));
+        self.with_promise_writes(|this| this.scan_chosen_argument(value, actual))
     }
 
-    fn scan_chosen_argument(&mut self, value: &AnyRExpression, actual: &Actual) {
+    fn scan_chosen_argument(
+        &mut self,
+        value: &AnyRExpression,
+        actual: &Actual,
+    ) -> Option<ScanPredecessor> {
+        let end = value.syntax().text_trimmed_range().end();
+        let boundary = LoopVisitor::<Scan>::boundary_at_call(self, actual.return_boundary());
         match &actual.effect {
             // A delayed value has no scope of its own. Nested `source()`
             // calls still need to know their imports may never take effect.
             None => {
                 let outer = self.scan.in_delayed_value;
                 self.scan.in_delayed_value |= actual.delayed_value;
-                self.scan_ordinary_argument(value);
+                let returned = LoopVisitor::<Scan>::in_region(
+                    self,
+                    Evaluation::PossibleArgument,
+                    value,
+                    |this| {
+                        let ((), returned) =
+                            LoopVisitor::<Scan>::in_return_boundary(this, boundary, end, |this| {
+                                this.with_promise_writes(|this| this.scan_expression(value))
+                            });
+                        this.pass_on_argument_return(returned, actual)
+                    },
+                );
                 self.scan.in_delayed_value = outer;
+                returned
             },
             // Quoted argument: only the unquoted holes are live. Scan these,
             // suppress the rest.
@@ -1399,25 +1568,36 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 for hole in holes {
                     LoopVisitor::<Scan>::visit_hole(self, hole);
                 }
+                None
             },
             Some(ResolvedArgumentEffect::EvalQ { env, timing }) => match (env, timing) {
                 // Calls like `evalq()`. `evalq(expr)` runs its body at
                 // the call site in the current frame, so the body
                 // continues the frame's statements. Its writes are the
                 // frame's own and outlive the call, unlike those of
-                // `local()`. NSE code is assumed not to reach past the
-                // call with `return()` or `on.exit()`.
+                // `local()`. The body catches `return()`, as `eval()`
+                // does, but a `break` in it reaches a loop around the
+                // call. NSE code is assumed not to reach past the call
+                // with `on.exit()`.
                 //
                 // Other shapes may select another environment, so
                 // withhold reads inside and record that the write set may be incomplete.
-                (EvalEnv::Current, EvalTiming::Eager) => {
-                    LoopVisitor::<Scan>::in_region(
-                        self,
-                        actual.evaluation(*env, *timing),
-                        value,
-                        |this| this.scan_expression(value),
-                    );
-                },
+                //
+                // If a competing callee forces an ordinary argument,
+                // `return()` leaves the enclosing target instead. Neither
+                // treatment adds a frame to remove before forwarding.
+                (EvalEnv::Current, EvalTiming::Eager) => LoopVisitor::<Scan>::in_region(
+                    self,
+                    actual.evaluation(*env, *timing),
+                    value,
+                    |this| {
+                        let ((), returned) =
+                            LoopVisitor::<Scan>::in_return_boundary(this, boundary, end, |this| {
+                                this.scan_expression(value)
+                            });
+                        this.pass_on_argument_return(returned, actual)
+                    },
+                ),
 
                 // Calls like `on_load()`. Its body runs later and binds
                 // into the owner scope, so we queue it and scan it at the
@@ -1435,6 +1615,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         write_timing: self.scan.write_timing,
                         enclosing_selection: self.scan.enclosing_selection,
                     });
+                    None
                 },
 
                 // Calls like `local()`. Its body runs eagerly at the call
@@ -1468,25 +1649,44 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         kind: actual.placement.nested_scope(EvalTiming::Eager),
                         bindings: BindingSites::new(),
                     });
-                    LoopVisitor::<Scan>::in_region(
+                    // Join the block's returns before running exit hooks.
+                    // If a competing callee forces an ordinary argument,
+                    // keep a copy for the enclosing target. It must include
+                    // the hooks' effects but not the block's frame.
+                    let returned = LoopVisitor::<Scan>::in_region(
                         self,
                         actual.evaluation(*env, *timing),
                         value,
                         |this| {
-                            this.scan_expression(value);
+                            let ((), mut returned) = LoopVisitor::<Scan>::in_return_boundary(
+                                this,
+                                boundary,
+                                end,
+                                |this| this.scan_expression(value),
+                            );
 
                             // Drain deferred bodies before popping this frame
                             // so their bindings belong to it, not its parent.
-                            this.scan_deferred_bodies(watermark);
+                            this.scan_deferred_bodies_reaching(
+                                watermark,
+                                returned.as_mut().map(|returned| &mut returned.bindings),
+                            );
+                            returned
                         },
                     );
 
                     self.scan.frames.current = owner;
-                    if fresh_frame {
+                    let returned = if fresh_frame {
+                        stdext::soft_assert!(returned.is_none());
                         self.leave_block();
+                        None
                     } else {
-                        self.leave_shared_block(actual.placement == ActualPlacement::Unidentified);
-                    }
+                        let returned = self.leave_shared_block(
+                            actual.placement == ActualPlacement::Unidentified,
+                            returned,
+                        );
+                        self.pass_on_return(returned, actual)
+                    };
                     if let Some(scope) = self.scan.open_scopes.pop() {
                         // A block whose environment Oak doesn't identify may
                         // run in the caller's frame, so each name it binds is
@@ -1499,6 +1699,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         }
                         self.records.eager_bindings.insert(range, scope.bindings);
                     }
+                    returned
                 },
 
                 // Calls like `reactive()`. Its body runs at an unknown
@@ -1507,9 +1708,40 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // resolution, same as a function body.
                 (EvalEnv::Nested, EvalTiming::Lazy) => {
                     self.record_enclosing_flow(value.syntax());
+                    None
                 },
             },
         }
+    }
+
+    /// Forward a disputed return to the enclosing target unless the body's
+    /// environment is unidentified. In that case [`Self::scan_call_arguments()`]
+    /// must first invalidate the values the body may have overwritten.
+    fn pass_on_return(
+        &mut self,
+        returned: Option<ScanPredecessor>,
+        actual: &Actual,
+    ) -> Option<ScanPredecessor> {
+        let returned = returned?;
+        if actual.placement == ActualPlacement::Unidentified {
+            return Some(returned);
+        }
+        LoopVisitor::<Scan>::forward_return(self, returned);
+        None
+    }
+
+    /// Inside a possible argument, even a return that [`Self::pass_on_return()`]
+    /// defers must count as a transfer so the unforced path survives.
+    fn pass_on_argument_return(
+        &mut self,
+        returned: Option<ScanPredecessor>,
+        actual: &Actual,
+    ) -> Option<ScanPredecessor> {
+        let deferred = self.pass_on_return(returned, actual);
+        if deferred.is_some() {
+            LoopVisitor::<Scan>::defer_forward(self);
+        }
+        deferred
     }
 
     /// Flag a `library()`/`require()` attach whose package doesn't resolve.
@@ -1550,6 +1782,18 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// account for callees a sibling may rebind. Each body also starts with
     /// the attach sites of the bodies drained before it as possible sites.
     pub(super) fn scan_deferred_bodies(&mut self, watermark: usize) {
+        self.scan_deferred_bodies_reaching(watermark, None);
+    }
+
+    /// Exit hooks run even when `return()` leaves the enclosing target,
+    /// as it can in a disputed `local()` block. The scan saved `forwarded`
+    /// before running the hooks, so apply their possible writes and vetoes
+    /// to that copy as well as to the owner's state.
+    pub(super) fn scan_deferred_bodies_reaching(
+        &mut self,
+        watermark: usize,
+        mut forwarded: Option<&mut FlowState>,
+    ) {
         // Take the queued bodies above `watermark` and scan them by value.
         // Scanning a deferred body can enqueue nested `on_load()` bodies, which
         // push past `watermark` again, so loop until the tail is empty.
@@ -1612,16 +1856,20 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     bindings: BindingSites::new(),
                 });
 
+                // A `return()` ends this hook, not the remaining hooks.
+                let end = body.syntax().text_trimmed_range().end();
                 LoopVisitor::<Scan>::in_region(self, Evaluation::Isolated, &body, |this| {
                     this.scan.cursor.dead = dead;
-                    this.scan_expression(&body)
+                    LoopVisitor::<Scan>::in_return_target(this, end, |this| {
+                        this.scan_expression(&body)
+                    });
                 });
 
                 self.scan.open_scopes.pop();
                 self.scan.order = old_order;
                 self.scan.write_timing = old_timing;
                 self.scan.enclosing_selection = old_selection;
-                self.leave_region(owner);
+                self.leave_region(owner, forwarded.as_deref_mut());
                 // Lazy descendants can run after a hook even if they were
                 // defined before its attach. Keep masks for their walk,
                 // which includes the walk of the hook's own body. This
@@ -1766,6 +2014,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
         // A default may be forced after body assignments. Withhold its reads
         // and veto every name it may write throughout the body.
+        //
+        // A default may never be forced, so neither `return()` nor an
+        // endless `repeat` in the default makes the body unreachable.
         self.without_lookup_point(|this| {
             this.with_promise_writes(|this| {
                 for param in params.items().iter() {
@@ -1774,7 +2025,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         continue;
                     };
                     if let Ok(value) = default.value() {
-                        this.scan_expression(&value);
+                        LoopVisitor::<Scan>::in_region(
+                            this,
+                            Evaluation::PossibleArgument,
+                            &value,
+                            |this| this.scan_expression(&value),
+                        );
                     }
                 }
             })
@@ -2513,11 +2769,20 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// to the owner's frame (see [`Self::leave_shared_frame()`]).
     ///
     /// Keep vetoes, possibly bound names and the hook-order uncertainty.
-    fn leave_region(&mut self, outer: FlowState) {
+    /// Apply these to `forwarded` too, since the scan saved that return
+    /// before running the hooks. The enclosing summary is a set, so it
+    /// counts each write only once.
+    fn leave_region(&mut self, outer: FlowState, forwarded: Option<&mut FlowState>) {
         let summary = self.scan.write_summaries.pop().unwrap_or_default();
         let inner = std::mem::replace(&mut self.scan.bound_so_far, outer);
         self.scan.bound_so_far.absorb(&inner);
-        self.leave_shared_frame(summary, inner.frame(TrackedFrame::Current), true);
+        self.leave_shared_frame(&summary, inner.frame(TrackedFrame::Current), true);
+        if let Some(forwarded) = forwarded {
+            std::mem::swap(&mut self.scan.bound_so_far, forwarded);
+            self.scan.bound_so_far.absorb(&inner);
+            self.leave_shared_frame(&summary, inner.frame(TrackedFrame::Current), true);
+            std::mem::swap(&mut self.scan.bound_so_far, forwarded);
+        }
     }
 
     /// An eager block such as a disputed `local()` may run in the caller's
@@ -2527,8 +2792,32 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///
     /// Set `may_share_callees` for an unidentified environment so the
     /// block's callee bindings count as possible bindings of the caller.
-    fn leave_shared_block(&mut self, may_share_callees: bool) {
+    ///
+    /// The enclosing return target has no block frame. Remove it from
+    /// `returned` as well as from the live state, preserving writes to
+    /// outer frames in both. The enclosing summary is a set, so applying
+    /// the same writes twice doesn't duplicate them.
+    ///
+    /// Both paths use the whole block's write summary. In a disputed
+    /// `local({ if (k) return(1); p <- 2 })`, the scan invalidates `p`
+    /// even on the return path, which skips the assignment.
+    fn leave_shared_block(
+        &mut self,
+        may_share_callees: bool,
+        returned: Option<ScanPredecessor>,
+    ) -> Option<ScanPredecessor> {
         let summary = self.scan.write_summaries.pop().unwrap_or_default();
+        let returned = returned.map(|mut returned| {
+            let live = std::mem::replace(&mut self.scan.bound_so_far, returned.bindings);
+            self.pop_shared_frame(&summary, may_share_callees);
+            returned.bindings = std::mem::replace(&mut self.scan.bound_so_far, live);
+            returned
+        });
+        self.pop_shared_frame(&summary, may_share_callees);
+        returned
+    }
+
+    fn pop_shared_frame(&mut self, summary: &NameSet, may_share_callees: bool) {
         let frame = self.scan.bound_so_far.pop_frame();
         self.scan.bound_so_far.absorb_frame(&frame);
         self.leave_shared_frame(summary, &frame, may_share_callees);
@@ -2544,7 +2833,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// write can target the region's frame or the caller's, and the caller
     /// has already inherited the veto. Both cases count as possible writes
     /// without a known callee kind.
-    fn leave_shared_frame(&mut self, summary: NameSet, frame: &FrameBindings, share_callees: bool) {
+    fn leave_shared_frame(
+        &mut self,
+        summary: &NameSet,
+        frame: &FrameBindings,
+        share_callees: bool,
+    ) {
         if summary.is_incomplete() {
             self.unknown_write();
         }
@@ -2646,6 +2940,14 @@ pub(super) struct CallResolution {
     pub(super) lookups: Vec<PublishedLookup>,
     /// The environment arguments read to decide where the lookups read.
     pub(super) frame_reads: FrameReads,
+    /// Whether the call may or must leave its target after its arguments
+    /// and other effects. The walk uses the scan's decision even in dead
+    /// code.
+    pub(super) return_early: Option<Transfer>,
+    /// Only a live call with a return target depends on the selected
+    /// callee's early return. Use this flag, not `return_early`, to record
+    /// the `CalleeUsage::Effects` dependency.
+    pub(super) transfers_control: bool,
 }
 
 /// A function lookup at an argument with proven placement, from
@@ -3776,11 +4078,50 @@ pub(super) struct Actual {
     before_code: bool,
     pub(super) effect: Option<ResolvedArgumentEffect>,
     pub(super) placement: ActualPlacement,
+    /// See `ArgumentEffect::competitor_catches_return`.
+    competitor_catches_return: bool,
 }
 
 impl Actual {
     pub(super) fn evaluation(&self, env: EvalEnv, timing: EvalTiming) -> Evaluation {
         Evaluation::evalq(env, timing, self.uncertain, self.placement)
+    }
+
+    /// After `if (k) evalq <- identity`, a `return()` in the argument
+    /// ends the evaluation under `base::evalq()` but leaves the enclosing
+    /// target under `identity()`. Both passes keep both destinations,
+    /// regardless of which treatment supplies the scope or where the
+    /// argument runs. An unidentified environment alone doesn't make the
+    /// argument ordinary.
+    pub(super) fn return_boundary(&self) -> ReturnBoundary {
+        match &self.effect {
+            None if self.competitor_catches_return => ReturnBoundary::Disputed,
+            None | Some(ResolvedArgumentEffect::Quote { .. }) => ReturnBoundary::Passes,
+            Some(ResolvedArgumentEffect::EvalQ {
+                timing: EvalTiming::Eager,
+                ..
+            }) if self.uncertain => ReturnBoundary::Disputed,
+            // A deferred body has its own target. It can run after the
+            // enclosing evaluation has ended.
+            Some(ResolvedArgumentEffect::EvalQ { .. }) => ReturnBoundary::Catches,
+        }
+    }
+
+    /// Under the selected callee, neither quoted code nor a deferred body
+    /// runs at the call, so neither pass visits a `return()` in it as part
+    /// of the enclosing evaluation. Only the holes of a quote run during
+    /// the call, and each catches its own `return()`.
+    fn is_unvisited_at_call(&self) -> bool {
+        matches!(
+            self.effect,
+            Some(
+                ResolvedArgumentEffect::Quote { .. } |
+                    ResolvedArgumentEffect::EvalQ {
+                        timing: EvalTiming::Lazy,
+                        ..
+                    }
+            )
+        )
     }
 
     /// Keep the decisions in source order for syntax lookups. Both passes
@@ -3937,7 +4278,7 @@ fn compose_source_coverage(
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ScanPredecessor {
     bindings: FlowState,
     attaches: FlowAttaches,
@@ -4006,10 +4347,19 @@ impl<R: ImportsResolver> LoopVisitor<Scan> for SemanticIndexBuilder<R> {
     fn cursor(&mut self) -> &mut Cursor<Self::State> {
         &mut self.scan.cursor
     }
+    fn record_transfer(&mut self, range: TextRange) {
+        self.records.transferring_arguments.insert(range);
+    }
     fn snapshot(&self) -> Self::State {
         ScanPredecessor {
             bindings: self.scan.bound_so_far.snapshot(),
             attaches: self.scan.attached_so_far.clone(),
+        }
+    }
+    fn join_returned(&mut self, returned: Option<Self::State>, end: TextSize) {
+        match returned {
+            Some(returned) if !self.scan.cursor.dead => self.join_returned_attaches(returned, end),
+            returned => LoopVisitor::<Scan>::join_arm(self, returned, end),
         }
     }
     fn resume(&mut self, state: Self::State, end: TextSize) {
@@ -4050,9 +4400,20 @@ impl<R: ImportsResolver> LoopVisitor<Scan> for SemanticIndexBuilder<R> {
         ends_on_exhaustion: bool,
         header: Option<Self::State>,
         exit: Option<&mut Self::State>,
+        returned: Option<&mut Self::State>,
     ) {
         if let (Some(edge), Some(back)) = (self.scan.back_edges.pop(), &header) {
             self.flush_loop_disputes(edge, &back.bindings);
+        }
+        // A later `return()` can see writes and attaches from earlier
+        // iterations. It can also run on the first iteration, so attaches
+        // seen only on the back edge aren't certain.
+        if let (Some(returned), Some(header)) = (returned, &header) {
+            let prefix = returned.attaches.common_prefix(&header.attaches);
+            returned
+                .attaches
+                .include_unordered(&header.attaches, prefix);
+            returned.bindings.merge(header.bindings.clone());
         }
         // No fixed point: a write on a previous iteration can veto an exit value.
         if let (Some(exit), Some(header)) = (exit, header) {

@@ -563,13 +563,13 @@ impl CalleeResolution {
     /// a lazy boundary only the file candidate's declaration is available.
     pub(crate) fn ambiguity_with(
         &self,
-        uses: fn(&Declaration) -> bool,
+        uses: impl Fn(&Declaration) -> bool,
         flow_witness: impl FnOnce(&[DroppedAttach]) -> Option<&DroppedAttach>,
     ) -> Option<AmbiguityReason> {
         if let Some(overwrite_range) = self.lazy_shadow {
             return self
                 .handler()
-                .is_some_and(uses)
+                .is_some_and(&uses)
                 .then_some(AmbiguityReason::LazyShadow { overwrite_range });
         }
         let attaches = &self.uncertainty.as_ref()?.witnesses;
@@ -577,7 +577,7 @@ impl CalleeResolution {
             attaches
                 .file
                 .iter()
-                .find(|attach| attach.declaration.as_deref().is_some_and(uses))
+                .find(|attach| attach.declaration.as_deref().is_some_and(&uses))
         })?;
         Some(AmbiguityReason::ConditionalAttach {
             package: witness.package.clone(),

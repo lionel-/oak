@@ -76,7 +76,7 @@ impl Declaration {
                 Statement::Operation {
                     operation, returns, ..
                 } => Some((operation, *returns)),
-                Statement::Returns(_) => None,
+                Statement::Returns(_) | Statement::ReturnEarly(_) => None,
             })
     }
 
@@ -252,8 +252,25 @@ impl Declaration {
             .iter()
             .find_map(|statement| match statement {
                 Statement::Returns(operand) => Some(operand),
-                Statement::Operation { .. } => None,
+                Statement::Operation { .. } | Statement::ReturnEarly(_) => None,
             })
+    }
+
+    /// The `.(x)` operand of `ReturnEarly()`. The value of formal `x`
+    /// becomes the result of the enclosing function or evaluated body.
+    pub(crate) fn return_early(&self) -> Option<&Operand> {
+        self.statements
+            .iter()
+            .find_map(|statement| match statement {
+                Statement::ReturnEarly(operand) => Some(operand),
+                Statement::Operation { .. } | Statement::Returns(_) => None,
+            })
+    }
+
+    /// Whether the declaration says to leave the enclosing function or
+    /// evaluated body early.
+    pub fn has_return_early(&self) -> bool {
+        self.return_early().is_some()
     }
 
     /// The formals tagged `PackageName`.
@@ -324,6 +341,7 @@ pub(super) fn formal_uses(statements: &[Statement]) -> Vec<StatementUse> {
         };
         match statement {
             Statement::Returns(operand) => result_uses(operand, &mut add),
+            Statement::ReturnEarly(operand) => operand_reads(operand, &mut add),
             Statement::Operation { operation, .. } => operation_uses(operation, &mut add),
         }
     }

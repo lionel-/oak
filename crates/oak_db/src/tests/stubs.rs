@@ -137,6 +137,7 @@ fn test_stub_declared_names_over_all_stubs() {
         "renderUI",
         "require",
         "requireNamespace",
+        "return",
         "sapply",
         "source",
         "stop",

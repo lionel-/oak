@@ -196,6 +196,19 @@ const FILES: &[(&str, &str)] = &[
     ("w/fwd_block_global.R", "source(\"fwd_block.R\")\n"),
     ("w/fwd_block_global_block.R", "local(source(\"fwd_block.R\"))\n"),
     ("w/fwd_block_global_2.R", "source(\"fwd_block_global.R\")\n"),
+    ("w/leaf_return.R", "return <- 1\n"),
+    (
+        "w/mid_return_block.R",
+        "return <- function(x) x\nsource(\"leaf_return.R\")\nk <- \"a.R\"\nq <- \"x.R\"\nevalq({\n  return(1)\n  q <- \"inner.R\"\n})\n",
+    ),
+    (
+        "w/mid_return_block_base.R",
+        "return <- function(x) x\nsource(\"leaf_return.R\")\nk <- \"a.R\"\nq <- \"x.R\"\nevalq({\n  base::return(1)\n  q <- \"inner.R\"\n})\n",
+    ),
+    (
+        "w/mid_return_block_own.R",
+        "return <- 1\nk <- \"a.R\"\nq <- \"x.R\"\nevalq({\n  return(1)\n  q <- \"inner.R\"\n})\n",
+    ),
     (
         "w/fwd_block_global_private.R",
         "source(\"fwd_block_global.R\", local = TRUE)\n",
@@ -1213,6 +1226,116 @@ fn test_reexported_constant_keeps_the_global_frame_requirement() {
 fn test_withheld_constant_leaves_the_script_binding_alone() {
     let main = "q <- \"a.R\"; local(source(\"mid_q_block.R\", local = TRUE)); source(q)";
     assert_eq!(sourced_paths(main), ["mid_q_block.R", "a.R"]);
+}
+
+// `leaf_return.R` binds `return <- 1` in the global frame. When
+// `mid_return_block.R` runs globally, the bare call `return(1)` in
+// `evalq()` skips that scalar and calls base `return()`, so `q` stays
+// `"x.R"`. In a private frame the script's own `return()` survives, so
+// the block goes on and sets `q` to `"inner.R"`. A qualified
+// `base::return()` and a skip that needs no frame of the script give
+// `"x.R"` for every importer. `k` is `"a.R"` everywhere.
+//
+// Each row of `rows` gives the same answers in both frames: the exported
+// `q` and `k`, then the paths a global and a private importer source
+// after the script, from `source(q)` and `source(k)`. In each script of
+// `frame_rows`, a global importer sources `x.R` from `source(q)`, `k`
+// stays exact, and both importers source `a.R` from `source(k)`. A
+// private importer of `q` there is a known gap (see
+// `test_a_private_importer_after_a_frame_dependent_return_skip()`).
+#[test]
+fn test_a_return_reached_by_a_frame_dependent_skip_keeps_unrelated_constants() {
+    type Row = (
+        &'static str,
+        Option<ExportFact<Value>>,
+        Option<ExportFact<Value>>,
+        &'static [&'static str],
+        &'static [&'static str],
+    );
+    let rows: &[Row] = &[
+        (
+            "mid_return_block_base.R",
+            Some(path_constant("x.R", false)),
+            Some(path_constant("a.R", false)),
+            &["x.R", "a.R"],
+            &["x.R", "a.R"],
+        ),
+        (
+            "mid_return_block_own.R",
+            Some(path_constant("x.R", false)),
+            Some(path_constant("a.R", false)),
+            &["x.R", "a.R"],
+            &["x.R", "a.R"],
+        ),
+    ];
+    let mut mismatches = Vec::new();
+    for (mid, q, k, global, private) in rows {
+        let actual = (
+            export_constant(&format!("w/{mid}"), "q"),
+            export_constant(&format!("w/{mid}"), "k"),
+            sourced_paths(&format!("source(\"{mid}\"); source(q); source(k)")),
+            sourced_paths(&format!(
+                "local({{ source(\"{mid}\", local = TRUE); source(q); source(k) }})"
+            )),
+        );
+        let sourced_after = |paths: &[&str]| -> Vec<String> {
+            std::iter::once(mid.to_string())
+                .chain(paths.iter().map(|path| path.to_string()))
+                .collect()
+        };
+        let expected = (
+            q.clone(),
+            k.clone(),
+            sourced_after(global),
+            sourced_after(private),
+        );
+        if actual != expected {
+            mismatches.push((mid, actual));
+        }
+    }
+    assert_eq!(mismatches, Vec::new());
+
+    let frame_rows = ["mid_return_block.R"];
+    let mut frame_mismatches = Vec::new();
+    for mid in frame_rows {
+        let actual = (
+            export_constant(&format!("w/{mid}"), "k"),
+            sourced_paths(&format!("source(\"{mid}\"); source(q); source(k)")),
+            sourced_paths(&format!(
+                "local({{ source(\"{mid}\", local = TRUE); source(k) }})"
+            )),
+        );
+        let expected = (
+            Some(path_constant("a.R", false)),
+            vec![mid.to_string(), String::from("x.R"), String::from("a.R")],
+            vec![mid.to_string(), String::from("a.R")],
+        );
+        if actual != expected {
+            frame_mismatches.push((mid, actual));
+        }
+    }
+    assert_eq!(frame_mismatches, Vec::new());
+}
+
+// Known gap (D63): in a private frame each script sets `q` to `"inner.R"`,
+// so R sources `inner.R` from `source(q)`. The skip that reaches base
+// `return()` relies only on the script's frame being global, which Oak
+// doesn't carry to the result. Oak exports `q = "x.R"` without the global
+// frame requirement, and the private importer sources `x.R`.
+#[test]
+#[ignore = "known gap (D63): a private importer gets the global frame's `q` after a frame-dependent `return()` skip"]
+fn test_a_private_importer_after_a_frame_dependent_return_skip() {
+    let mids = ["mid_return_block.R"];
+    let mut mismatches = Vec::new();
+    for mid in mids {
+        let actual = sourced_paths(&format!(
+            "local({{ source(\"{mid}\", local = TRUE); source(q) }})"
+        ));
+        if actual != [mid, "inner.R"] {
+            mismatches.push((mid, actual));
+        }
+    }
+    assert_eq!(mismatches, Vec::new());
 }
 
 // `leaf_d.R` writes either `1` or `2` to the global `d`. When `mid_c.R`

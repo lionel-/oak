@@ -16,7 +16,10 @@
 //! (`package = PackageName + Character`). One final block, written even for
 //! one statement, lists the operations in the order the function performs
 //! them. `Returns()` says which value the call returns, and only `Returns()`
-//! does. A `.()` hole supplies R operands: `.(x)` is the value of the formal
+//! does. `ReturnEarly()` instead gives the result of the enclosing function
+//! or evaluated body and ends it immediately.
+//!
+//! A `.()` hole supplies an R operand. `.(x)` is the value of the formal
 //! `x` and `.(substitute(x))` the expression the caller wrote for it. An
 //! operation outside the core vocabulary is written with its package
 //! (`rlang::EvalTidy()`).
@@ -96,6 +99,13 @@ enum Statement {
     Operation { operation: Operation, returns: bool },
     /// `Returns(operand)`: a type, a hole or a choice between them.
     Returns(Operand),
+    /// `ReturnEarly(.(x))` makes the enclosing function or evaluated body
+    /// return the value of `x`. The call itself produces no value, so this
+    /// statement must come last and the block can't contain `Returns()`.
+    /// If `ReturnEarly()` forces the declaration's only formal and that
+    /// formal isn't `...`, Oak matches by position and ignores argument
+    /// tags (see [`Declaration::matches_by_position()`]).
+    ReturnEarly(Operand),
 }
 
 /// One operation of the vocabulary with its operands. Each operation has
@@ -136,6 +146,12 @@ enum Operation {
     /// call. `enclos` has the meaning it has in `eval()`: where lookups
     /// continue when `envir` is a list, data frame or pairlist rather than an
     /// environment. An omitted `envir` or `enclos` is the caller's frame.
+    ///
+    /// As in `eval()`, `return()` ends the evaluation rather than the
+    /// calling function. A `break` can still reach a loop around the call.
+    /// Don't use `Eval()` for a function that only forces a promise. A
+    /// `return()` in an ordinary argument targets the function or evaluated
+    /// body that supplied it.
     Eval {
         expr: Hole,
         envir: Option<Operand>,

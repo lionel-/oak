@@ -109,7 +109,7 @@ fn operations(declaration: &Declaration) -> Vec<&Operation> {
         .iter()
         .filter_map(|statement| match statement {
             Statement::Operation { operation, .. } => Some(operation),
-            Statement::Returns(_) => None,
+            Statement::Returns(_) | Statement::ReturnEarly(_) => None,
         })
         .collect()
 }
@@ -473,7 +473,7 @@ fn test_operations_go_in_one_final_block() {
 
 #[test]
 fn test_unknown_and_misplaced_statements() {
-    let operation = "A statement is an operation such as `Attach()`, `Source()`, `Assign()`, `BindingOperator`, `Eval()`, `Bquote()`, `Substitute()`, `Get()`, `GetFunction()` or `MatchFun()`, a `.()` hole, or `Returns()`.";
+    let operation = "A statement is an operation such as `Attach()`, `Source()`, `Assign()`, `BindingOperator`, `Eval()`, `Bquote()`, `Substitute()`, `Get()`, `GetFunction()` or `MatchFun()`, a `.()` hole, `Returns()` or `ReturnEarly()`.";
     assert_eq!(messages("function(x) declare(oak({ Mutate(.(x)) }))"), [
         "Unknown name `Mutate`. A name outside Oak's core vocabulary is written with its package, as in `pkg::Mutate`."
     ]);
@@ -1147,10 +1147,12 @@ fn test_an_eval_of_a_value_takes_no_sibling_effects() {
         "Bquote(.(substitute(value)))",
         ".(substitute(value))",
         "Returns(.(substitute(value)))",
+        "ReturnEarly(.(value))",
     ] {
         let mut orders = vec![format!("Eval(.(expr)); {other}")];
-        // `Returns()` comes last, so it can't come first.
-        if !other.starts_with("Returns") {
+        // Reversing the order would test the requirement that `Returns()`
+        // and `ReturnEarly()` come last, not the restriction on `Eval()`.
+        if !other.starts_with("Return") {
             orders.push(format!("{other}; Eval(.(expr))"));
         }
         for statements in orders {
@@ -1193,6 +1195,67 @@ fn test_returns_comes_last_and_once() {
             )),
             ["`Returns()` comes last in the block."]
         );
+    }
+}
+
+#[test]
+fn test_return_early_round_trips() {
+    let source = "function(value = NULL) declare(oak({ ReturnEarly(.(value)) }))";
+    let declaration = parse_clean(source);
+    assert_eq!(declaration.statements, [Statement::ReturnEarly(force(0))]);
+    assert_eq!(declaration.return_early(), Some(&force(0)));
+    assert_eq!(declaration.return_operand(), None);
+    assert!(declaration.has_effects());
+    assert!(declaration.is_semantic());
+    // Forcing `value` needs no special argument visit.
+    assert_eq!(visits(&declaration), []);
+    assert_round_trip(source);
+
+    let table = crate::stubs::bundled_declarations();
+    let Some(stub) = table.lookup_declaration("base", "return") else {
+        panic!("no declaration for `base::return`");
+    };
+    assert_eq!(*stub, declaration);
+}
+
+#[test]
+fn test_return_early_rejections() {
+    for (statements, message) in [
+        (
+            "ReturnEarly(.(value)); Returns(Never)",
+            "`Returns()` and `ReturnEarly()` can't be combined: a call that returns early supplies no value to its caller.",
+        ),
+        (
+            "Returns(Never); ReturnEarly(.(value))",
+            "`Returns()` and `ReturnEarly()` can't be combined: a call that returns early supplies no value to its caller.",
+        ),
+        (
+            "ReturnEarly(.(value)); .(value)",
+            "`ReturnEarly()` comes last in the block.",
+        ),
+        (
+            "ReturnEarly(.(value)); ReturnEarly(.(value))",
+            "A declaration holds at most one `ReturnEarly()`.",
+        ),
+        (
+            "ReturnEarly(Never)",
+            "Expected a `.()` hole, or an `if` whose condition is a hole.",
+        ),
+        (
+            "ReturnEarly(.(substitute(value)))",
+            "`ReturnEarly()` takes a formal's value, as in `ReturnEarly(.(value))`.",
+        ),
+        (
+            "ReturnEarly(.(parent.frame()))",
+            "`ReturnEarly()` takes a formal's value, as in `ReturnEarly(.(value))`.",
+        ),
+        (
+            "Returns(ReturnEarly(.(value)))",
+            "`ReturnEarly` can't be used here. A statement is an operation such as `Attach()`, `Source()`, `Assign()`, `BindingOperator`, `Eval()`, `Bquote()`, `Substitute()`, `Get()`, `GetFunction()` or `MatchFun()`, a `.()` hole, `Returns()` or `ReturnEarly()`.",
+        ),
+    ] {
+        let source = format!("function(value = NULL) declare(oak({{ {statements} }}))");
+        assert_eq!(messages(&source), [message], "{source}");
     }
 }
 
@@ -1964,7 +2027,7 @@ fn test_round_trip_every_stub() {
             count += 1;
         }
     }
-    assert_eq!(count, 65);
+    assert_eq!(count, 66);
 }
 
 /// The `sourceDir()` idiom is shipped too, outside the stubs.

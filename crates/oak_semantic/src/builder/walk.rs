@@ -32,11 +32,13 @@ use oak_index_vec::Idx;
 use smallvec::SmallVec;
 
 use super::assignment_name;
-use super::control::ActualPlacement;
 use super::control::Cursor;
 use super::control::Evaluation;
 use super::control::LoopVisitor;
+use super::control::ReturnBoundary;
+use super::control::Scan;
 use super::control::Snapshot;
+use super::control::Transfer;
 use super::control::Walk;
 use super::for_variable_name;
 use super::function_head;
@@ -328,13 +330,19 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // Approximate lazy evaluation by assuming all defaults are forced in
         // parameter order before the body. Keep their flow state so a binding
         // made on only some paths of a default stays conditional in the body.
+        // If a default transfers control, also keep the path where it was
+        // never forced. Returns from defaults and the body leave the same
+        // function and join before its exit hooks run.
         self.begin_scan();
-        if let Some(params) = &params {
-            self.scan_parameter_defaults(params);
-        }
-        if let Some(body) = &body {
-            self.scan_expression(body);
-        }
+        let end = fun.syntax().text_trimmed_range().end();
+        LoopVisitor::<Scan>::in_return_target(self, end, |this| {
+            if let Some(params) = &params {
+                this.scan_parameter_defaults(params);
+            }
+            if let Some(body) = &body {
+                this.scan_expression(body);
+            }
+        });
 
         // Deferred bodies must be scanned before walking the defaults, or
         // calls such as `library()` inside a default's `on.exit()` body have
@@ -342,12 +350,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.scan_deferred_bodies(watermark);
         self.end_scan();
 
-        if let Some(params) = &params {
-            self.walk_parameters(params);
-        }
-        if let Some(body) = &body {
-            self.walk_expression(body);
-        }
+        // The scope's final bindings include paths that returned early.
+        LoopVisitor::<Walk>::in_return_target(self, end, |this| {
+            if let Some(params) = &params {
+                this.walk_parameters(params);
+            }
+            if let Some(body) = &body {
+                this.walk_expression(body);
+            }
+        });
 
         // Restore possible masks too. A conditional attach here must not
         // turn a binding operator in a sibling function into a writer.
@@ -395,9 +406,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             }
         }
 
+        // The body can still run without forcing a default that returns
+        // early or loops forever.
         if let Some(default) = param.default() {
             if let Ok(value) = default.value() {
-                self.walk_expression(&value);
+                LoopVisitor::<Walk>::in_region(
+                    self,
+                    Evaluation::PossibleArgument,
+                    &value,
+                    |this| this.walk_expression(&value),
+                );
             }
         }
     }
@@ -491,17 +509,31 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         for item in args.iter() {
             let Ok(arg) = item else { continue };
             if let Some(value) = arg.value() {
-                self.walk_ordinary_argument(&value, lookups);
+                self.walk_ordinary_argument(&value, lookups, ReturnBoundary::Passes);
             }
         }
     }
 
     /// Record the argument's ordinary uses, then any lookup the callee adds
-    /// at it, at the same flow position.
-    fn walk_ordinary_argument(&mut self, value: &AnyRExpression, lookups: &[PublishedLookup]) {
+    /// at the same flow position. Even an ordinary argument needs a
+    /// `boundary` if a competing callee catches `return()`.
+    fn walk_ordinary_argument(
+        &mut self,
+        value: &AnyRExpression,
+        lookups: &[PublishedLookup],
+        boundary: ReturnBoundary,
+    ) {
+        let range = value.syntax().text_trimmed_range();
         LoopVisitor::<Walk>::in_region(self, Evaluation::PossibleArgument, value, |this| {
-            this.walk_expression(value);
-            let range = value.syntax().text_trimmed_range();
+            // The ordinary argument walk adds no scope to remove before
+            // forwarding a disputed return.
+            let ((), returned) =
+                LoopVisitor::<Walk>::in_return_boundary(this, boundary, range.end(), |this| {
+                    this.walk_expression(value)
+                });
+            if let Some(returned) = returned {
+                LoopVisitor::<Walk>::forward_return(this, returned);
+            }
             for lookup in lookups {
                 if range.contains_range(lookup.site) {
                     this.add_argument_lookup(lookup);
@@ -563,6 +595,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .is_some_and(|resolution| !resolution.assign.is_empty())
         {
             self.walk_assign_call(call);
+        }
+
+        // As in the scan, writes by the arguments and the call itself
+        // must reach the return target.
+        if let Some(transfer) = self
+            .records
+            .call_resolutions
+            .get(&range)
+            .and_then(|resolution| resolution.return_early)
+        {
+            LoopVisitor::<Walk>::return_early(self, transfer);
         }
     }
 
@@ -781,23 +824,28 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // and definitions stay in source order.
         for (value, actual) in Actual::in_order(&items, &effects) {
             LoopVisitor::<Walk>::in_actual(self, actual.placement, &value, |this| {
+                let boundary =
+                    LoopVisitor::<Walk>::boundary_at_call(this, actual.return_boundary());
                 let Some(effect) = &actual.effect else {
                     // A delayed value has no scope of its own. Preserve the
                     // ordinary argument walk, but not its publication time.
                     let outer = this.walk.in_delayed_value;
                     this.walk.in_delayed_value |= actual.delayed_value;
-                    this.walk_ordinary_argument(&value, lookups);
+                    this.walk_ordinary_argument(&value, lookups, boundary);
                     this.walk.in_delayed_value = outer;
                     return;
                 };
                 match effect {
                     ResolvedArgumentEffect::EvalQ { env, timing } => {
-                        LoopVisitor::<Walk>::in_region(
+                        let returned = LoopVisitor::<Walk>::in_region(
                             this,
                             actual.evaluation(*env, *timing),
                             &value,
-                            |this| this.walk_nse_argument(*env, *timing, actual.placement, &value),
+                            |this| this.walk_nse_argument(*env, *timing, actual, boundary, &value),
                         );
+                        if let Some(returned) = returned {
+                            LoopVisitor::<Walk>::forward_return(this, returned);
+                        }
                     },
                     // Quoted argument: only the unquote holes are live.
                     ResolvedArgumentEffect::Quote { holes } => {
@@ -819,22 +867,47 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         }
                     },
                 }
+                // Replay the exit before `in_actual()` joins the path
+                // where the argument didn't run, just as the scan does.
+                let range = value.syntax().text_trimmed_range();
+                if this.records.competitor_exits.contains(&range) {
+                    LoopVisitor::<Walk>::return_early(this, Transfer::Possible);
+                }
             });
         }
     }
 
     /// Walk a single NSE argument body, pushing a scope when appropriate.
+    ///
+    /// Each body catches `return()`. If a competing callee may force an
+    /// ordinary argument instead, the enclosing target also needs a copy
+    /// of the returned states.
+    ///
+    /// In the caller's scope, forward the copy inside the region so
+    /// `possible_argument()` keeps the unforced path. For an isolated block,
+    /// remove its scope and give the copy to the caller to forward once
+    /// the enclosing cursor is restored.
     fn walk_nse_argument(
         &mut self,
         env: EvalEnv,
         timing: EvalTiming,
-        placement: ActualPlacement,
+        actual: &Actual,
+        boundary: ReturnBoundary,
         value: &AnyRExpression,
-    ) {
+    ) -> Option<OwnerSnapshot> {
+        let placement = actual.placement;
+        let end = value.syntax().text_trimmed_range().end();
         match (env, timing) {
             // Calls like `evalq()`
             (EvalEnv::Current, EvalTiming::Eager) => {
-                self.walk_expression(value);
+                let ((), returned) =
+                    LoopVisitor::<Walk>::in_return_boundary(self, boundary, end, |this| {
+                        this.walk_expression(value)
+                    });
+                if let Some(returned) = returned {
+                    LoopVisitor::<Walk>::forward_return(self, returned);
+                }
+                None
             },
 
             // Calls like `local()`. A block whose environment Oak doesn't
@@ -868,11 +941,19 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     },
                 }
 
-                self.walk_expression(value);
-                if kind.unidentified_environment() {
-                    self.add_possible_caller_exit_definitions(scope);
-                }
+                // Collecting definitions before the join would miss writes
+                // that reach the caller only on an early return.
+                let ((), returned) =
+                    LoopVisitor::<Walk>::in_return_boundary(self, boundary, end, |this| {
+                        this.walk_expression(value)
+                    });
+                let exits = if kind.unidentified_environment() {
+                    self.add_possible_caller_exit_definitions(scope)
+                } else {
+                    Vec::new()
+                };
                 self.pop_scope(scope);
+                returned.map(|returned| returned.leave_block(scope, &exits))
             },
 
             // Calls like `on_load()`. The deferred drain already scanned this
@@ -882,8 +963,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 let kind = ScopeKind::Nse(EvalEnv::Current, EvalTiming::Lazy);
                 let range = value.syntax().text_trimmed_range();
                 let scope = self.push_scope(kind, range);
-                self.walk_expression(value);
+                LoopVisitor::<Walk>::in_return_target(self, end, |this| {
+                    this.walk_expression(value)
+                });
                 self.pop_scope(scope);
+                None
             },
 
             // Calls like `reactive()`. Its own scan unit, scanned here on entry
@@ -899,14 +983,19 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
                 self.begin_scan();
                 let watermark = self.scan.deferred_bodies.len();
-                self.scan_expression(value);
+                LoopVisitor::<Scan>::in_return_target(self, end, |this| {
+                    this.scan_expression(value)
+                });
                 self.scan_deferred_bodies(watermark);
                 self.end_scan();
-                self.walk_expression(value);
+                LoopVisitor::<Walk>::in_return_target(self, end, |this| {
+                    this.walk_expression(value)
+                });
 
                 // Discard attaches made in the lazy context.
                 self.scan.attached_so_far.leave_lazy(parent_attaches);
                 self.pop_scope(scope);
+                None
             },
         }
     }
@@ -1023,29 +1112,47 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// definition the block overwrites can't be the frame's after it: in a
     /// frame that binds `x <- 1`, `evalq({ x <- 2; x <- 3 }, e)` leaves `x`
     /// bound to `1` or `3`.
-    fn add_possible_caller_exit_definitions(&mut self, scope: ScopeId) {
+    ///
+    /// Pair each block definition with its copy in the caller so
+    /// [`OwnerSnapshot::leave_block()`] can select just the definitions
+    /// that reached an early return.
+    fn add_possible_caller_exit_definitions(&mut self, scope: ScopeId) -> Vec<CallerExit> {
         let use_def_map = &self.walk.use_def_maps[scope];
         let definitions = &self.walk.definitions[scope];
-        let exits: Vec<(String, DefinitionKind, TextRange)> = self.walk.symbol_tables[scope]
-            .iter()
-            .filter(|(_, symbol)| symbol.flags().contains(SymbolFlags::IS_BOUND))
-            .flat_map(|(symbol_id, symbol)| {
-                use_def_map
-                    .live_definitions(symbol_id)
-                    .iter()
-                    .map(move |&def_id| {
-                        let definition = &definitions[def_id];
-                        (
-                            symbol.name().to_string(),
-                            definition.kind.clone(),
-                            definition.range,
-                        )
-                    })
+        let exits: Vec<(SymbolId, DefinitionId, String, DefinitionKind, TextRange)> =
+            self.walk.symbol_tables[scope]
+                .iter()
+                .filter(|(_, symbol)| symbol.flags().contains(SymbolFlags::IS_BOUND))
+                .flat_map(|(symbol_id, symbol)| {
+                    use_def_map
+                        .live_definitions(symbol_id)
+                        .iter()
+                        .map(move |&def_id| {
+                            let definition = &definitions[def_id];
+                            (
+                                symbol_id,
+                                def_id,
+                                symbol.name().to_string(),
+                                definition.kind.clone(),
+                                definition.range,
+                            )
+                        })
+                })
+                .collect();
+        exits
+            .into_iter()
+            .filter_map(|(symbol, definition, name, kind, range)| {
+                let (owner, owner_symbol, owner_definition) =
+                    self.add_possible_caller_definition(scope, &name, kind, range, false)?;
+                Some(CallerExit {
+                    symbol,
+                    definition,
+                    owner,
+                    owner_symbol,
+                    owner_definition,
+                })
             })
-            .collect();
-        for (name, kind, range) in exits {
-            self.add_possible_caller_definition(scope, &name, kind, range, false);
-        }
+            .collect()
     }
 
     /// Record a definition made in `scope`, a block whose environment Oak
@@ -1063,6 +1170,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// to its caller in turn: at once if the definition can't reach the
     /// frame's end, which `add_possible_caller_exit_definitions()` reads,
     /// that is when the frame is lazy or the definition is.
+    ///
+    /// Return the caller's IDs only for a definition that enters its live
+    /// state. Lazy definitions don't belong in an early return snapshot.
     fn add_possible_caller_definition(
         &mut self,
         scope: ScopeId,
@@ -1070,16 +1180,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         kind: DefinitionKind,
         range: TextRange,
         lazy: bool,
-    ) {
-        let Some(parent) = self.scopes[scope].parent else {
-            return;
-        };
+    ) -> Option<(ScopeId, SymbolId, DefinitionId)> {
+        let parent = self.scopes[scope].parent?;
         let mut owner = parent;
         while !self.scopes[owner].kind.owns_bindings() {
-            let Some(next) = self.scopes[owner].parent else {
-                return;
-            };
-            owner = next;
+            owner = self.scopes[owner].parent?;
         }
 
         let symbol_id = self.walk.symbol_tables[owner].intern(name, SymbolFlags::IS_BOUND);
@@ -1103,6 +1208,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if self.scopes[owner].kind.unidentified_environment() && !reaches_end {
             self.add_possible_caller_definition(owner, name, kind, range, lazy);
         }
+        (!lazy).then_some((owner, symbol_id, def_id))
     }
 
     /// Route a definition from a `Current + Lazy` scope to the scope that
@@ -1497,8 +1603,44 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 ///
 /// All paths at a join start in the same scope, so their snapshots list
 /// the same scopes in the same order.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct OwnerSnapshot(SmallVec<[(ScopeId, FlowSnapshot); 1]>);
+
+impl OwnerSnapshot {
+    /// Keep only the enclosing scopes when forwarding an early return.
+    /// `block` must be an eager block and the first scope in this snapshot.
+    ///
+    /// If Oak can't identify the block's environment, `exits` pairs its
+    /// definitions with possible definitions in the caller. Only copy those
+    /// that reach this return, not ones that reach the end by other paths.
+    fn leave_block(mut self, block: ScopeId, exits: &[CallerExit]) -> Self {
+        if self.0.is_empty() {
+            stdext::debug_panic!("Snapshot inside a block has no scopes");
+            return self;
+        }
+        let (scope, inner) = self.0.remove(0);
+        stdext::soft_assert!(scope == block);
+        for exit in exits {
+            if !inner.definitions(exit.symbol).contains(&exit.definition) {
+                continue;
+            }
+            if let Some((_, state)) = self.0.iter_mut().find(|(scope, _)| *scope == exit.owner) {
+                state.add_definition(exit.owner_symbol, exit.owner_definition);
+            }
+        }
+        self
+    }
+}
+
+/// The IDs of a definition at block exit and of its possible counterpart
+/// in the caller when Oak can't identify the block's environment.
+pub(super) struct CallerExit {
+    symbol: SymbolId,
+    definition: DefinitionId,
+    owner: ScopeId,
+    owner_symbol: SymbolId,
+    owner_definition: DefinitionId,
+}
 
 impl Snapshot for OwnerSnapshot {
     fn join(&mut self, other: Self) {
@@ -1557,6 +1699,14 @@ impl<R: ImportsResolver> LoopVisitor<Walk> for SemanticIndexBuilder<R> {
     fn cursor(&mut self) -> &mut Cursor<Self::State> {
         &mut self.walk.cursor
     }
+    /// The walk uses the scan's call resolutions, so it can rule out a
+    /// transfer even in an argument that contains calls.
+    fn continues_through(&mut self, expr: &AnyRExpression) -> bool {
+        !self
+            .records
+            .transferring_arguments
+            .contains(&expr.syntax().text_trimmed_range())
+    }
     fn snapshot(&self) -> Self::State {
         self.flow_snapshot()
     }
@@ -1601,6 +1751,7 @@ impl<R: ImportsResolver> LoopVisitor<Walk> for SemanticIndexBuilder<R> {
         entries: Self::Mark,
         header: Option<OwnerSnapshot>,
         mut exit: Option<&mut OwnerSnapshot>,
+        mut returned: Option<&mut OwnerSnapshot>,
     ) {
         self.walk.loops = self.walk.loops.saturating_sub(1);
         let Some(header) = header else { return };
@@ -1610,14 +1761,17 @@ impl<R: ImportsResolver> LoopVisitor<Walk> for SemanticIndexBuilder<R> {
                 continue;
             };
             stdext::soft_assert!(header_scope == scope);
-            let exit = exit
-                .as_deref_mut()
-                .and_then(|exit| exit.0.get_mut(index))
-                .map(|(_, state)| state);
+            let mut exits: SmallVec<[&mut FlowSnapshot; 2]> =
+                [exit.as_deref_mut(), returned.as_deref_mut()]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|leaving| leaving.0.get_mut(index))
+                    .map(|(_, state)| state)
+                    .collect();
             self.walk.use_def_maps[*scope].finish_loop_defs(
                 entry,
                 header,
-                exit,
+                &mut exits,
                 &self.walk.uses[*scope],
             );
         }

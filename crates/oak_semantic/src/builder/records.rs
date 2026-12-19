@@ -63,6 +63,15 @@ pub(super) struct SiteRecords {
     /// unit. Sites whose name no package binds have no entry.
     pub(super) super_binding_packages: FxHashMap<TextRange, String>,
     pub(super) independent_skips: FxHashMap<TextRange, CalleeKind>,
+    /// Arguments where the scan found a jump, a possible or certain
+    /// `return()`, or no fallthrough from a `repeat`. Even if another path
+    /// continues, the walk needs the entry state for the unforced path.
+    /// Outside loops it can skip that snapshot for all other arguments.
+    pub(super) transferring_arguments: FxHashSet<TextRange>,
+    /// The walk must replay each possible exit that `exit_if_competitor_forces()`
+    /// recorded at a quoted or deferred argument. The selected callee alone
+    /// doesn't tell the walk whether another callee might force it.
+    pub(super) competitor_exits: FxHashSet<TextRange>,
     pub(super) attach_candidates: AttachCandidates,
     pub(super) has_dynamic_attach: bool,
     pub(super) has_dynamic_source: bool,
@@ -99,7 +108,12 @@ impl SiteRecords {
         let Some(resolution) = self.call_resolutions.get(&call) else {
             return;
         };
-        if resolution.attach.is_some() || !resolution.source.is_empty() {
+        // If a sourcing file masks `return()` with an ordinary function,
+        // code the scan treated as unreachable may run.
+        if resolution.attach.is_some() ||
+            !resolution.source.is_empty() ||
+            resolution.transfers_control
+        {
             self.dependencies.push(CalleeDependency {
                 name: name.to_string(),
                 site: CalleeSite::Indexed(head),

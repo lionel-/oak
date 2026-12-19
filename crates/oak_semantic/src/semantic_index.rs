@@ -1740,7 +1740,9 @@ impl CalleeContinuation {
 /// Which part of the callee's handlers the indexing decision used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CalleeUsage {
-    /// The call's own effects, for an attach or source call.
+    /// The call's own effects, for an attach or source call, or for a
+    /// `return()` that transfers control out of a function or evaluated
+    /// body.
     Effects,
     /// The callee's value handler, consulted to statically evaluate an
     /// argument of an effect call (`c()` in `source(c("a.R"))`).

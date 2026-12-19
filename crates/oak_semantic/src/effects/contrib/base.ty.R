@@ -2,11 +2,14 @@
 # signature and a `declare(oak(...))` body, which Oak reads without running.
 #
 # Signatures generated from R version 4.5.2 (2025-10-31) and base 4.5.2 by
-# `scripts/stub-signatures.R`, except `c()`. `args(c)` reports only `...`, so
-# its signature is written by hand from `?c`.
+# `scripts/stub-signatures.R`, except those of `c()` and `return()`, which are
+# written by hand. `args(c)` reports only `...`, so the signature of `c()`
+# comes from `?c`. The primitive `return()` has no formals, so its signature
+# is synthetic (see its declaration).
 #
-# Checked against every release from R 4.2.0 to 4.6.2. The formals the
-# declarations read have the same names, positions and defaults in all of them.
+# The generated signatures are checked against every release from R 4.2.0 to
+# 4.6.2. The formals the declarations read have the same names, positions and
+# defaults in all of them.
 # In R 4.4.0, `source()` gained `catch.aborts` and `Reduce()` gained
 # `simplify`, both after the formals read here.
 
@@ -489,5 +492,14 @@ c <- function(..., recursive = FALSE, use.names = TRUE) {
 stop <- function(..., call. = TRUE, domain = NULL) {
     declare(oak({
         Returns(Never)
+    }))
+}
+
+# The primitive `return()` has no formals. The synthetic `value` names the
+# operand and gives its default, `NULL`, for `return()` with no argument.
+# Oak matches the single argument by position, ignoring its tag as R does.
+return <- function(value = NULL) {
+    declare(oak({
+        ReturnEarly(.(value))
     }))
 }

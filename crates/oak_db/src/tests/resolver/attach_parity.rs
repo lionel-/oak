@@ -96,6 +96,12 @@ enum KnownGap {
     /// The nested run should reach base `lapply()` and read the string as
     /// the file and function runs do. Only the nested run may drop reads.
     LazySeedCallee,
+    /// In `if (k) library(mask) else { library(mask); return() }`, every
+    /// path that continues past the `if` has attached `mask` in the first
+    /// arm. An attach interval can't skip the returning arm, so the first
+    /// arm's interval ends at its close and `mask` is only possible after
+    /// the body. Oak should not warn.
+    ReturnInterruptsInterval,
 }
 
 #[test]
@@ -546,6 +552,18 @@ fn test_conditional_attach_parity() {
             &[Branch("rlang"), Full("rlang")],
         )
         .exception(MaskOnlySource),
+        // As at an `if`, the lazy source returning from the block keeps
+        // the attach from supplying a declaration in a function.
+        row(
+            "c",
+            &format!(
+                "base::evalq({{ if (k) {{ source('rlang.R'); base::return() }} \
+                    else library(rlang) }}); {producer}"
+            ),
+            [supplied, rlang, rlang],
+            &[Branch("rlang"), Full("rlang")],
+        )
+        .exception(MaskOnlySource),
         row(
             "c",
             "if (k) library(shiny); f <- function() { source('shiny.R'); \
@@ -968,6 +986,95 @@ fn test_conditional_attach_parity() {
             &[Full("mask")],
         ));
     }
+    // `local()` catches the `return()` in every context, so the attach after
+    // it runs on some paths only, as if it were under `if (!k)`.
+    rows.push(row(
+        "c",
+        "local({ if (k) return(NULL); library(mask) }); source(c('a.R'))",
+        [none; 3],
+        &[Branch("mask")],
+    ));
+    // In every context, `base::return(1)` leaves `evalq()` before
+    // `source('a.R')`, but Oak treats `mask::return(1)` as an ordinary
+    // call. With two arguments, `base::return()` rejects the call, so
+    // neither callee gives Oak an early exit to warn about.
+    rows.push(row(
+        "return",
+        "base::evalq({ if (k) library(mask); return(1); source('a.R') })",
+        [Answer {
+            warnings: &[Attach("return", "mask", MASK_SITE)],
+            ..source_a
+        }; 3],
+        &[Branch("mask")],
+    ));
+    rows.push(row(
+        "return",
+        "base::evalq({ if (k) library(mask); return(1, 2); source('a.R') })",
+        [source_a; 3],
+        &[Branch("mask")],
+    ));
+    // Every path that reaches `return(1)` has attached `mask`, whichever
+    // arm returns, so `mask::return()` is the only callee. When the first
+    // arm attaches, the scan agrees, but typed lookup sees `mask` only as
+    // possible: see `test_return_in_a_sibling_arm_keeps_the_first_arm_attached()`
+    // in `oak_types`.
+    for arms in ["library(mask) else return()", "return() else library(mask)"] {
+        rows.push(row(
+            "return",
+            &format!("base::evalq({{ if (k) {arms}; return(1); source('a.R') }})"),
+            [source_a; 3],
+            &[Branch("mask")],
+        ));
+    }
+    rows.push(row(
+        "return",
+        "base::evalq({ if (k) library(mask) else if (m) return(); return(1); source('a.R') })",
+        [Answer {
+            warnings: &[Attach("return", "mask", MASK_SITE)],
+            ..source_a
+        }; 3],
+        &[Branch("mask")],
+    ));
+    // The first body attaches `mask` on both paths, through different
+    // calls, so the second body can only call `mask::return()`.
+    let return_after = "; base::evalq({ return(1); source('a.R') })";
+    for (first, answer, attaches) in [
+        (
+            "if (k) { library(mask); base::return() } else library(mask)",
+            source_a,
+            &[Branch("mask"), Full("mask")],
+        ),
+        (
+            "if (k) { library(mask); base::return() } else if (m) library(mask)",
+            Answer {
+                warnings: &[Attach("return", "mask", Witness("library(mask)", 1))],
+                ..source_a
+            },
+            &[Branch("mask"), Branch("mask")],
+        ),
+    ] {
+        rows.push(row(
+            "return",
+            &format!("base::evalq({{ {first} }}){return_after}"),
+            [answer; 3],
+            attaches,
+        ));
+    }
+    rows.push(
+        row(
+            "return",
+            &format!(
+                "base::evalq({{ if (k) library(mask) else {{ library(mask); base::return() }} }})\
+                    {return_after}"
+            ),
+            [Answer {
+                warnings: &[Attach("return", "mask", MASK_SITE)],
+                ..source_a
+            }; 3],
+            &[Branch("mask"), Branch("mask")],
+        )
+        .known_gap(KnownGap::ReturnInterruptsInterval),
+    );
     let read_x = Answer {
         reads: &[("x", Bound)],
         ..none

@@ -3510,6 +3510,712 @@ fn test_value_sibling_hooks_make_callees_uncertain() {
     );
 }
 
+// --- Early returns ---
+//
+// `return()` leaves the nearest function or evaluated body. Its state joins
+// the end of that body, and the code after the call doesn't run on that
+// path. A script's top level is not a target.
+
+#[test]
+fn test_value_returned_path_does_not_reach_later_read() {
+    // Even with no operand, `return()` keeps the write to `p` on the
+    // returning path from reaching `source(p)`.
+    assert_eq!(
+        sourced_paths(
+            "f <- function() {\n  p <- \"a.R\"\n  if (k) {\n    p <- \"b.R\"\n    return()\n  }\n  source(p)\n}\n"
+        ),
+        ["a.R"]
+    );
+    // The operand's write happens before control leaves.
+    assert_eq!(
+        sourced_paths(
+            "f <- function() {\n  p <- \"a.R\"\n  if (k) return(p <- \"b.R\")\n  source(p)\n}\n"
+        ),
+        ["a.R"]
+    );
+}
+
+#[test]
+fn test_value_return_ignores_its_argument_tag() {
+    // With one argument, R ignores its tag and returns from `evalq()`
+    // before `p <- "x.R"`. With two, R raises an error before evaluating
+    // either. An empty argument alone is an error when R evaluates it, not
+    // the omitted operand of `return()`. Oak applies no early return to a
+    // rejected call, so the scan still reaches `p <- "x.R"`.
+    let code = |call: &str| {
+        format!(
+            "p <- \"a.R\"\nevalq({{\n  p <- \"b.R\"\n  {call}\n  p <- \"x.R\"\n}})\nsource(p)\n"
+        )
+    };
+    for (call, expected) in [
+        ("return(result = p)", "b.R"),
+        ("return(\"label\" = p)", "b.R"),
+        ("base::return(x = p)", "b.R"),
+        ("return()", "b.R"),
+        ("return(value = , p)", "x.R"),
+        ("return(p, extra = 1)", "x.R"),
+        ("return(result = )", "x.R"),
+        ("return(, )", "x.R"),
+    ] {
+        assert_eq!(
+            (call, sourced_paths(&code(call))),
+            (call, vec![expected.to_string()])
+        );
+    }
+}
+
+#[test]
+fn test_value_return_counts_written_dots_as_a_slot() {
+    // R counts `...` as one slot and rejects the call before forcing
+    // `source("b.R")`, even when the dots are empty. Oak doesn't model
+    // the error as an exit, so it still indexes `source("a.R")`.
+    assert_eq!(
+        sourced_paths(
+            "f <- function(...) {\n  return(..., source(\"b.R\"))\n  source(\"a.R\")\n}\n"
+        ),
+        ["a.R"]
+    );
+    // R evaluates the symbol `...` as the operand of a lone `return(...)`,
+    // which is an error even when the dots hold one value. Oak keeps
+    // `p <- "b.R"` reachable here too.
+    assert_eq!(
+        sourced_paths(
+            "f <- function(...) {\n  p <- \"a.R\"\n  return(...)\n  p <- \"b.R\"\n  source(p)\n}\n"
+        ),
+        ["b.R"]
+    );
+}
+
+#[test]
+fn test_value_rebound_return_is_an_ordinary_call() {
+    // The closure doesn't accept `params`, but Oak treats the call as
+    // ordinary and keeps the following assignment reachable.
+    assert_eq!(
+        sourced_paths(
+            "return <- function(value) value\np <- \"a.R\"\nevalq({\n  p <- \"b.R\"\n  return(params = p)\n  p <- \"x.R\"\n})\nsource(p)\n"
+        ),
+        ["x.R"]
+    );
+}
+
+#[test]
+fn test_value_return_leaves_loop_and_target() {
+    // `return()` leaves `evalq()` with `p` set to `b.R`. Only `break`
+    // reaches `p <- "x.R"`, so neither path is certain.
+    assert_eq!(
+        sourced_paths(
+            "p <- \"a.R\"\nevalq({\n  repeat {\n    if (k) {\n      p <- \"b.R\"\n      return(NULL)\n    }\n    break\n  }\n  p <- \"x.R\"\n})\nsource(p)\n"
+        ),
+        Vec::<String>::new()
+    );
+    // Without the `return()`, only `x.R` reaches `source(p)`.
+    assert_eq!(
+        sourced_paths(
+            "p <- \"a.R\"\nevalq({\n  repeat {\n    if (k) {\n      p <- \"b.R\"\n    }\n    break\n  }\n  p <- \"x.R\"\n})\nsource(p)\n"
+        ),
+        ["x.R"]
+    );
+}
+
+#[test]
+fn test_value_evaluated_body_catches_return() {
+    // `return()` skips `p <- "x.R"` but not the `source(p)` after `evalq()`.
+    assert_eq!(
+        sourced_paths(
+            "p <- \"a.R\"\nevalq({\n  p <- \"b.R\"\n  return(NULL)\n  p <- \"x.R\"\n})\nsource(p)\n"
+        ),
+        ["b.R"]
+    );
+    assert_eq!(
+        sourced_paths(
+            "f <- function() {\n  p <- \"a.R\"\n  evalq({\n    p <- \"b.R\"\n    return(NULL)\n    p <- \"x.R\"\n  })\n  source(p)\n}\n"
+        ),
+        ["b.R"]
+    );
+    // The code after the block runs whether or not the block returned.
+    assert_eq!(
+        sourced_paths("f <- function() {\n  local(return(1))\n  p <- \"a.R\"\n  source(p)\n}\n"),
+        ["a.R"]
+    );
+    assert_eq!(
+        sourced_paths(
+            "p <- \"a.R\"\nevalq({\n  if (k) return(NULL)\n  p <- \"b.R\"\n})\nsource(p)\n"
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn test_value_bquote_hole_catches_its_return() {
+    // `bquote()` evaluates each hole with `eval()`, which catches the
+    // `return()`, so `p <- "b.R"` still runs after the call.
+    assert_eq!(
+        sourced_paths(
+            "p <- \"a.R\"\nevalq({\n  bquote(.(return(1)))\n  p <- \"b.R\"\n})\nsource(p)\n"
+        ),
+        ["b.R"]
+    );
+    // R returns 2 from `function() { bquote(.(return(1))); 2 }`. The body
+    // continues after the call.
+    assert_eq!(
+        sourced_paths(
+            "f <- function() {\n  bquote(.(return(1)))\n  p <- \"b.R\"\n  source(p)\n}\n"
+        ),
+        ["b.R"]
+    );
+    // A return in one hole leaves the next hole live, with or without
+    // splicing.
+    for call in [
+        "bquote(.(return(1)) + .(p <- \"b.R\"))",
+        "bquote(list(..(return(list(1, 2))), .(p <- \"b.R\")), splice = TRUE)",
+        "bquote(list(..(return(list(1, 2))), ..(p <- \"b.R\")), splice = TRUE)",
+    ] {
+        assert_eq!(
+            (
+                call,
+                sourced_paths(&format!(
+                    "f <- function() {{\n  p <- \"a.R\"\n  {call}\n  source(p)\n}}\n"
+                ))
+            ),
+            (call, vec![String::from("b.R")])
+        );
+    }
+    // With an unknown `splice`, the second hole may be skipped, whether or
+    // not the first returns.
+    assert_eq!(
+        sourced_paths(
+            "f <- function() {\n  p <- \"a.R\"\n  bquote(list(..(return(1)), ..(p <- \"b.R\")), splice = s)\n  source(p)\n}\n"
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn test_value_return_in_possible_argument() {
+    // Only the path where `g()` never forces its argument reaches `source(p)`.
+    assert_eq!(
+        sourced_paths("f <- function() {\n  p <- \"a.R\"\n  g(return(2))\n  source(p)\n}\n"),
+        ["a.R"]
+    );
+    assert_eq!(
+        sourced_paths(
+            "f <- function() {\n  p <- \"a.R\"\n  g({\n    p <- \"b.R\"\n    return(NULL)\n  })\n  source(p)\n}\n"
+        ),
+        ["a.R"]
+    );
+    // Even though the `if` can fall through to `p <- "b.R"`, its other
+    // arm returns. Oak must keep `a.R` for the path where `h()` never
+    // forces the argument.
+    assert_eq!(
+        sourced_paths(
+            "f <- function() {\n  p <- \"a.R\"\n  g(h({\n    if (k) return(NULL)\n    p <- \"b.R\"\n  }))\n  source(p)\n}\n"
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn test_value_return_in_parameter_default() {
+    // A default may never be forced, so neither a `return()` nor a `repeat`
+    // in it makes the body unreachable.
+    assert_eq!(
+        sourced_paths("f <- function(x = return(1)) {\n  p <- \"a.R\"\n  source(p)\n}\n"),
+        ["a.R"]
+    );
+    assert_eq!(
+        sourced_paths("f <- function(x = repeat NULL) {\n  p <- \"a.R\"\n  source(p)\n}\n"),
+        ["a.R"]
+    );
+}
+
+#[test]
+fn test_value_rebound_and_disputed_return() {
+    // A local `return()` has no declaration, so it doesn't transfer control.
+    assert_eq!(
+        sourced_paths(
+            "f <- function() {\n  return <- function(x) x\n  p <- \"a.R\"\n  return(NULL)\n  p <- \"b.R\"\n  source(p)\n}\n"
+        ),
+        ["b.R"]
+    );
+    // Only the call to `identity()` reaches `source(p)`, and that path
+    // overwrites `p` with `b.R`.
+    assert_eq!(
+        sourced_paths(
+            "f <- function() {\n  if (k) return <- identity\n  p <- \"a.R\"\n  return(NULL)\n  p <- \"b.R\"\n  source(p)\n}\n"
+        ),
+        ["b.R"]
+    );
+    // The state at the disputed `return()` reaches the end of `evalq()`.
+    assert_eq!(
+        sourced_paths(
+            "p <- \"a.R\"\nevalq({\n  if (k) return <- identity\n  return(NULL)\n  p <- \"b.R\"\n})\nsource(p)\n"
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn test_disputed_return_reports_shadow_only_with_a_target() {
+    let source = "f <- function() {\n  if (k) return <- identity\n  return(NULL)\n}\n";
+    let index = build_with(source, TestImportsResolver::with_base());
+    let call = source.rfind("return(NULL)").map(|start| start..start + 12);
+    let binding = source.find("return <-").map(|start| start..start + 6);
+    assert_eq!(shadow_sites(&index).into_iter().next(), call.zip(binding));
+    assert_eq!(shadow_sites(&index).len(), 1);
+
+    // At the top level of a script, `return()` changes nothing either way.
+    let index = build_with(
+        "if (k) return <- identity\nreturn(NULL)\n",
+        TestImportsResolver::with_base(),
+    );
+    assert_eq!(shadow_sites(&index), []);
+
+    // `base::return(1, 2)` fails before it can exit the function, and
+    // `base::return(result = )` fails when it evaluates the empty argument.
+    // Resolving either call to `identity()` doesn't remove an early exit.
+    for call in ["return(1, 2)", "return(result = )"] {
+        let index = build_with(
+            &format!("f <- function() {{\n  if (k) return <- identity\n  {call}\n}}\n"),
+            TestImportsResolver::with_base(),
+        );
+        assert_eq!((call, shadow_sites(&index)), (call, vec![]));
+    }
+}
+
+#[test]
+fn test_return_reports_lazy_shadow_only_when_it_transfers() {
+    let lazy_shadows = |source: &str| -> Vec<(String, String)> {
+        let index = build_with(source, TestImportsResolver::with_base());
+        index
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| {
+                let SemanticDiagnostic::AmbiguousCalleeResolution {
+                    call_range,
+                    reason: AmbiguityReason::LazyShadow { overwrite_range },
+                    ..
+                } = diagnostic
+                else {
+                    panic!("Expected a lazy shadow: {diagnostic:?}")
+                };
+                (
+                    source[Range::<usize>::from(*call_range)].to_string(),
+                    source[Range::<usize>::from(*overwrite_range)].to_string(),
+                )
+            })
+            .collect()
+    };
+    // The later binding may run before `f()` and turn its `return()` into
+    // an ordinary call.
+    assert_eq!(
+        lazy_shadows("f <- function() { return(1) }; return <- identity"),
+        [(String::from("return(1)"), String::from("return"))]
+    );
+    // Even before the rebinding, `base::return()` rejects two arguments.
+    // The later binding can't change whether the call returns early.
+    assert_eq!(
+        lazy_shadows("f <- function() { return(1, 2) }; return <- identity"),
+        []
+    );
+}
+
+#[test]
+fn test_value_stop_keeps_later_code_reachable() {
+    // `stop()` only declares a `Never` result, which the scan doesn't read.
+    assert_eq!(
+        sourced_paths(
+            "f <- function() {\n  p <- \"a.R\"\n  if (k) {\n    p <- \"b.R\"\n    stop(\"x\")\n  }\n  source(p)\n}\n"
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn test_value_disputed_block_forwards_return() {
+    // If `identity()` forces the block, `return()` leaves `evalq()` with
+    // `p` set to `b.R`. If `base::local()` catches it, `p <- "x.R"` runs.
+    assert_eq!(
+        sourced_paths(
+            "p <- \"a.R\"\nevalq({\n  p <- \"b.R\"\n  if (k) local <- identity\n  local({\n    return(1)\n  })\n  p <- \"x.R\"\n})\nsource(p)\n"
+        ),
+        Vec::<String>::new()
+    );
+    // Without the `return()`, only `x.R` reaches `source(p)`.
+    assert_eq!(
+        sourced_paths(
+            "p <- \"a.R\"\nevalq({\n  p <- \"b.R\"\n  if (k) local <- identity\n  local({\n    NULL\n  })\n  p <- \"x.R\"\n})\nsource(p)\n"
+        ),
+        ["x.R"]
+    );
+    // Under `identity()`, the block writes `b.R` in the caller's frame
+    // before returning. Under `base::local()`, R sources `x.R`. Oak loses
+    // the exact value of `p` on a disputed write even without `return()`.
+    assert_eq!(
+        sourced_paths(
+            "p <- \"a.R\"\nevalq({\n  if (k) local <- identity\n  local({\n    p <- \"b.R\"\n    return(1)\n  })\n  p <- \"x.R\"\n})\nsource(p)\n"
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn test_value_named_return_operand_returns() {
+    // The tag `z` doesn't invalidate the call, so only the path that
+    // skips `return()` reaches `source(p)`.
+    assert_eq!(
+        sourced_paths(
+            "f <- function() {\n  p <- \"a.R\"\n  if (k) {\n    p <- \"b.R\"\n    return(z = 3)\n  }\n  source(p)\n}\n"
+        ),
+        ["a.R"]
+    );
+}
+
+#[test]
+fn test_value_ordinary_competitor_of_evalq_keeps_both_returns() {
+    // In R 4.5.2, `identity()` forces the argument and `return()` leaves
+    // `f()` before `source(p)`. A function that ignores the argument leaves
+    // `p` at `a.R`. With `base::evalq()`, `f()` sources `b.R`. No path
+    // reaches `p <- "x.R"`.
+    assert_eq!(
+        sourced_paths(
+            "f <- function() {\n  if (k) evalq <- identity\n  p <- \"a.R\"\n  evalq({\n    p <- \"b.R\"\n    return(NULL)\n    p <- \"x.R\"\n  })\n  source(p)\n}\n"
+        ),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        sourced_paths(
+            "f <- function() {\n  if (k) evalq <- function(x) NULL\n  p <- \"a.R\"\n  evalq({\n    p <- \"b.R\"\n    return(NULL)\n    p <- \"x.R\"\n  })\n  source(p)\n}\n"
+        ),
+        Vec::<String>::new()
+    );
+    // Without the `return()`, the block is still an ordinary argument, whose
+    // writes may happen later.
+    assert_eq!(
+        sourced_paths(
+            "f <- function() {\n  if (k) evalq <- identity\n  p <- \"a.R\"\n  evalq({\n    p <- \"b.R\"\n    p <- \"x.R\"\n  })\n  source(p)\n}\n"
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn test_value_ordinary_competitor_of_unplaced_evalq_passes_return_on() {
+    // The local function forces the block as an ordinary argument, so
+    // `return()` leaves the outer `evalq()` with `q` still set to `a.R`.
+    // If the inner call is `base::evalq()`, it catches `return()` and
+    // `q <- "x.R"` runs.
+    assert_eq!(
+        sourced_paths(
+            "q <- \"a.R\"\nevalq({\n  if (k) evalq <- function(expr, envir) expr\n  evalq({\n    p <- \"b.R\"\n    return(1)\n  }, e)\n  q <- \"x.R\"\n})\nsource(q)\n"
+        ),
+        Vec::<String>::new()
+    );
+    // Even when Oak can't identify `e`, the inner `evalq()` still catches
+    // `return()` if no other callee competes.
+    assert_eq!(
+        sourced_paths(
+            "q <- \"a.R\"\nevalq({\n  evalq({\n    p <- \"b.R\"\n    return(1)\n  }, e)\n  q <- \"x.R\"\n})\nsource(q)\n"
+        ),
+        ["x.R"]
+    );
+    // Without the `return()`, only `x.R` reaches `source(q)`.
+    assert_eq!(
+        sourced_paths(
+            "q <- \"a.R\"\nevalq({\n  if (k) evalq <- function(expr, envir) expr\n  evalq({\n    p <- \"b.R\"\n  }, e)\n  q <- \"x.R\"\n})\nsource(q)\n"
+        ),
+        ["x.R"]
+    );
+}
+
+#[test]
+fn test_value_hook_of_disputed_block_reaches_passed_on_return() {
+    // Only the `identity()` path skips the endless `repeat`. Its hook
+    // sets `p` to `b.R` as `return()` leaves the outer `evalq()`, so Oak
+    // can't use the earlier `a.R` at `source(p)`.
+    assert_eq!(
+        sourced_paths(
+            "p <- \"a.R\"\nevalq({\n  if (k) local <- identity\n  local({\n    on.exit(p <- \"b.R\")\n    return(1)\n  })\n  repeat NULL\n})\nsource(p)\n"
+        ),
+        Vec::<String>::new()
+    );
+    // Again, only the `identity()` path reaches `source(p)`. Oak saves
+    // that path before scanning the hook, but the hook's import of `p`
+    // from `h.R` into the global environment must still reach the read.
+    let resolver = TestImportsResolver::with_base().with_source("h.R", &["p"]);
+    assert_eq!(
+        sourced_paths_with(
+            "p <- \"a.R\"\nlocal({\n  if (k) local <- identity\n  local({\n    on.exit(source(\"h.R\"))\n    return(1)\n  })\n  repeat NULL\n})\nsource(p)\n",
+            resolver
+        ),
+        ["h.R"]
+    );
+}
+
+/// The assignments that reach the last read of `p`, in source order.
+fn reaching_p(source: &str) -> Vec<String> {
+    let Some(last) = reaching_reads(source, "p").pop() else {
+        panic!("Missing read of `p`")
+    };
+    last
+}
+
+/// List reads and their reaching definitions in source order. The fixtures
+/// use simple assignments that end at a semicolon, `)` or newline.
+fn reaching_reads(source: &str, name: &str) -> Vec<Vec<String>> {
+    let index = build_with(
+        source,
+        with_candidate_files(TestImportsResolver::with_base()),
+    );
+    let mut uses = index.uses_of(name);
+    uses.sort_by_key(|(_, _, site)| site.range().start());
+    uses.into_iter()
+        .map(|(scope, use_id, _)| {
+            let mut starts: Vec<usize> = index
+                .reaching_definitions(scope, use_id)
+                .map(|(scope, id)| usize::from(index.definitions(scope)[id].range().start()))
+                .collect();
+            starts.sort();
+            starts
+                .into_iter()
+                .map(|start| {
+                    let text = source[start..].split([';', ')', '\n']).next();
+                    text.unwrap_or_default().to_string()
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "A handler registered in a same-frame evaluated body runs after the code that follows the body"]
+fn test_value_same_frame_exit_handler_reaches_later_read() {
+    // R runs the handler when `evalq()` ends, with or without `return()`,
+    // and sources `b.R` in both. Oak drains the handler with the enclosing
+    // unit, after `source(p)`, and follows `a.R`. A conservative answer
+    // leaves the path unknown and lets the handler's write reach the read.
+    for call in ["return()\n", ""] {
+        let code =
+            format!("p <- \"a.R\"\nevalq({{\n  on.exit(p <- \"b.R\")\n  {call}}})\nsource(p)\n");
+        assert_eq!(sourced_paths(&code), Vec::<String>::new());
+        assert!(reaching_p(&code).contains(&String::from("p <- \"b.R\"")));
+    }
+}
+
+#[test]
+#[ignore = "At file scope, a disputed `evalq()` loses the path where an ignoring competitor never runs the body"]
+fn test_value_ignoring_competitor_of_evalq_at_file_scope() {
+    // Both assignments should reach `source(p)`. The local function ignores
+    // its argument, leaving `p` at `a.R`, while `base::evalq()` sets it to
+    // `b.R`. At file scope the body catches `return()` without forwarding
+    // it, so Oak sees no transfer out of the argument and drops the path
+    // where it wasn't forced.
+    let code = "if (k) evalq <- function(x) NULL\np <- \"a.R\"\nevalq({\n  p <- \"b.R\"\n  return()\n})\nsource(p)\n";
+    assert_eq!(reaching_p(code), ["p <- \"a.R\"", "p <- \"b.R\""]);
+}
+
+#[test]
+fn test_value_ignoring_competitor_of_evalq_in_function() {
+    // Inside a function, Oak can forward the return to the function, so
+    // it also keeps the path where the argument wasn't forced.
+    let code = "f <- function() {\n  if (k) evalq <- function(x) NULL\n  p <- \"a.R\"\n  evalq({\n    p <- \"b.R\"\n    return()\n  })\n  source(p)\n}\n";
+    assert_eq!(reaching_p(code), ["p <- \"a.R\"", "p <- \"b.R\""]);
+}
+
+fn evalq_around(call: &str) -> String {
+    format!("p <- \"a.R\"\nevalq({{\n  {call}\n  p <- \"x.R\"\n}})\nsource(p)\n")
+}
+
+#[test]
+fn test_value_competitor_may_force_unvisited_argument() {
+    // In R 4.5.2, `identity()` forces the argument and `return()` leaves
+    // `evalq()` with `p` still set to `a.R`. Neither `base::quote()` nor
+    // `base::on.exit()` runs the argument at the call, so R sources `x.R`.
+    // Oak must keep both paths even though it indexes the argument as
+    // quoted or deferred.
+    for call in [
+        "if (k) on.exit <- identity\n  on.exit(return(1))",
+        "if (k) quote <- identity\n  quote(return(1))",
+    ] {
+        let code = evalq_around(call);
+        assert_eq!((call, sourced_paths(&code)), (call, vec![]));
+        assert_eq!(
+            (call, reaching_p(&code)),
+            (call, vec![
+                String::from("p <- \"a.R\""),
+                String::from("p <- \"x.R\"")
+            ])
+        );
+    }
+}
+
+#[test]
+fn test_value_unvisited_argument_without_competitor_or_transfer() {
+    // Without a competitor, the argument doesn't run at the call.
+    // Even with a competitor, Oak can rule out an early exit for `y`
+    // because it contains neither a call nor a `repeat`.
+    for call in [
+        "on.exit(return(1))",
+        "quote(return(1))",
+        "if (k) on.exit <- identity\n  on.exit(y)",
+        "if (k) quote <- identity\n  quote(y)",
+    ] {
+        let code = evalq_around(call);
+        assert_eq!(
+            (call, sourced_paths(&code)),
+            (call, vec![String::from("x.R")])
+        );
+        assert_eq!(
+            (call, reaching_p(&code)),
+            (call, vec![String::from("p <- \"x.R\"")])
+        );
+    }
+}
+
+#[test]
+fn test_value_competitor_may_force_unvisited_call() {
+    // Oak doesn't resolve `g()` in the quote, so it can't rule out an alias
+    // for `return()`. The possible exit makes the source path uncertain.
+    let code = evalq_around("if (k) quote <- identity\n  quote(g())");
+    assert_eq!(sourced_paths(&code), Vec::<String>::new());
+    assert_eq!(reaching_p(&code), ["p <- \"a.R\"", "p <- \"x.R\""]);
+}
+
+#[test]
+fn test_value_competitor_may_force_unvisited_argument_in_function() {
+    // In a function, the possible exit still leaves only `evalq()`. The
+    // file's own `p` is unaffected.
+    let code = "p <- \"y.R\"\nf <- function() {\n  p <- \"a.R\"\n  evalq({\n    if (k) quote <- identity\n    quote(return(1))\n    p <- \"x.R\"\n  })\n  source(p)\n}\nsource(p)\n";
+    assert_eq!(reaching_reads(code, "p"), [
+        vec![String::from("p <- \"a.R\""), String::from("p <- \"x.R\"")],
+        vec![String::from("p <- \"y.R\"")],
+    ]);
+    assert_eq!(sourced_paths(code), ["y.R"]);
+    // Without `evalq()`, the possible exit leaves the function and skips
+    // `source(p)`, so only `x.R` reaches it.
+    let code = "f <- function() {\n  p <- \"a.R\"\n  if (k) on.exit <- identity\n  on.exit(return(1))\n  p <- \"x.R\"\n  source(p)\n}\n";
+    assert_eq!(sourced_paths(code), ["x.R"]);
+    assert_eq!(reaching_p(code), ["p <- \"x.R\""]);
+}
+
+#[test]
+fn test_value_competitor_may_force_unvisited_argument_without_target() {
+    // Oak gives scripts no return target, so even forcing `return(1)`
+    // can't skip the next top-level assignment.
+    for call in [
+        "if (k) on.exit <- identity\non.exit(return(1))",
+        "if (k) quote <- identity\nquote(return(1))",
+    ] {
+        let code = format!("p <- \"a.R\"\n{call}\np <- \"x.R\"\nsource(p)\n");
+        assert_eq!(
+            (call, sourced_paths(&code)),
+            (call, vec![String::from("x.R")])
+        );
+        assert_eq!(
+            (call, reaching_p(&code)),
+            (call, vec![String::from("p <- \"x.R\"")])
+        );
+    }
+}
+
+#[test]
+#[ignore = "known gap: a forwarded return doesn't carry the block's writes to the caller"]
+fn test_value_forwarded_block_return_carries_caller_writes() {
+    // Under `identity()`, the block sets the caller's `p` to `b.R` before
+    // `return()` leaves `evalq()`. Under `base::local()`, R sources `x.R`
+    // in the first program and never leaves the `repeat` in the second.
+    //
+    // Oak should keep `b.R` alongside the caller's earlier `a.R` on the
+    // forwarded path. Instead it drops the block's definitions when it
+    // forwards the return. In the second program this leaves only `a.R`,
+    // which R never sources.
+    //
+    // Nested lookups must see the copy as a binding of the caller, but
+    // references and rename must treat it and the block's definition as
+    // one binding so that starting from either finds the same sites.
+    let block = "  if (k) local <- identity\n  local({\n    p <- \"b.R\"\n    return(1)\n  })\n";
+    let code = format!("p <- \"a.R\"\nevalq({{\n{block}  p <- \"x.R\"\n}})\nsource(p)\n");
+    assert_eq!(sourced_paths(&code), Vec::<String>::new());
+    assert_eq!(reaching_p(&code), [
+        "p <- \"a.R\"",
+        "p <- \"b.R\"",
+        "p <- \"x.R\""
+    ]);
+    let code = format!("p <- \"a.R\"\nevalq({{\n{block}  repeat NULL\n}})\nsource(p)\n");
+    assert_eq!(sourced_paths(&code), Vec::<String>::new());
+    assert_eq!(reaching_p(&code), ["p <- \"a.R\"", "p <- \"b.R\""]);
+}
+
+#[test]
+fn test_value_competitor_exit_from_a_capture_withholds_the_path() {
+    // Under `identity()`, the block sets `p` to `b.R` before `return()`
+    // leaves `evalq()`. Under `base::quote()`, `p <- "x.R"` runs. Neither
+    // value is certain at `source(p)`. The type of `p` should include
+    // `b.R` too: see `a_competitor_exit_from_a_capture_carries_its_writes()`
+    // in `oak_types`.
+    assert_eq!(
+        sourced_paths(
+            "p <- \"a.R\"\nevalq({\n  if (k) quote <- identity\n  quote({\n    p <- \"b.R\"\n    return(1)\n  })\n  p <- \"x.R\"\n})\nsource(p)\n"
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn test_value_forwarded_block_return_leaves_selected_scope() {
+    // Oak uses the scope of `base::local()` for the paths that continue.
+    // The read inside the block sees `b.R`, but the read after it sees
+    // only the caller's `a.R`.
+    let code = "p <- \"a.R\"\nevalq({\n  if (k) local <- identity\n  local({\n    p <- \"b.R\"\n    if (j) return(1)\n    p\n  })\n  p\n  p <- \"x.R\"\n})\nsource(p)\n";
+    assert_eq!(reaching_reads(code, "p")[..2], [
+        vec![String::from("p <- \"b.R\"")],
+        vec![String::from("p <- \"a.R\"")],
+    ]);
+}
+
+#[test]
+fn test_value_unidentified_block_return_publishes_one_copy() {
+    // A block in an unidentified environment already publishes its
+    // definitions to the caller. The forwarded path adds no second copy.
+    let file = ScopeId::from(0);
+    let code = "p <- \"a.R\"\nevalq({\n  if (k) local <- function(expr, envir) expr\n  local({\n    p <- \"b.R\"\n    return(1)\n  }, e)\n  repeat NULL\n})\nsource(p)\n";
+    let index = build_with(code, TestImportsResolver::with_base());
+    let start = code.find("p <- \"b.R\"").unwrap();
+    let copies = index
+        .definitions(file)
+        .iter()
+        .filter(|(_, definition)| usize::from(definition.range().start()) == start)
+        .count();
+    assert_eq!(copies, 1);
+    assert_eq!(reaching_p(code), ["p <- \"a.R\"", "p <- \"b.R\""]);
+}
+
+#[test]
+fn test_attach_after_top_level_return_contrasts_with_a_target() {
+    // The contrasting case for where a return resumes, not a parity row.
+    // `source()` evaluates each top-level expression separately, so
+    // `return()` ends only the first expression and R runs `library(mask)`.
+    // Oak gives the script no return target and marks the attach as
+    // certain. In a function, `return()` leaves the function and can skip
+    // the attach, making it conditional. Parity allows this difference
+    // because wrapping the code in a function changes where execution
+    // resumes after the return.
+    let resolver = || TestImportsResolver::with_base().with_exports("mask", &["x"]);
+    let file = build_with("if (k) return(NULL)\nlibrary(mask)\n", resolver());
+    assert_eq!(semantic_call_kinds(&file), [&SemanticCallKind::Attach {
+        package: "mask".into(),
+        region: AttachRegion::Unconditional,
+    }]);
+    let function = build_with(
+        "f <- function() {\n  if (k) return(NULL)\n  library(mask)\n}\n",
+        resolver(),
+    );
+    let [SemanticCallKind::Attach { package, region }] = &semantic_call_kinds(&function)[..] else {
+        panic!("Expected one attach")
+    };
+    assert_eq!(package, "mask");
+    assert!(matches!(region, AttachRegion::Conditional { .. }));
+}
+
 // --- Accepted wrong values ---
 
 #[test]
@@ -3535,14 +4241,14 @@ fn test_value_explicit_environment_vetoes_named_target() {
 }
 
 #[test]
-fn test_value_accepted_wrong_evalq_control_flow() {
-    // The scan continues past `return()` and records the last assignment.
-    // R instead returns from `evalq()` before that assignment and sources `b.R`.
+fn test_value_accepted_wrong_braced_top_level_return() {
+    // Oak gives a script no return target, so the scan reaches `p <- "b.R"`.
+    // R's `source()` evaluates each top-level expression separately, so
+    // `return()` ends the evaluation of the braced expression before that
+    // assignment and R sources `a.R`.
     assert_eq!(
-        sourced_paths(
-            "p <- \"a.R\"\nevalq({\n  p <- \"b.R\"\n  return(NULL)\n  p <- \"x.R\"\n})\nsource(p)\n"
-        ),
-        ["x.R"]
+        sourced_paths("p <- \"a.R\"\n{\n  return(1)\n  p <- \"b.R\"\n}\nsource(p)\n"),
+        ["b.R"]
     );
 }
 

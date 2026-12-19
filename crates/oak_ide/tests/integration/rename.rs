@@ -148,6 +148,37 @@ fn test_rename_from_either_arm_renames_both_arms() {
 }
 
 #[test]
+fn test_rename_from_outer_read_keeps_block_definition_with_its_read() {
+    // Under `base::local()`, renaming `w <- 2` without the read in the
+    // block leaves that read unbound. A rename from the final read may
+    // edit every site or refuse, but it must keep the block's pair together.
+    //
+    // This check alone doesn't protect the `identity()` case. The block
+    // writes `w` in the caller, then `return(1)` leaves `evalq()` before
+    // `w <- 3` can run. Renaming only `w <- 3` and the final read, as Oak
+    // does in the first example, loses the binding that read needs. In the
+    // second example, Oak finds no binding for the final read and refuses.
+    let block =
+        "evalq({\n  if (k) local <- identity\n  local({\n    w <- 2\n    w\n    return(1)\n  })\n";
+    let later = format!("{block}  w <- 3\n}})\nw\n");
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "test.R", &later);
+    let write = later.find("w <- 3").unwrap() as u32;
+    let final_read = later.rfind('w').unwrap() as u32;
+    let edits = rename(&db, file, offset(final_read), "v").unwrap();
+    assert_eq!(edit_ranges(&edits), [
+        range(write, write + 1),
+        range(final_read, final_read + 1),
+    ]);
+
+    let block_only = format!("{block}}})\nw\n");
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "test.R", &block_only);
+    let final_read = block_only.rfind('w').unwrap() as u32;
+    assert!(rename(&db, file, offset(final_read), "v").is_err());
+}
+
+#[test]
 fn test_rename_from_super_assignment_in_a_body() {
     // Renaming only the super-assignment would make k() return 0 instead of 1.
     let mut db = OakDatabase::new();
@@ -972,4 +1003,43 @@ fn empty_package(db: &OakDatabase, description_url: &str) -> Package {
         PackageFiles::default(),
         vec![],
     )
+}
+
+#[test]
+fn test_rename_package_function_after_a_branch_whose_sibling_returns() {
+    // Every path that reaches `f(1)` attaches `mask`, whichever arm
+    // returns, so renaming the package's `f` must edit the call too, from
+    // either end.
+    for (arms, wrap) in [
+        ("library(mask) else base::return()", false),
+        ("base::return() else library(mask)", false),
+        ("library(mask) else base::return()", true),
+        ("base::return() else library(mask)", true),
+    ] {
+        let block = format!("base::evalq({{ if (k) {arms}; f(1) }})");
+        let script = match wrap {
+            true => format!("g <- function() {{ {block} }}\n"),
+            false => format!("{block}\n"),
+        };
+        let mut db = OakDatabase::new();
+        let main = upsert(&mut db, "main.R", &script);
+        place_in_workspace_scripts(&mut db, vec![main]);
+        let pkg_file = add_workspace_package(&mut db, "mask", "export(f)\n", &[(
+            "f.R",
+            "f <- function(x) x\n",
+        )])[0];
+        let call = script.find("f(1)").unwrap() as u32;
+        let definition = (pkg_file, range(0, 1));
+        let use_site = (main, range(call, call + 1));
+        let edits = rename(&db, pkg_file, offset(0), "g2").unwrap();
+        assert_eq!(
+            (&script, edit_pairs(&edits)),
+            (&script, vec![definition, use_site])
+        );
+        let edits = rename(&db, main, offset(call), "g2").unwrap();
+        assert_eq!(
+            (&script, edit_pairs(&edits)),
+            (&script, vec![use_site, definition])
+        );
+    }
 }
