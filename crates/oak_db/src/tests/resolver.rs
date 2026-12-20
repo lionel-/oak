@@ -3023,6 +3023,44 @@ fn test_lazy_attach_beside_a_forwarded_attach_at_one_range() {
 }
 
 #[test]
+fn test_use_candidates_name_one_of_two_attaches_at_one_range() {
+    // In a loop, the attach of `combo2()` stays confirmed but its source
+    // does not (see `test_attach_and_source_at_one_range()`). So the
+    // direct attach of `quoter` is in the loop body's chosen search order,
+    // while the attach that the source forwards from `q.R` is only
+    // possible. Both have the range of `combo2()`, but only the forwarded
+    // attach is a candidate at `f()`.
+    let combo2 = "combo2 <- function(pkg, file) declare(oak({ \
+        Attach(.(substitute(pkg))); Source(.(file), envir = .(globalenv())) }))";
+    let code = "library(mix); library(same); while (k) { combo2(quoter, 'q.R'); f(x) }";
+    let mut db = candidate_db(&[("mix", "export(combo2)", "")], &[]);
+    add_stub(&mut db, "mix", combo2);
+    let (_, files) = setup_workspace(&mut db, &[("main.R", code), ("q.R", "library(quoter)")]);
+    let index = files[0].semantic_index(&db);
+
+    let quoter: Vec<_> = index
+        .attach_calls()
+        .filter_map(|(slot, call)| match call.kind() {
+            SemanticCallKind::Attach { package, region } if package == "quoter" => {
+                Some((slot, call.range(), region.clone()))
+            },
+            _ => None,
+        })
+        .collect();
+    let call_text = "combo2(quoter, 'q.R')";
+    let call_start = TextSize::from(code.find(call_text).unwrap() as u32);
+    let call = TextRange::at(call_start, TextSize::of(call_text));
+    // The closing `}` is the last byte of `code`.
+    let body_end = TextSize::of(code);
+    let direct = (2, call, AttachRegion::Conditional { end: body_end });
+    let forwarded = (4, call, AttachRegion::Unknown);
+    assert_eq!(quoter, [direct, forwarded.clone()]);
+
+    let use_start = TextSize::from(code.find("f(x)").unwrap() as u32);
+    assert_eq!(index.attach_candidates_at_start(use_start), [forwarded.0]);
+}
+
+#[test]
 fn test_dependency_attached_before_the_site() {
     // quoter is attached before wrapper on every path, so wrapper cannot
     // move it, and other wins either way.

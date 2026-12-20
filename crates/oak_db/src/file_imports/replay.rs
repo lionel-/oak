@@ -159,20 +159,18 @@ fn eligible(index: &SemanticIndex, view: AttachView) -> Vec<Occurrence> {
         return Vec::new();
     }
     let candidates = match view {
-        AttachView::Eager(offset) => index
-            .attach_candidates_at_start(offset)
-            .collect::<FxHashSet<_>>(),
-        _ => FxHashSet::default(),
+        AttachView::Eager(offset) => index.attach_candidates_at_start(offset),
+        _ => &[],
     };
     index
         .attach_calls()
         .filter_map(|(slot, call)| {
-            let SemanticCallKind::Attach { package, region } = call.kind() else {
+            let SemanticCallKind::Attach { region, .. } = call.kind() else {
                 return None;
             };
             let visible = view.sees(index, call, region);
             let possible = match view {
-                AttachView::Eager(_) => candidates.contains(&(package.as_str(), call.range())),
+                AttachView::Eager(_) => candidates.binary_search(&slot).is_ok(),
                 _ => view.sees(index, call, &AttachRegion::Unconditional),
             };
             (visible || possible).then_some(Occurrence { slot, visible })

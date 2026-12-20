@@ -99,9 +99,11 @@ use crate::resolver::ExportFact;
 use crate::resolver::ExportWrites;
 use crate::resolver::ImportsResolver;
 use crate::resolver::WriteKinds;
+use crate::semantic_index::AttachCandidates;
 use crate::semantic_index::AttachOccurrence;
 use crate::semantic_index::AttachSite;
 use crate::semantic_index::CalleeKind;
+use crate::semantic_index::CandidateSlots;
 use crate::semantic_index::CapturedRegion;
 use crate::semantic_index::CapturedRegions;
 use crate::semantic_index::Definition;
@@ -539,6 +541,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let (export_writes, export_values, export_callees) =
             self.sourced_report(&file_final_bindings);
         let source_operations = self.publish_source_operations();
+        let attach_candidates = publish_attach_candidates(
+            std::mem::take(&mut self.records.attach_candidates),
+            &self.walk.attach_slots,
+            &self.scan.slotless_candidates,
+        );
 
         let symbol_tables = self
             .walk
@@ -569,7 +576,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             use_def_maps,
             self.walk.enclosing_snapshots,
             self.walk.semantic_calls,
-            records.attach_candidates,
+            attach_candidates,
             records.has_dynamic_attach,
             records.has_dynamic_source,
             dependencies,
@@ -621,19 +628,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 if counted.insert(key) {
                     counts.possible += possible.len();
                 }
-                builder.publish_possible(key, || {
-                    possible
-                        .iter()
-                        .filter_map(|site| match slots.get(&site.occurrence) {
-                            Some(&slot) => Some(slot),
-                            None if slotless.contains(&site.occurrence) => None,
-                            None => panic!(
-                                "Possible attach occurrence {:?} has no slot",
-                                site.occurrence
-                            ),
-                        })
-                        .collect()
-                })
+                builder.publish_possible(key, || emitted_slots(possible, slots, slotless))
             });
             builder.push(*first_source_slot, selected, possible);
         }
@@ -698,6 +693,56 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 }
 
 type ExportFacts<T> = FxHashMap<String, ExportFact<T>>;
+
+/// One call can attach the same package twice at the same range, yet only
+/// one evaluation may be a candidate at a given use. Its `Attach` slot
+/// identifies which one. Uses that share a candidate set share one slice
+/// of slots in ascending order.
+fn publish_attach_candidates(
+    candidates: AttachCandidates,
+    slots: &FxHashMap<AttachOccurrence, usize>,
+    slotless: &FxHashSet<AttachOccurrence>,
+) -> CandidateSlots {
+    // `candidates` owns every set until publication ends, so no address is
+    // freed and reused by another set while the keys are compared.
+    let mut by_set: FxHashMap<usize, Arc<[usize]>> = FxHashMap::default();
+    candidates
+        .iter()
+        .map(|(&offset, sites)| {
+            let published = by_set
+                .entry(Arc::as_ptr(sites) as usize)
+                .or_insert_with(|| {
+                    let mut published = emitted_slots(sites, slots, slotless);
+                    published.sort_unstable();
+                    published.dedup();
+                    published.into()
+                });
+            (offset, Arc::clone(published))
+        })
+        .collect()
+}
+
+/// Returns the `Attach` slots of `sites` in no particular order.
+/// When a dynamic attach names no definite package, the walk emits no
+/// `Attach` call for its candidates. Only these occurrences, recorded in
+/// `slotless`, may lack a slot.
+fn emitted_slots(
+    sites: &FxHashSet<AttachSite>,
+    slots: &FxHashMap<AttachOccurrence, usize>,
+    slotless: &FxHashSet<AttachOccurrence>,
+) -> Vec<usize> {
+    sites
+        .iter()
+        .filter_map(|site| match slots.get(&site.occurrence) {
+            Some(&slot) => Some(slot),
+            None if slotless.contains(&site.occurrence) => None,
+            None => panic!(
+                "Possible attach occurrence {:?} has no slot",
+                site.occurrence
+            ),
+        })
+        .collect()
+}
 
 /// Extract the binding name and range from an assignment target expression.
 /// Returns `None` for complex targets (`x$foo`, `x[1]`, etc.) that don't

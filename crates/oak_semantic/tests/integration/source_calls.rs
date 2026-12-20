@@ -11,6 +11,7 @@ use oak_semantic::use_def_map::Bindings;
 use oak_semantic::ExportWrites;
 
 use crate::common::build_with;
+use crate::common::candidate_packages;
 use crate::resolvers::source_report;
 use crate::resolvers::TestImportsResolver;
 
@@ -471,10 +472,7 @@ fn selection_of(
 }
 
 fn head_candidates(index: &SemanticIndex, source: &str, call: &str, nth: usize) -> Vec<String> {
-    index
-        .attach_candidates_at_start(offset_of(source, call, nth))
-        .map(|(package, _)| package.to_string())
-        .collect()
+    candidate_packages(index, offset_of(source, call, nth))
 }
 
 /// Attaching `h` can mask `base::source()`.

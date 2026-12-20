@@ -8311,7 +8311,7 @@ fn test_only_decoded_heads_have_attach_candidates() {
         let index = index_with_base(&source);
         let start = (prefix.len() as u32).into();
         (
-            index.attach_candidates_at_start(start).count(),
+            index.attach_candidates_at_start(start).len(),
             index.uses_of("reactive").len(),
         )
     });

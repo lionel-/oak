@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use aether_parser::parse;
 use aether_parser::RParserOptions;
+use biome_rowan::TextSize;
 use oak_semantic::build_index;
 use oak_semantic::semantic_index::AmbiguityReason;
 use oak_semantic::semantic_index::DefinitionKind;
@@ -20,6 +21,19 @@ use crate::resolvers::TestImportsResolver;
 
 pub(crate) fn index(source: &str) -> SemanticIndex {
     build_with(source, NoopImportsResolver::new(bundled_declarations()))
+}
+
+/// The packages of the attach candidates reaching the use at `start`, in
+/// slot order.
+pub(crate) fn candidate_packages(index: &SemanticIndex, start: TextSize) -> Vec<String> {
+    index
+        .attach_candidates_at_start(start)
+        .iter()
+        .map(|&slot| match index.semantic_calls()[slot].kind() {
+            SemanticCallKind::Attach { package, .. } => package.clone(),
+            SemanticCallKind::Source { .. } => panic!("Candidate slot {slot} is not an attach"),
+        })
+        .collect()
 }
 
 /// Require syntax errors and index the source, as for an incomplete editor buffer.

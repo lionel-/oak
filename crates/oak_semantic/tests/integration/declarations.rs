@@ -36,6 +36,7 @@ use oak_semantic::ImportsResolver;
 use oak_semantic::SourceResolution;
 
 use crate::common::build_with;
+use crate::common::candidate_packages;
 use crate::common::index_with_base;
 use crate::common::semantic_call_kinds;
 use crate::common::shadow_sites;
@@ -2219,7 +2220,7 @@ fn test_environment_lookup_precedes_block_attaches() {
         );
         let offset = TextSize::from((code.len() - "environment())".len()) as u32);
         assert!(index.occurrence_at(offset).is_some());
-        assert_eq!(index.attach_candidates_at_start(offset).count(), 0);
+        assert!(index.attach_candidates_at_start(offset).is_empty());
     }
 }
 
@@ -2228,13 +2229,7 @@ fn test_environment_lookup_precedes_dead_code() {
     let code = "if (flag) library(mask); evalq(repeat {}, environment())";
     let index = build_with(code, candidate_files().with_exports("mask", &["other"]));
     let offset = TextSize::from((code.len() - "environment())".len()) as u32);
-    assert_eq!(
-        index
-            .attach_candidates_at_start(offset)
-            .map(|(name, _)| name)
-            .collect::<Vec<_>>(),
-        ["mask"]
-    );
+    assert_eq!(candidate_packages(&index, offset), ["mask"]);
 }
 
 #[test]

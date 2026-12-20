@@ -113,7 +113,7 @@ pub struct SemanticIndex {
     semantic_calls: Vec<SemanticCall>,
     has_attaches: bool,
     partial_attach_slots: Option<Vec<usize>>,
-    attach_candidates: AttachCandidates,
+    attach_candidates: CandidateSlots,
     has_dynamic_attach: bool,
     has_dynamic_source: bool,
 
@@ -162,7 +162,7 @@ impl SemanticIndex {
             SmallVec<[(ScopeId, EnclosingSnapshotId); 1]>,
         >,
         semantic_calls: Vec<SemanticCall>,
-        attach_candidates: AttachCandidates,
+        attach_candidates: CandidateSlots,
         has_dynamic_attach: bool,
         has_dynamic_source: bool,
         callee_dependencies: Vec<CalleeDependency>,
@@ -526,14 +526,14 @@ impl SemanticIndex {
     /// even if they occur earlier in the text. At the head of `source()`,
     /// this excludes argument effects. See [`Self::source_selection()`]
     /// for the attaches that reach the sourced files.
-    pub fn attach_candidates_at_start(
-        &self,
-        start: TextSize,
-    ) -> impl Iterator<Item = (&str, TextRange)> {
+    ///
+    /// Returns the indices of the candidates' `Attach` calls in
+    /// [`Self::semantic_calls()`], in ascending order. Distinct slots can
+    /// refer to the same package at the same range.
+    pub fn attach_candidates_at_start(&self, start: TextSize) -> &[usize] {
         self.attach_candidates
             .get(&start)
-            .into_iter()
-            .flat_map(|sites| sites.iter().map(|site| (site.package.as_str(), site.range)))
+            .map_or(&[][..], |slots| &slots[..])
     }
 
     /// Cross-file call sites (`library()`, `source()`, …) recorded
@@ -1656,6 +1656,10 @@ pub(crate) struct AttachOccurrence(pub(crate) u32);
 
 /// Consecutive uses share a single reaching set until attach flow changes.
 pub(crate) type AttachCandidates = FxHashMap<TextSize, Arc<FxHashSet<AttachSite>>>;
+
+/// Each set in [`AttachCandidates`] maps to one slice of `Attach` slots
+/// in ascending order. All uses of that set share the slice.
+pub(crate) type CandidateSlots = FxHashMap<TextSize, Arc<[usize]>>;
 
 /// Where an attach is known to hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
