@@ -797,8 +797,9 @@ fn source_call_places(
     let mut answers = Vec::new();
     for file in files {
         let path = file.path();
-        // A rank past the last call answers `Undefined` on both sides.
-        for rank in 0..file.source_rank_bound() {
+        // Include the first unused rank, even when the file has no operations.
+        // Both databases answer `Place::Undefined` at and after that rank.
+        for rank in 0..=file.source_operation_count(db) {
             for name in names {
                 let rank = SourceRank::from(rank);
                 for point in [SourcePoint::At(rank), SourcePoint::After(rank)] {

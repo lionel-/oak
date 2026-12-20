@@ -31,6 +31,9 @@ use oak_semantic::fuzz::LoopForm;
 use oak_semantic::fuzz::Program;
 use oak_semantic::fuzz::Stmt;
 use oak_semantic::fuzz::LOOP_VARIABLE;
+use oak_semantic::semantic_index::SemanticCall;
+use oak_semantic::semantic_index::SemanticIndex;
+use oak_semantic::semantic_index::SourceRank;
 use salsa::plumbing::current_revision;
 
 use crate::fuzz::artifact::Artifact;
@@ -269,11 +272,14 @@ impl FileView<'_> {
         &self.path
     }
 
-    /// An upper bound on the file's load-time `source()` calls, counting
-    /// every occurrence of `source` in its text, since every provider's name
-    /// contains it. A rank past the last call has no call.
-    pub fn source_rank_bound(&self) -> u32 {
-        self.program.render().text.matches("source").count() as u32
+    /// The number of load-time `source()` operations that `db` records for
+    /// the file (see [`source_operation_count()`]). One written call can
+    /// represent several operations. The historical and fresh databases each
+    /// supply their own count. A caller that answers per name at each rank
+    /// sees a difference in counts as extra lines on one side, but only when
+    /// the scenario has a name to probe.
+    pub fn source_operation_count(&self, db: &dyn Db) -> u32 {
+        source_operation_count(self.file().semantic_index(db))
     }
 
     /// The offsets of the scenario's query sites, in order: the first
@@ -295,6 +301,27 @@ impl FileView<'_> {
             .map(|lazy_use| (lazy_use.name, TextSize::from(lazy_use.offset as u32)))
             .collect()
     }
+}
+
+/// The number of load-time `source()` operations in `index`. All targets of
+/// a directory source share one rank. A call in a lazy scope has no rank.
+///
+/// The builder assigns consecutive ranks from zero and records at least one
+/// `Source` call per operation. This function panics if the recorded ranks
+/// have a gap, since the probe treats every rank below the count as valid.
+pub fn source_operation_count(index: &SemanticIndex) -> u32 {
+    let ranks: BTreeSet<SourceRank> = index
+        .semantic_calls()
+        .iter()
+        .filter_map(SemanticCall::source_operation)
+        .map(|operation| operation.rank)
+        .collect();
+    let count = ranks.len() as u32;
+    let dense = ranks.into_iter().eq((0..count).map(SourceRank::from));
+    if !dense {
+        panic!("Source operation ranks have a gap");
+    }
+    count
 }
 
 fn block_names(block: &Block, names: &mut BTreeSet<String>) {

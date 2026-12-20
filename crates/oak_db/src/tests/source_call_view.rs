@@ -8,6 +8,7 @@ use biome_rowan::TextSize;
 use oak_semantic::semantic_index::SourceRank;
 use salsa::Setter;
 
+use crate::fuzz::probe::source_operation_count;
 use crate::recovery;
 use crate::test_path::file_path;
 use crate::tests::test_db::workspace_root;
@@ -141,6 +142,23 @@ fn a_single_directory_entry_is_not_a_direct_call() {
         panic!("a file-scope directory source is a load-time operation");
     };
     assert!(!files[0].semantic_index(&db).direct_source(operation.rank));
+}
+
+#[test]
+fn the_fuzz_probe_counts_load_time_operations() {
+    // The two top-level calls that source `a.R` have distinct ranks. The
+    // two files in `helpers` share one rank, and the call in `f()` has none.
+    let mut db = TestDb::new();
+    let main = "source('a.R')\nsource('a.R')\ntargets::tar_source('helpers')\n\
+        f <- function() source('a.R')\n";
+    let files = scripts(&mut db, &[
+        ("w/main.R", main),
+        ("w/a.R", "x <- 1\n"),
+        ("w/helpers/g.R", "y <- 1\n"),
+        ("w/helpers/h.R", "z <- 1\n"),
+    ]);
+    assert_eq!(files[0].source_sites(&db).len(), 5);
+    assert_eq!(source_operation_count(files[0].semantic_index(&db)), 3);
 }
 
 /// Each load-time rank in `file`'s `Source` sites, once, in walk order.
