@@ -14,6 +14,19 @@ use crate::semantic_index::SymbolId;
 use crate::semantic_index::Use;
 use crate::semantic_index::UseId;
 
+mod global_view;
+mod helper_writes;
+
+pub(crate) use global_view::GlobalLoopEntry;
+pub(crate) use global_view::GlobalProjections;
+pub(crate) use global_view::GlobalView;
+pub(crate) use helper_writes::HelperWriteId;
+pub(crate) use helper_writes::HelperWrites;
+pub(crate) use helper_writes::RecordedExports;
+pub(crate) use helper_writes::WriteFlow;
+pub(crate) use helper_writes::WriteOrigins;
+pub(crate) use helper_writes::WriteRank;
+
 // Use-def tracking answers: "at this use of `x`, which specific definitions
 // could have run?" In straight-line code it's trivial: each definition shadows
 // the previous one, and a use sees whatever definition came last. The
@@ -259,22 +272,18 @@ impl UseDefMap {
 /// plus whether the symbol may be unbound (no definition on some path).
 ///
 /// Definitions are stored sorted by ID so that merge is a linear merge-join. The
-/// `SmallVec<[DefinitionId; 2]>` avoids heap allocation for the common case of
-/// 1-2 live definitions.
+/// `SmallVec<[Id; 2]>` avoids heap allocation for the common case of 1-2 live
+/// definitions.
+///
+/// When evaluating a helper, the scan uses `HelperWriteId` because the
+/// walk hasn't yet matched the helper's writes to [`DefinitionId`]s.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Bindings {
-    definitions: SmallVec<[DefinitionId; 2]>,
+pub struct Bindings<Id = DefinitionId> {
+    definitions: SmallVec<[Id; 2]>,
     may_be_unbound: bool,
 }
 
 impl Bindings {
-    fn unbound() -> Self {
-        Self {
-            definitions: SmallVec::new(),
-            may_be_unbound: true,
-        }
-    }
-
     pub fn definitions(&self) -> &[DefinitionId] {
         &self.definitions
     }
@@ -290,10 +299,28 @@ impl Bindings {
     pub fn may_be_unbound(&self) -> bool {
         self.may_be_unbound
     }
+}
+
+impl<Id: Copy + Ord> Bindings<Id> {
+    fn unbound() -> Self {
+        Self {
+            definitions: SmallVec::new(),
+            may_be_unbound: true,
+        }
+    }
+
+    /// Only a write on every path replaces previous definitions. Adding a
+    /// candidate leaves the prior boundness of the symbol intact.
+    fn record_write(&mut self, def_id: Id, coverage: Option<PathCoverage>) {
+        match coverage {
+            Some(PathCoverage::Full) => self.record_definition(def_id),
+            Some(PathCoverage::Partial) | None => self.add_definition(def_id),
+        }
+    }
 
     /// Replace all live definitions with a single new one, marking the
     /// symbol as definitely bound.
-    fn record_definition(&mut self, def_id: DefinitionId) {
+    fn record_definition(&mut self, def_id: Id) {
         self.definitions.clear();
         self.definitions.push(def_id);
         self.may_be_unbound = false;
@@ -301,7 +328,7 @@ impl Bindings {
 
     /// Add a definition to the live set without clearing existing ones and
     /// without changing `may_be_unbound`.
-    fn add_definition(&mut self, def_id: DefinitionId) {
+    fn add_definition(&mut self, def_id: Id) {
         let pos = self.definitions.partition_point(|&id| id < def_id);
         if pos >= self.definitions.len() || self.definitions[pos] != def_id {
             self.definitions.insert(pos, def_id);
@@ -309,16 +336,15 @@ impl Bindings {
     }
 
     /// Union definitions from `other` into `self`, OR the `may_be_unbound`
-    /// flags. Both sides are sorted by `DefinitionId`, so this is a linear
-    /// merge-join.
-    fn merge(&mut self, other: Bindings) {
+    /// flags. Both sides are sorted by ID, so this is a linear merge-join.
+    fn merge(&mut self, other: Self) {
         self.definitions = sorted_union(&self.definitions, &other.definitions);
         self.may_be_unbound |= other.may_be_unbound;
     }
 }
 
 /// Merge two sorted slices into a sorted `SmallVec` with no duplicates.
-fn sorted_union(a: &[DefinitionId], b: &[DefinitionId]) -> SmallVec<[DefinitionId; 2]> {
+fn sorted_union<Id: Copy + Ord>(a: &[Id], b: &[Id]) -> SmallVec<[Id; 2]> {
     a.iter()
         .merge_join_by(b.iter(), |a, b| a.cmp(b))
         .map(|either| match either {
@@ -358,6 +384,19 @@ pub(crate) enum WriteTiming {
     Ordered,
     Deferred,
     AtExit,
+}
+
+/// How a recorded definition changes the flow at the point of the walk.
+#[derive(Clone, Copy)]
+pub(crate) enum Write {
+    /// The definition reaches the flow here. Only a write on every path,
+    /// `Some(PathCoverage::Full)`, replaces the earlier definitions.
+    Immediate(Option<PathCoverage>),
+    /// The definition is published (first publication, later writes, lazy
+    /// watchers, a body's global imports) but the flow is left alone. A
+    /// helper call publishes its writes this way and then sets the flow
+    /// from the writes its evaluation tracked (see [`WriteOrigins`]).
+    PublishOnly,
 }
 
 /// Store each write once. Ordered writes form a suffix per call; writes
@@ -521,34 +560,81 @@ impl SourceCallBindings {
 ///
 /// Per-call tables let loop repair patch each call independently. After
 /// repair, these tables are merged into [`SourceCallBindings`] runs.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct CallBindings(Vec<(SymbolId, Bindings)>);
+#[derive(Debug, PartialEq, Eq)]
+struct CallBindings<Id = DefinitionId>(Vec<(SymbolId, Bindings<Id>)>);
 
-impl CallBindings {
-    /// Add loop-carried definitions only where the call's bindings still
-    /// depend on loop entry. A missing symbol is unbound, so it depends on entry.
-    fn add_carried(
-        &mut self,
-        symbol_id: SymbolId,
-        new_defs: &[DefinitionId],
-        depends_on_entry: impl Fn(&Bindings) -> bool,
-    ) {
-        match self.0.binary_search_by_key(&symbol_id, |(id, _)| *id) {
-            Ok(pos) => {
-                let at_call = &mut self.0[pos].1;
-                if depends_on_entry(at_call) {
-                    for &def_id in new_defs {
-                        at_call.add_definition(def_id);
-                    }
-                }
-            },
+impl<Id: Copy + Ord> CallBindings<Id> {
+    fn from_states(states: &IndexVec<SymbolId, Bindings<Id>>) -> Self {
+        let bindings = states
+            .iter()
+            .filter(|(_, bindings)| !bindings.definitions.is_empty())
+            .map(|(symbol_id, bindings)| (symbol_id, bindings.clone()))
+            .collect();
+        Self(bindings)
+    }
+
+    /// A missing symbol is unbound, so it depends on the loop entry.
+    fn add_carried(&mut self, symbol_id: SymbolId, carry: &LoopCarry<Id>) {
+        let pos = match self.0.binary_search_by_key(&symbol_id, |(id, _)| *id) {
+            Ok(pos) => pos,
             Err(pos) => {
-                let mut at_call = Bindings::unbound();
-                for &def_id in new_defs {
-                    at_call.add_definition(def_id);
-                }
-                self.0.insert(pos, (symbol_id, at_call));
+                self.0.insert(pos, (symbol_id, Bindings::unbound()));
+                pos
             },
+        };
+        carry.apply(&mut self.0[pos].1);
+    }
+}
+
+/// Definitions of one symbol that can reach the next iteration of a loop.
+struct LoopCarry<'a, Id = DefinitionId> {
+    /// Definitions that reach the back edge but not the loop entry. Never
+    /// empty.
+    new_defs: SmallVec<[Id; 2]>,
+    /// Definitions that reach the loop entry.
+    pre_defs: &'a [Id],
+}
+
+impl<'a, Id: Copy + Ord> LoopCarry<'a, Id> {
+    /// Returns `None` if every definition at the back edge already reaches
+    /// the loop entry.
+    fn new(pre_defs: &'a [Id], post_defs: &[Id]) -> Option<Self> {
+        let new_defs: SmallVec<[Id; 2]> = post_defs
+            .iter()
+            .filter(|id| !pre_defs.contains(id))
+            .copied()
+            .collect();
+        (!new_defs.is_empty()).then_some(Self { new_defs, pre_defs })
+    }
+
+    /// `header` joins the paths that start another iteration. Only symbols
+    /// with new definitions on those paths contribute.
+    fn between(
+        pre_loop: &'a IndexVec<SymbolId, Bindings<Id>>,
+        header: &'a IndexVec<SymbolId, Bindings<Id>>,
+    ) -> impl Iterator<Item = (SymbolId, Self)> {
+        header.iter().filter_map(|(symbol_id, post)| {
+            // A symbol first interned during the body had no definitions
+            // before the loop.
+            let pre_defs = pre_loop
+                .get(symbol_id)
+                .map_or(&[][..], |pre| pre.definitions.as_slice());
+            Some((symbol_id, Self::new(pre_defs, &post.definitions)?))
+        })
+    }
+
+    /// A definition from the previous iteration can reach this point only
+    /// if some path through the current iteration preserves the incoming
+    /// binding.
+    fn apply(&self, bindings: &mut Bindings<Id>) {
+        let depends_on_entry = bindings.may_be_unbound ||
+            self.pre_defs
+                .iter()
+                .any(|id| bindings.definitions.contains(id));
+        if depends_on_entry {
+            for &def_id in &self.new_defs {
+                bindings.add_definition(def_id);
+            }
         }
     }
 }
@@ -609,21 +695,20 @@ impl UseDefMapBuilder {
         }
     }
 
-    /// Only a write on every path replaces previous definitions. Adding a
-    /// candidate leaves the prior boundness of the symbol intact.
     pub(crate) fn record_definition(
         &mut self,
         symbol_id: SymbolId,
         def_id: DefinitionId,
-        coverage: Option<PathCoverage>,
+        write: Write,
         timing: WriteTiming,
     ) {
         self.first_published[symbol_id].get_or_insert(def_id);
         self.later.publish(symbol_id, def_id, timing);
-        if coverage == Some(PathCoverage::Full) {
-            self.symbol_states[symbol_id].record_definition(def_id);
-        } else {
-            self.symbol_states[symbol_id].add_definition(def_id);
+        match write {
+            Write::Immediate(coverage) => {
+                self.symbol_states[symbol_id].record_write(def_id, coverage);
+            },
+            Write::PublishOnly => {},
         }
         // A plain def reaches lazy snapshots only. Eager snapshots are
         // point-in-time and ignore defs that land after the call.
@@ -702,74 +787,31 @@ impl UseDefMapBuilder {
             first_source_call,
             first_snapshot,
         } = entry;
-        for i in 0..header.symbol_states.len() {
-            let symbol_id = SymbolId::new(i);
-
-            let pre_defs = if i < pre_loop.symbol_states.len() {
-                pre_loop.symbol_states[symbol_id].definitions()
-            } else {
-                // Symbol was first interned during the body, so it had
-                // no definitions before the loop.
-                &[]
-            };
-            let post_defs = header.symbol_states[symbol_id].definitions();
-
-            // Collect new definitions introduced in the body
-            let new_defs: SmallVec<[DefinitionId; 2]> = post_defs
-                .iter()
-                .filter(|d| !pre_defs.contains(d))
-                .copied()
-                .collect();
-
-            // Most symbols are unchanged, exit early in that case
-            if new_defs.is_empty() {
-                continue;
-            }
-
-            let depends_on_entry = |bindings: &Bindings| {
-                bindings.may_be_unbound() ||
-                    pre_defs.iter().any(|id| bindings.contains_definition(*id))
-            };
-
+        for (symbol_id, carry) in LoopCarry::between(&pre_loop.symbol_states, &header.symbol_states)
+        {
             // A back-edge definition reaches the exit only where the first
             // iteration's exit still depends on the header for this symbol.
             for exit in exits.iter_mut() {
-                while exit.symbol_states.len() <= i {
-                    exit.symbol_states.push(Bindings::unbound());
-                }
-                let at_exit = &mut exit.symbol_states[symbol_id];
-                if depends_on_entry(at_exit) {
-                    for &def in &new_defs {
-                        at_exit.add_definition(def);
-                    }
-                }
+                carry.apply(state_mut(&mut exit.symbol_states, symbol_id));
             }
 
             // Now retroactively patch loop-carried definitions into uses inside
             // the loop
             for j in first_use.index()..self.bindings_by_use.len() {
                 let use_id = UseId::new(j);
-                let at_use = &mut self.bindings_by_use[use_id];
-                if uses[use_id].symbol() == symbol_id && depends_on_entry(at_use) {
-                    for &def_id in &new_defs {
-                        at_use.add_definition(def_id);
-                    }
+                if uses[use_id].symbol() == symbol_id {
+                    carry.apply(&mut self.bindings_by_use[use_id]);
                 }
             }
 
             for j in first_source_call.index()..self.source_calls.len() {
-                let call = &mut self.source_calls[SourceRank::new(j)];
-                call.add_carried(symbol_id, &new_defs, depends_on_entry);
+                self.source_calls[SourceRank::new(j)].add_carried(symbol_id, &carry);
             }
 
             for j in first_snapshot.index()..self.enclosing_snapshots.len() {
                 let snapshot_id = EnclosingSnapshotId::new(j);
-                let at_snapshot = &mut self.enclosing_snapshots[snapshot_id];
-                if self.snapshot_symbols[snapshot_id] == symbol_id && depends_on_entry(at_snapshot)
-                {
-                    for &def_id in &new_defs {
-                        at_snapshot.add_definition(def_id);
-                    }
+                if self.snapshot_symbols[snapshot_id] == symbol_id {
+                    carry.apply(&mut self.enclosing_snapshots[snapshot_id]);
                 }
             }
         }
@@ -804,6 +846,16 @@ impl UseDefMapBuilder {
         );
     }
 
+    /// The writes of `symbol` recorded so far that have no point in this
+    /// frame's execution: deferred writes such as a `<<-` in a function
+    /// body, and writes by exit handlers.
+    pub(crate) fn deferred_writes(&self, symbol_id: SymbolId) -> &[DefinitionId] {
+        self.later
+            .deferred
+            .get(&symbol_id)
+            .map_or(&[][..], Vec::as_slice)
+    }
+
     /// Keep a `Current + Lazy` assignment out of eager flow state because its
     /// handler runs after the owner. Add it to lazy snapshots and final bindings.
     pub(crate) fn record_lazy_definition(&mut self, symbol_id: SymbolId, def_id: DefinitionId) {
@@ -833,13 +885,8 @@ impl UseDefMapBuilder {
     /// included and `Current + Lazy` assignments are not (see
     /// [`Self::fold_lazy_defs()`]).
     pub(crate) fn record_source_call(&mut self) -> SourceRank {
-        let bindings = self
-            .symbol_states
-            .iter()
-            .filter(|(_, bindings)| !bindings.definitions().is_empty())
-            .map(|(symbol_id, bindings)| (symbol_id, bindings.clone()))
-            .collect();
-        self.source_calls.push(CallBindings(bindings))
+        self.source_calls
+            .push(CallBindings::from_states(&self.symbol_states))
     }
 
     pub(crate) fn finish_direct_source(&mut self, rank: SourceRank, target: Url) {
@@ -942,6 +989,45 @@ impl UseDefMapBuilder {
         self.enclosing_snapshots.push(bindings)
     }
 
+    /// Overlay the enclosing snapshot `id` of `symbol_id` with `layer`, the
+    /// bindings a function body's [`GlobalView`] supplies.
+    ///
+    /// With `replace`, a layer that writes the name on every path replaces
+    /// the snapshot's ordered definitions. Deferred definitions, such as a
+    /// `<<-` in a function body, have no point in the script's execution
+    /// that the layer's write follows, so they stay. Otherwise the layer
+    /// adds its definitions.
+    pub(crate) fn overlay_snapshot(
+        &mut self,
+        id: EnclosingSnapshotId,
+        symbol_id: SymbolId,
+        layer: &Bindings,
+        replace: bool,
+    ) {
+        let snapshot = &mut self.enclosing_snapshots[id];
+        if replace && !layer.may_be_unbound() {
+            let deferred = self
+                .later
+                .deferred
+                .get(&symbol_id)
+                .map_or(&[][..], Vec::as_slice);
+            let kept: SmallVec<[DefinitionId; 2]> = snapshot
+                .definitions()
+                .iter()
+                .filter(|def_id| deferred.contains(def_id))
+                .copied()
+                .collect();
+            *snapshot = layer.clone();
+            for def_id in kept {
+                snapshot.add_definition(def_id);
+            }
+        } else {
+            for &def_id in layer.definitions() {
+                snapshot.add_definition(def_id);
+            }
+        }
+    }
+
     fn notify_watchers(
         enclosing_snapshots: &mut IndexVec<EnclosingSnapshotId, Bindings>,
         watchers: &FxHashMap<SymbolId, SmallVec<[EnclosingSnapshotId; 1]>>,
@@ -1000,7 +1086,7 @@ pub(crate) struct FlowSnapshot {
 
 impl FlowSnapshot {
     pub(crate) fn merge(&mut self, other: Self) {
-        merge_symbol_states(&mut self.symbol_states, other);
+        merge_symbol_states(&mut self.symbol_states, other.symbol_states);
     }
 
     /// The definitions of `symbol` that reach this point.
@@ -1014,26 +1100,37 @@ impl FlowSnapshot {
     /// shadowing the others, as `UseDefMapBuilder::record_super_definition()`
     /// does for the live state.
     pub(crate) fn add_definition(&mut self, symbol: SymbolId, def_id: DefinitionId) {
-        while self.symbol_states.len() <= symbol.index() {
-            self.symbol_states.push(Bindings::unbound());
-        }
-        self.symbol_states[symbol].add_definition(def_id);
+        state_mut(&mut self.symbol_states, symbol).add_definition(def_id);
     }
 }
 
-fn merge_symbol_states(states: &mut IndexVec<SymbolId, Bindings>, snapshot: FlowSnapshot) {
-    while states.len() < snapshot.symbol_states.len() {
+/// A symbol first seen after `states` was taken is unbound there.
+fn state_mut<Id: Copy + Ord>(
+    states: &mut IndexVec<SymbolId, Bindings<Id>>,
+    symbol: SymbolId,
+) -> &mut Bindings<Id> {
+    while states.len() <= symbol.index() {
         states.push(Bindings::unbound());
     }
-    let mut snap_iter = snapshot.symbol_states.into_iter();
+    &mut states[symbol]
+}
+
+/// A symbol missing from either path is unbound on that path, so it may
+/// be unbound after the join.
+fn merge_symbol_states<Id: Copy + Ord>(
+    states: &mut IndexVec<SymbolId, Bindings<Id>>,
+    other: IndexVec<SymbolId, Bindings<Id>>,
+) {
+    while states.len() < other.len() {
+        states.push(Bindings::unbound());
+    }
+    let mut other_iter = other.into_iter();
 
     for i in 0..states.len() {
         let id = SymbolId::new(i);
-        if let Some(snap_bindings) = snap_iter.next() {
-            states[id].merge(snap_bindings);
+        if let Some(other_bindings) = other_iter.next() {
+            states[id].merge(other_bindings);
         } else {
-            // Symbol didn't exist in the snapshot, so it was unbound on
-            // that path
             states[id].merge(Bindings::unbound());
         }
     }

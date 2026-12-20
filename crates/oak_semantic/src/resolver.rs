@@ -21,6 +21,10 @@ pub struct SourceResolution {
     /// The resolved URL of the sourced file.
     pub url: Url,
 
+    /// [`ImportsResolver`] implementations must report each exported name's
+    /// coverage at the end of the target file. Supply one entry per name,
+    /// not one per write, even if several definitions reach the end.
+    ///
     /// The resolver reports each binding's coverage within the target file.
     /// The scan combines it with call coverage and caches the result relative
     /// to the caller for the definition walk.
@@ -294,8 +298,13 @@ pub enum ImportedEffects {
 
 impl ImportedEffects {
     pub(crate) fn candidate(&self) -> Option<&Declaration> {
+        self.candidate_arc().map(AsRef::as_ref)
+    }
+
+    /// [`Self::candidate()`], shared rather than borrowed.
+    pub(crate) fn candidate_arc(&self) -> Option<&Arc<Declaration>> {
         match self {
-            Self::Settled(declaration) => declaration.as_deref(),
+            Self::Settled(declaration) => declaration.as_ref(),
             Self::Disputed(handler) | Self::PossibleWriter(handler) => Some(handler),
         }
     }

@@ -1,0 +1,10 @@
+---
+source: crates/oak_diagnostics/tests/integration/file_diagnostics.rs
+expression: "render(\"a.R\", source, file.reports(&db))"
+---
+info[ambiguous-callee-resolution]: Depending on the call to the enclosing function, an argument of `quote()` is evaluated or captured as code.
+                                   Oak cannot tell which parts of the argument always run.
+ --> a.R:3:17
+  |
+3 | f <- function() quote(y)
+  |                 ^^^^^^^^

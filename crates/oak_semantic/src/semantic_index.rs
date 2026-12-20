@@ -145,9 +145,20 @@ pub struct SemanticIndex {
     source_calls: SourceCallBindings,
     source_operations: SourceOperations,
 
+    // See `SemanticIndex::also_captured()`.
+    also_captured: Box<[TextRange]>,
+
+    // See `SemanticIndex::body_global_import_owner()`. Each import with the
+    // body that owns it, sorted by definition.
+    body_global_imports: Box<[(DefinitionId, ScopeId)]>,
+
     // See `SemanticIndex::static_reads()`.
     #[cfg(feature = "testing")]
     static_reads: Vec<(TextRange, Value)>,
+
+    // See `SemanticIndex::retained_exit_attaches()`.
+    #[cfg(feature = "testing")]
+    retained_exit_attaches: usize,
 }
 
 impl SemanticIndex {
@@ -220,9 +231,55 @@ impl SemanticIndex {
             independent_skips,
             source_calls,
             source_operations,
+            also_captured: Box::default(),
+            body_global_imports: Box::default(),
             #[cfg(feature = "testing")]
             static_reads: Vec::new(),
+            #[cfg(feature = "testing")]
+            retained_exit_attaches: 0,
         }
+    }
+
+    pub(crate) fn with_also_captured(mut self, mut ranges: Vec<TextRange>) -> Self {
+        ranges.sort_unstable_by_key(|range| (range.start(), range.end()));
+        ranges.dedup();
+        self.also_captured = ranges.into();
+        self
+    }
+
+    pub(crate) fn with_body_global_imports(
+        mut self,
+        mut imports: Vec<(DefinitionId, ScopeId)>,
+    ) -> Self {
+        imports.sort_unstable();
+        self.body_global_imports = imports.into();
+        self
+    }
+
+    /// For a file-scope definition, return the function body whose global
+    /// view owns the import, if any. The file scope stores these definitions
+    /// for enclosing snapshots, but they don't bind names in the file's flow.
+    fn body_global_import_owner(&self, def_id: DefinitionId) -> Option<ScopeId> {
+        let position = self
+            .body_global_imports
+            .binary_search_by_key(&def_id, |(import, _)| *import)
+            .ok()?;
+        Some(self.body_global_imports[position].1)
+    }
+
+    /// Arguments, in source order, that one evaluation of a call in a known
+    /// helper captures whole and another evaluates. The index analyzes each
+    /// as evaluated on a possible path, but R may also return its syntax as
+    /// code.
+    pub fn also_captured(&self) -> &[TextRange] {
+        &self.also_captured
+    }
+
+    /// Whether `range` overlaps an argument in [`Self::also_captured()`].
+    pub fn overlaps_also_captured(&self, range: TextRange) -> bool {
+        self.also_captured
+            .iter()
+            .any(|captured| captured.intersect(range).is_some())
     }
 
     /// Only assignment proofs independent of imports can be reused at a
@@ -239,6 +296,19 @@ impl SemanticIndex {
             })
             .reduce(CalleeKind::join)
             .unwrap_or_default()
+    }
+
+    #[cfg(feature = "testing")]
+    pub(crate) fn with_retained_exit_attaches(mut self, count: usize) -> Self {
+        self.retained_exit_attaches = count;
+        self
+    }
+
+    /// The attach occurrences that helper evaluations kept for replay, summed
+    /// over the evaluations whose effects the walk replays.
+    #[cfg(feature = "testing")]
+    pub fn retained_exit_attaches(&self) -> usize {
+        self.retained_exit_attaches
     }
 
     #[cfg(feature = "testing")]
@@ -306,28 +376,64 @@ impl SemanticIndex {
     /// written, since the assignment binds in an ancestor. The file scope has
     /// no ancestor, so there the marker is the binding, unless a locked package
     /// binding prevents the assignment.
+    ///
+    /// Also leaves out the file scope's imports from global `source()` calls
+    /// in function bodies (see `body_global_import_owner()`), which
+    /// [`Self::visible_bindings()`] lists for scopes inside those bodies.
     pub fn scope_bindings(
         &self,
         scope_id: ScopeId,
     ) -> impl Iterator<Item = (DefinitionId, &Definition)> + '_ {
+        self.bindings_seen_from(scope_id, None)
+    }
+
+    /// Like [`Self::scope_bindings()`], in definition order. For file scope,
+    /// also include global imports from each function body that contains
+    /// `from`, including `from` itself if it is a function body.
+    ///
+    /// This filters by scope, not position. An import is listed throughout
+    /// its body, even before the `source()` call, but never outside it.
+    pub fn visible_bindings(
+        &self,
+        scope_id: ScopeId,
+        from: ScopeId,
+    ) -> impl Iterator<Item = (DefinitionId, &Definition)> + '_ {
+        self.bindings_seen_from(scope_id, Some(from))
+    }
+
+    fn bindings_seen_from(
+        &self,
+        scope_id: ScopeId,
+        from: Option<ScopeId>,
+    ) -> impl Iterator<Item = (DefinitionId, &Definition)> + '_ {
         let symbols = &self.symbol_tables[scope_id];
         let nested = self.scopes[scope_id].parent.is_some();
+        let encloses_from = move |body: ScopeId| {
+            from.is_some_and(|from| self.ancestor_scope_ids(from).any(|scope| scope == body))
+        };
 
-        self.definitions[scope_id].iter().filter(move |(_, def)| {
-            if !symbols
-                .symbol(def.symbol)
-                .flags()
-                .contains(SymbolFlags::IS_BOUND)
-            {
-                return false;
-            }
-            // A marker sits in the scope's own code, while a binding received
-            // from a nested `<<-` sits in a nested scope.
-            let is_marker = nested &&
-                matches!(def.kind, DefinitionKind::SuperAssignment(_)) &&
-                self.scope_at(def.range.start()).0 == scope_id;
-            !is_marker
-        })
+        self.definitions[scope_id]
+            .iter()
+            .filter(move |(def_id, def)| {
+                if !nested {
+                    if let Some(owner) = self.body_global_import_owner(*def_id) {
+                        return encloses_from(owner);
+                    }
+                }
+                if !symbols
+                    .symbol(def.symbol)
+                    .flags()
+                    .contains(SymbolFlags::IS_BOUND)
+                {
+                    return false;
+                }
+                // A marker sits in the scope's own code, while a binding received
+                // from a nested `<<-` sits in a nested scope.
+                let is_marker = nested &&
+                    matches!(def.kind, DefinitionKind::SuperAssignment(_)) &&
+                    self.scope_at(def.range.start()).0 == scope_id;
+                !is_marker
+            })
     }
 
     pub fn uses(&self, scope: ScopeId) -> &Arc<IndexVec<UseId, Use>> {
@@ -1763,6 +1869,8 @@ pub struct CalleeDependency {
     pub(crate) usage: CalleeUsage,
     pub(crate) site: CalleeSite,
     pub(crate) continuation: CalleeContinuation,
+    /// See [`CalleeDependency::evaluated_at()`].
+    pub(crate) evaluated_at: Option<TextRange>,
 }
 
 /// The exact lookup occurrence. A scan-only head selects the enclosing
@@ -1788,7 +1896,7 @@ impl CalleeContinuation {
 }
 
 /// Which part of the callee's handlers the indexing decision used.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CalleeUsage {
     /// The call's own effects, for an attach or source call, or for a
     /// `return()` that transfers control out of a function or evaluated
@@ -1825,6 +1933,21 @@ impl CalleeDependency {
 
     pub fn usage(&self) -> CalleeUsage {
         self.usage
+    }
+
+    /// The helper call that consumed a lookup in its body. For example,
+    /// in `f <- function() source(p); f()`, the lookup site is inside
+    /// `source(p)` but the evaluation point is `f()`.
+    ///
+    /// Compare sourcing contexts, file bindings and attaches at the helper
+    /// call. Oak records a body lookup here only if the call's attaches
+    /// still apply. The continuation describes which paths remain open
+    /// after searching the helper's frame and the bindings at the call.
+    ///
+    /// `None` for a lookup consumed where it is written, including the
+    /// separate lookup made by the body's own scan.
+    pub fn evaluated_at(&self) -> Option<TextRange> {
+        self.evaluated_at
     }
 }
 
@@ -1965,6 +2088,11 @@ pub enum AmbiguityReason {
         package: String,
         attach_range: TextRange,
     },
+    /// Known evaluations of the helper whose body contains the call
+    /// disagree about an argument: one captures it as code, whole or with
+    /// holes, and another evaluates it. The call itself is the evidence,
+    /// so there is no competing site.
+    ConflictingArgumentTreatment,
 }
 
 // --- Iterators ---

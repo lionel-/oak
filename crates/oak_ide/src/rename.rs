@@ -63,10 +63,24 @@ pub fn rename(
 
     let new_name = RName::parse(new_name)?;
 
+    let name = variable.name;
     let sites = rename_sites(db, file, variable)?;
     if sites.is_empty() {
         return Err(anyhow!(
             "Can't rename: symbol has no binding in the workspace."
+        ));
+    }
+
+    // Check every linked site, not just the cursor. Renaming a binding
+    // outside a captured argument can still change the code R captures.
+    if let Some(site) = sites
+        .iter()
+        .find(|site| site.file.overlaps_also_captured(db, site.range))
+    {
+        let location = site_location(db, site.file, Some(site.range));
+        return Err(anyhow!(
+            "Can't rename: `{name}` at {location} may be captured as code rather than evaluated, so renaming it would change the captured expression.",
+            name = name.text(db)
         ));
     }
 
@@ -191,10 +205,13 @@ pub(crate) fn ensure_editable_use(
     Ok(())
 }
 
+fn write_location(db: &dyn Db, write: Definition) -> String {
+    site_location(db, write.file(db), write.name_range(db))
+}
+
 /// One-based line and column. The column counts UTF-16 code units, as
 /// in editor positions, rather than bytes in the file.
-fn write_location(db: &dyn Db, write: Definition) -> String {
-    let file = write.file(db);
+fn site_location(db: &dyn Db, file: File, range: Option<TextRange>) -> String {
     let path = file.path(db);
     let relative = file
         .root(db)
@@ -204,7 +221,7 @@ fn write_location(db: &dyn Db, write: Definition) -> String {
         .map(|path| path.as_str().replace('\\', "/"))
         .or_else(|| path.file_name().map(|name| name.to_string()))
         .unwrap_or_else(|| path.to_string());
-    let Some(range) = write.name_range(db) else {
+    let Some(range) = range else {
         return path;
     };
     let Some(position) = file.line_index(db).line_col(range.start()) else {

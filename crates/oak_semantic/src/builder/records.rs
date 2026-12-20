@@ -11,7 +11,7 @@ use smallvec::SmallVec;
 
 use super::scan::BindingSites;
 use super::scan::BodyScan;
-use super::scan::CallResolution;
+use super::scan::CallRecord;
 use crate::effects::CalleeImport;
 use crate::effects::FrameReads;
 use crate::semantic_index::AmbiguityReason;
@@ -43,8 +43,8 @@ use crate::value::Value;
 #[derive(Default)]
 pub(super) struct SiteRecords {
     /// Per-call facts resolved by the scan in flow order, keyed by the call's
-    /// range. See `CallResolution`.
-    pub(super) call_resolutions: FxHashMap<TextRange, CallResolution>,
+    /// range. See `CallRecord`.
+    pub(super) call_records: FxHashMap<TextRange, CallRecord>,
     /// The definition-site seed of each lazy body, consumed by its scan.
     pub(super) body_scans: FxHashMap<TextRange, BodyScan>,
     /// In `local(function() x)` the eager argument and the lazy literal have
@@ -86,6 +86,9 @@ pub(super) struct SiteRecords {
     /// See `SemanticIndex::static_reads()` for ordering and duplicate reads.
     #[cfg(feature = "testing")]
     pub(super) static_reads: Vec<(TextRange, Value)>,
+    /// See `SemanticIndex::retained_exit_attaches()`.
+    #[cfg(feature = "testing")]
+    pub(super) retained_exit_attaches: usize,
 }
 
 impl SiteRecords {
@@ -101,42 +104,53 @@ impl SiteRecords {
     }
 
     /// Point the `Value` dependencies recorded at `call` to the head's use,
-    /// then add the `Effects` and `Lookups` dependencies that the call's
-    /// resolution relied on.
+    /// then add the `Effects` and `Lookups` dependencies that the decisions in
+    /// the call's record rely on.
     ///
-    /// Link before looking up the resolution: a consulted call such as the
-    /// `c("a.R")` in `source(c("a.R"))` usually has no `CallResolution`.
+    /// Link before looking up the record: a consulted call such as the
+    /// `c("a.R")` in `source(c("a.R"))` usually has no `CallRecord`.
     pub(super) fn link_call_head(&mut self, call: TextRange, name: &str, head: ScopedUseId) {
         self.dependencies.link_values(call, head);
-        let Some(resolution) = self.call_resolutions.get(&call) else {
+        let Some(record) = self.call_records.get(&call) else {
             return;
         };
-        // If a sourcing file masks `return()` with an ordinary function,
-        // code the scan treated as unreachable may run.
-        if resolution.attach.is_some() ||
-            !resolution.source.is_empty() ||
-            resolution.transfers_control
-        {
+        if record.consumes_effects() {
             self.dependencies.push(CalleeDependency {
                 name: name.to_string(),
                 site: CalleeSite::Indexed(head),
-                continuation: resolution.continuation,
+                continuation: record.continuation,
                 range: call,
                 usage: CalleeUsage::Effects,
                 frame_reads: FrameReads::default(),
+                evaluated_at: None,
             });
         }
         // The lookups recorded at the arguments rely on the callee's
         // declaration, which a sourcing context can shadow.
-        if !resolution.lookups.is_empty() {
+        if !record.lookups.is_empty() {
             self.dependencies.push(CalleeDependency {
                 name: name.to_string(),
                 site: CalleeSite::Indexed(head),
-                continuation: resolution.continuation,
+                continuation: record.continuation,
                 range: call,
                 usage: CalleeUsage::Lookups,
-                frame_reads: resolution.frame_reads.clone(),
+                frame_reads: record.frame_reads.clone(),
+                evaluated_at: None,
             });
+        }
+    }
+
+    /// Don't allocate `Value` slots for lookups evaluated at a helper call
+    /// (see [`CalleeDependency::evaluated_at()`]). The walk would link them
+    /// to heads indexed by the body's own scan, which may have selected
+    /// different callees.
+    pub(super) fn record_evaluated_dependencies(
+        &mut self,
+        dependencies: impl IntoIterator<Item = CalleeDependency>,
+    ) {
+        for dependency in dependencies {
+            stdext::soft_assert!(dependency.evaluated_at.is_some());
+            self.dependencies.push(dependency);
         }
     }
 
@@ -198,6 +212,7 @@ impl CalleeDependencies {
                 kind: import.kind,
             },
             continuation: import.continuation,
+            evaluated_at: None,
         });
         true
     }
@@ -264,6 +279,7 @@ mod tests {
             continuation,
             ambiguity: None,
             local_competitor: None,
+            sees_entry_attaches: false,
         }
     }
 
@@ -348,6 +364,7 @@ mod tests {
             usage: CalleeUsage::Effects,
             site: CalleeSite::Indexed(head_use(0)),
             continuation: open(),
+            evaluated_at: None,
         });
         assert!(dependencies.record_value_lookup(&import("paste", outer, open())));
         let sorted: Vec<_> = dependencies

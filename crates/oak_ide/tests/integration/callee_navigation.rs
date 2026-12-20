@@ -317,22 +317,30 @@ fn later_round_checks_the_linked_use_but_not_an_unrelated_call() {
     );
 }
 
+/// Without a call, the body's `source()` keeps the possible site without
+/// inferring a type. The known call `load()` adds a view where `f <- 1` is
+/// definite, so the bare call infers that definition once to skip it.
 #[test]
 fn untrusted_file_time_keeps_the_possible_site() {
-    let (mut db, executions) = counting_db();
-    let main = upsert(
-        &mut db,
-        "main.R",
-        "load <- function() source('h.R'); f <- 1; load()",
-    );
-    let child = upsert(&mut db, "h.R", "f(2)");
-    let write = at(&db, main, "f <-");
-    let call = at(&db, child, "f(2)");
-    check(&db, call, &[write], &[call, write], Ok(&[call, write]));
-    check(&db, write, &[write], &[write, call], Ok(&[write, call]));
-    assert_eq!(executions(&db, "infer_definition_types"), 0);
-    assert_eq!(executions(&db, "infer_scope_types"), 0);
-    head(&db, call, "Unknown");
+    for (call_text, inferences) in [("; load()", 1), ("", 0)] {
+        let (mut db, executions) = counting_db();
+        let main = upsert(
+            &mut db,
+            "main.R",
+            &format!("load <- function() source('h.R'); f <- 1{call_text}"),
+        );
+        let child = upsert(&mut db, "h.R", "f(2)");
+        let write = at(&db, main, "f <-");
+        let call = at(&db, child, "f(2)");
+        check(&db, call, &[write], &[call, write], Ok(&[call, write]));
+        check(&db, write, &[write], &[write, call], Ok(&[write, call]));
+        assert_eq!(
+            (call_text, executions(&db, "infer_definition_types")),
+            (call_text, inferences)
+        );
+        assert_eq!(executions(&db, "infer_scope_types"), 0);
+        head(&db, call, "Unknown");
+    }
 }
 
 #[test]

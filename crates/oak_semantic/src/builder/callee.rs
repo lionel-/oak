@@ -105,7 +105,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ) -> CalleeResolution {
         let mut local = self.scan.bound_so_far.lookup(sym, kind);
         if local.coverage.ends_path() {
-            return CalleeResolution::settled(CalleeOrigin::Local, self.resolve_local_effects(sym));
+            // Oak has no declaration for a local function. If the lookup finds
+            // one known literal, the call can still have effects, because
+            // `local_function` lets `evaluate_helper()` scan the literal's body
+            // at the call.
+            //
+            // TODO(nse, annotations): Resolve effects declare()'d on local functions.
+            let mut resolution = CalleeResolution::settled(CalleeOrigin::Local, None);
+            resolution.local_function = local
+                .function
+                .and_then(|function| self.literal_in_current_frame(function));
+            return resolution;
         }
 
         if self
@@ -127,6 +137,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         resolution.continuation = CalleeContinuation(local.coverage);
         resolution.skip_producers = local.producers;
         resolution.local_competitor = local.competitor;
+        resolution.sees_entry_attaches = self.sees_entry_attaches(&resolution);
         resolution.with_ordinary_rebinding(
             matches!(shadow, Some(EffectSite::Unconfirmed)) || self.has_ordinary_rebinding(sym),
         )
@@ -456,18 +467,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             )
     }
 
-    /// Local resolver for declared effects, mirroring the imports resolver's
-    /// `resolve_effects()` method on the cross-file side.
-    ///
-    /// TODO(nse, annotations): Resolve effects declare()'d on local functions.
-    ///
-    /// TODO(nse, inference): Infer effects from local function bodies. Calling
-    /// `g()` should apply the attach in `g <- function() library(shiny)`. Mutual
-    /// recursion needs a fixed point.
-    fn resolve_local_effects(&self, _name: &str) -> Option<Arc<Declaration>> {
-        None
-    }
-
     /// An enclosing scope can bind `name` after a lazy body is defined
     /// but before it runs. The scan checks for this shadow when the
     /// selected candidate has a declaration
@@ -513,6 +512,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
     /// Walk arena scopes outward from `start`, returning the first that binds
     /// `name` after a lazy boundary has been crossed.
+    ///
+    /// A global `source()` in a function body imports into the global frame,
+    /// not the body's own, but a function defined in the body can run after
+    /// it. So after the body's own bindings, check the names its global
+    /// imports bind (`body_globals`). They don't shadow anything for code
+    /// outside the body.
     fn lazy_shadow_in_arena(
         &self,
         name: &str,
@@ -525,6 +530,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         while let Some(s) = scope {
             if crossed_lazy {
                 if let Some(site) = self.scope_binding_site(s, name, kind) {
+                    return Some(site);
+                }
+                let global_import = self
+                    .scan
+                    .body_globals
+                    .get(&s)
+                    .and_then(|sites| sites.site(name, kind));
+                if let Some(site) = global_import {
                     return Some(site);
                 }
             }

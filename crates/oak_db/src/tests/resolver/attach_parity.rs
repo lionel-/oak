@@ -419,10 +419,12 @@ fn test_conditional_attach_parity() {
             [none; 3],
             &[Branch("mask")],
         ),
+        // `f()` precedes the attach and sources `a.R`. The body's own scan
+        // also considers later calls where `mask` could supply `c()`.
         row(
             "c",
             "f <- function() source(c('a.R')); f(); if (k) library(mask)",
-            [none; 3],
+            [source_a; 3],
             &[Branch("mask")],
         ),
         row(
@@ -703,18 +705,20 @@ fn test_conditional_attach_parity() {
             Full("shiny"),
         ])
         .followed_by(later),
+        // The branch ends inside the helper, not at an offset in the
+        // caller, so the attach of `mask` has unknown coverage at `g()`.
         row(
             "reactive",
             &format!("g <- function() {{ {repeat} }}; g()"),
             [bound_y; 3],
-            &[Branch("mask"), Full("mask"), Full("shiny")],
+            &[Branch("mask"), Unknown("mask"), Full("mask"), Full("shiny")],
         )
         .followed_by(later),
         row(
             "reactive",
             &format!("g <- function() {{ {repeat} }}; g()"),
             [bound_y; 3],
-            &[Branch("mask"), Full("mask"), Full("shiny")],
+            &[Branch("mask"), Unknown("mask"), Full("mask"), Full("shiny")],
         )
         .followed_by("; outer(); library(mask); library(shiny)"),
         row(
@@ -1094,24 +1098,37 @@ fn test_conditional_attach_parity() {
             [expected; 3],
             &[Branch("mask")],
         ));
+        // At `f()` the conditional attach hasn't run, so the call gets
+        // the same answer as the definition without the attach.
         rows.push(row(
             "local, c",
             &format!("{definition}; f(); if (k) library(mask)"),
-            [expected; 3],
+            [unmasked; 3],
             &[Branch("mask")],
         ));
         rows.push(row("local, c", &definition, [unmasked; 3], &[]));
     }
-    for call in ["", "f(); "] {
-        for body in [
+    // The branch ends inside the helper, so the attach of `mask` has
+    // unknown coverage at `f()`. The following code gets the same answers
+    // as if the conditional attach were written before it.
+    for (call, attaches, answers) in [
+        ("", &[Branch("mask")][..], [source_a, source_a]),
+        ("f(); ", &[Branch("mask"), Unknown("mask")][..], [
+            local, none,
+        ]),
+    ] {
+        for (body, expected) in [
             "local({ x <- 1 }); source(c('a.R'))",
             "g <- function() { local({ x <- 1 }); source(c('a.R')) }",
-        ] {
+        ]
+        .into_iter()
+        .zip(answers)
+        {
             rows.push(row(
                 "local, c",
                 &format!("f <- function() {{ if (k) library(mask) }}; {call}{body}"),
-                [source_a; 3],
-                &[Branch("mask")],
+                [expected; 3],
+                attaches,
             ));
         }
     }
@@ -1289,6 +1306,8 @@ fn test_conditional_attach_parity() {
             &[Full("shiny"), Full("mask")],
         ),
         // Both arms attach mask before the body's attaches, so shiny wins.
+        // The body's attaches are recorded where they are written and again
+        // at the call.
         row(
             "reactive",
             "run <- function() { library(shiny); library(mask); reactive(x <- 1, y <- 2); x; y }; \
@@ -1297,7 +1316,14 @@ fn test_conditional_attach_parity() {
                 reads: &[("x", Unbound), ("y", Bound)],
                 ..none
             }; 3],
-            &[Full("shiny"), Full("mask"), Branch("mask"), Full("mask")],
+            &[
+                Full("shiny"),
+                Full("mask"),
+                Branch("mask"),
+                Full("mask"),
+                Full("shiny"),
+                Full("mask"),
+            ],
         ),
         // When k is true, the later attach of mask does not move it, so
         // shiny wins.
@@ -1314,7 +1340,13 @@ fn test_conditional_attach_parity() {
             "run <- function() { library(shiny); library(mask); reactive(x <- 1, y <- 2); x; y }; \
                 if (k) library(mask); run()",
             [possible_x_bound_y; 3],
-            &[Full("shiny"), Full("mask"), Branch("mask")],
+            &[
+                Full("shiny"),
+                Full("mask"),
+                Branch("mask"),
+                Full("shiny"),
+                Full("mask"),
+            ],
         ),
         // With flag true, the call may attach shiny above mask.
         row(

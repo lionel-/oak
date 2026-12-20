@@ -67,12 +67,26 @@ impl ChosenChains {
 }
 
 /// The attaches reaching a `source()` operation. Until the walk assigns a
-/// rank, the scan keeps this input with the call's resolution.
+/// rank, the scan keeps this input in the call's `CallRecord`.
 #[derive(Default)]
 pub(super) struct OperationInput {
     /// The last entry of the chosen order, in [`ChosenChains`].
     pub(super) selected: Option<u32>,
     pub(super) possible: Option<PossibleAttaches>,
+}
+
+/// The end of a chosen order: its length and its last link. A later
+/// order extends it if it has the same entry at that position, since a
+/// link identifies its whole chain.
+pub(super) struct ChainEnd {
+    pub(super) len: usize,
+    node: Option<u32>,
+}
+
+/// See [`FlowAttaches::changed_since()`].
+pub(super) struct AttachViewChange {
+    pub(super) chosen: bool,
+    pub(super) possible: bool,
 }
 
 /// A child can append packages but cannot change the parent's prefix.
@@ -153,6 +167,21 @@ impl FlowAttaches {
         self.packages.len()
     }
 
+    pub(super) fn chain_end(&self) -> ChainEnd {
+        ChainEnd {
+            len: self.len(),
+            node: self.chosen.last().map(|chosen| chosen.node),
+        }
+    }
+
+    /// Whether this chosen order starts with the order that ended at `end`.
+    pub(super) fn extends(&self, end: &ChainEnd) -> bool {
+        match end.len.checked_sub(1) {
+            None => true,
+            Some(last) => self.chosen.get(last).map(|chosen| chosen.node) == end.node,
+        }
+    }
+
     pub(super) fn push(&mut self, site: AttachSite, chains: &mut ChosenChains) {
         let parent = self.chosen.last().map(|chosen| chosen.node);
         self.chosen.push(Chosen {
@@ -220,6 +249,22 @@ impl FlowAttaches {
         OperationInput {
             selected: self.chosen.last().map(|chosen| chosen.node),
             possible: self.possible(),
+        }
+    }
+
+    /// Compare with `entry` from earlier in the same flow. The last node
+    /// identifies the whole chosen chain. Compare nonempty possible sets
+    /// by allocation, so replacing a set counts as a change even if the
+    /// sites are identical.
+    pub(super) fn changed_since(&self, entry: &OperationInput) -> AttachViewChange {
+        let possible = match (&entry.possible, self.possible()) {
+            (None, None) => false,
+            (Some(entry), Some(current)) => !Arc::ptr_eq(entry, &current),
+            _ => true,
+        };
+        AttachViewChange {
+            chosen: entry.selected != self.chosen.last().map(|chosen| chosen.node),
+            possible,
         }
     }
 

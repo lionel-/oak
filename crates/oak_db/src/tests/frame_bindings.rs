@@ -192,6 +192,18 @@ const FILES: &[(&str, &str)] = &[
         "w/mid_delayed_env.R",
         "delayedAssign(\"x\", p <- \"other.R\", eval.env = e)\nx\n",
     ),
+    (
+        "w/mid_eval_env_later.R",
+        "eval(quote(p <- \"other.R\"), e)\np <- \"inner.R\"\n",
+    ),
+    (
+        "w/mid_eval_unknown.R",
+        "eval(quote(assign(nm, \"other.R\")), e)\np <- \"inner.R\"\n",
+    ),
+    ("w/fwd_global.R", "source(\"mid_global.R\")\n"),
+    ("w/fwd_env.R", "source(\"mid_env.R\")\n"),
+    ("w/fwd_global_env.R", "source(\"mid_global_env.R\")\n"),
+    ("w/fwd_eval_unknown.R", "source(\"mid_eval_unknown.R\")\n"),
     ("w/inner.R", "inner <- 1\n"),
     ("w/fwd_block_global.R", "source(\"fwd_block.R\")\n"),
     ("w/fwd_block_global_block.R", "local(source(\"fwd_block.R\"))\n"),
@@ -621,6 +633,83 @@ fn test_global_source_reaches_a_private_binding_only_through_an_unplaced_write()
             _ => &[mid],
         };
         assert_eq!(sourced_paths(&main), expected, "{mid}");
+    }
+}
+
+// The same programs where the private `p` belongs to a function body
+// instead of a block, so a global `source()` there writes the body's global
+// view. As in a block, only a write that `mid` can't place reaches the
+// body's `p`. The source is direct, nested in a `local()` block it can
+// escape, or in a helper defined and called in the body, and forwarded
+// through a second global `source()` in `fwd`. Each block form at file
+// scope must load the same files as the function forms.
+//
+// - `mid_global.R` writes `p` only globally, and `mid_global_env.R` also
+//   through `e`.
+// - `mid_eval_env_later.R` writes `p` through `e`, then binds it globally.
+//   The later binding doesn't undo the unplaced write.
+// - `mid_eval_unknown.R` writes an unknown name through `e`, then binds `p`
+//   globally. The unknown target leaves the body's `p` alone.
+#[test]
+fn test_global_source_in_a_body_reaches_its_binding_only_through_an_unplaced_write() {
+    #[rustfmt::skip]
+    let rows = [
+        // (sourced file, unplaced writes to `p`, R loads at the body's `source(p)`)
+        ("mid_global.R",          false, "private.R"),
+        ("fwd_global.R",          false, "private.R"),
+        ("closure_super.R",       false, "private.R"),
+        ("leaf.R",                false, "private.R"),
+        ("mid_env.R",             true,  "other.R"),
+        ("fwd_env.R",             true,  "other.R"),
+        ("mid_env_nm_later.R",    true,  "other.R"),
+        ("mid_global_env.R",      true,  "other.R"),
+        ("fwd_global_env.R",      true,  "other.R"),
+        ("mid_eval_env.R",        true,  "other.R"),
+        ("mid_eval_env_later.R",  true,  "other.R"),
+        ("mid_eval_unknown.R",    false, "private.R"),
+        ("fwd_eval_unknown.R",    false, "private.R"),
+    ];
+    let mut mismatches = Vec::new();
+    for (sourced, unplaced, loaded) in rows {
+        let path = format!("w/{sourced}");
+        assert_eq!(
+            write_kinds(&path, "p").contains(WriteKinds::UNPLACED),
+            unplaced,
+            "{sourced}"
+        );
+        let prelude = "p <- \"private.R\"; e <<- environment()";
+        let call = format!("source(\"{sourced}\")");
+        for main in [
+            format!("local({{ {prelude}; {call}; source(p) }})"),
+            format!("local({{ {prelude}; local({call}); source(p) }})"),
+            format!("local({{ {prelude}; f <- function() {call}; f(); source(p) }})"),
+            format!("run <- function() {{ {prelude}; {call}; source(p) }}"),
+            format!("run <- function() {{ {prelude}; local({call}); source(p) }}"),
+            format!("run <- function() {{ {prelude}; f <- function() {call}; f(); source(p) }}"),
+            format!(
+                "run <- function() {{ {prelude}; local({{ f <- function() {call}; f() }}); \
+                 source(p) }}"
+            ),
+        ] {
+            let paths = sourced_paths(&main);
+            if paths.iter().any(|path| path == "private.R") != (loaded == "private.R") {
+                mismatches.push((main, paths));
+            }
+        }
+    }
+    assert_eq!(mismatches, Vec::<(String, Vec<String>)>::new());
+}
+
+// The unknown name makes the report of unplaced writes incomplete, also
+// when forwarded.
+#[test]
+fn test_unknown_eval_reports_incomplete_unplaced_writes() {
+    for path in ["w/mid_eval_unknown.R", "w/fwd_eval_unknown.R"] {
+        let mut db = TestDb::new();
+        let files = setup_files(&mut db, "");
+        let index = FILES.iter().position(|(file, _)| *file == path).unwrap();
+        let writes = files[index].export_writes(&db);
+        assert!(writes.incomplete().contains(WriteKinds::UNPLACED), "{path}");
     }
 }
 

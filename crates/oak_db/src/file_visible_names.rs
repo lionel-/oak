@@ -142,7 +142,7 @@ impl File {
             if scope_id == file_scope {
                 break;
             }
-            names.add_scope(self, index, scope_id, bindings_of(scope_id));
+            names.add_scope(self, index, scope_id, cursor_scope, bindings_of(scope_id));
         }
 
         let (layers, own_position) = self.imports_and_own_position_at(db, offset);
@@ -150,7 +150,13 @@ impl File {
         for layer in environments {
             names.add_layer(self, layer);
         }
-        names.add_scope(self, index, file_scope, bindings_of(file_scope));
+        names.add_scope(
+            self,
+            index,
+            file_scope,
+            cursor_scope,
+            bindings_of(file_scope),
+        );
         for layer in rest {
             names.add_layer(self, layer);
         }
@@ -189,6 +195,7 @@ impl<'db> VisibleNamesBuilder<'db> {
         file: File,
         index: &SemanticIndex,
         scope_id: ScopeId,
+        cursor_scope: ScopeId,
         bindings: ScopeBindings,
     ) {
         let symbols = index.symbols(scope_id);
@@ -198,7 +205,7 @@ impl<'db> VisibleNamesBuilder<'db> {
         // have run at the cursor and later ones.
         let mut names: Vec<ScopeName<'_, 'db>> = Vec::new();
         let mut positions: FxHashMap<&str, usize> = FxHashMap::default();
-        for (def_id, def) in index.scope_bindings(scope_id) {
+        for (def_id, def) in index.visible_bindings(scope_id, cursor_scope) {
             // List the binding at its non-replacement definitions in this or
             // an enclosing scope, rather than at each replacement write.
             if matches!(def.kind(), DefinitionKind::Replacement { .. }) {

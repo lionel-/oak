@@ -331,6 +331,14 @@ pub struct CalleeResolution {
     /// that vetoes this name, or a file-wide `<<-` target. Each adds an
     /// ordinary candidate without a diagnostic site.
     ordinary_rebinding: bool,
+    /// The range of the function literal a local lookup selects, when the
+    /// lookup establishes that one literal (see `LocalLookup::function`)
+    /// and the scan is in the literal's defining frame.
+    pub(crate) local_function: Option<TextRange>,
+    /// Whether the attaches at the helper call can stand in for those at
+    /// this import lookup in the body. `false` outside a helper evaluation
+    /// or when lookup doesn't reach imports.
+    pub(crate) sees_entry_attaches: bool,
 }
 
 /// A possible binding or attach can affect lookup even when it cannot supply
@@ -411,6 +419,57 @@ impl<'a> CalleeCandidate<'a> {
     }
 }
 
+/// A callee selected while evaluating a helper. The body's own scan uses
+/// it for argument matching and argument lookups without replacing the
+/// written lookup's origin, uncertainty or dependencies.
+#[derive(Debug, Clone)]
+pub(crate) enum ObservedCallee {
+    /// As in [`CalleeCandidate::Named`], retain a declaration only if it
+    /// supplies a handler or adds argument lookups. With `None` or a
+    /// lookup-only declaration, arguments are ordinary expressions, even
+    /// if the lookup-only declaration rejects the call.
+    Named(Option<Arc<Declaration>>),
+    /// A function whose declaration the evaluation could not establish,
+    /// such as a possible writer. It may capture any argument.
+    Unconfirmed,
+    /// A call such as `quote(y)` in `eval(quote(y))`, whose argument
+    /// `block` the enclosing `eval()` ran in the caller's frame instead of
+    /// receiving it as syntax. The evaluation resolved the call's head only
+    /// to find the returned argument, and the choice adds no further head
+    /// or argument lookups.
+    EvaluatedBlock { block: TextRange },
+}
+
+impl ObservedCallee {
+    pub(crate) fn is_same_choice(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Unconfirmed, Self::Unconfirmed) => true,
+            (Self::Named(None), Self::Named(None)) => true,
+            (Self::Named(Some(left)), Self::Named(Some(right))) => {
+                Arc::ptr_eq(left, right) || left == right
+            },
+            (Self::EvaluatedBlock { block: left }, Self::EvaluatedBlock { block: right }) => {
+                left == right
+            },
+            _ => false,
+        }
+    }
+
+    /// The declaration whose lookups this choice adds at the arguments.
+    pub(crate) fn declaration(&self) -> Option<&Declaration> {
+        match self {
+            Self::Named(declaration) => declaration.as_deref(),
+            Self::Unconfirmed | Self::EvaluatedBlock { .. } => None,
+        }
+    }
+
+    /// The handler that decides how this choice treats the arguments.
+    pub(crate) fn handler(&self) -> Option<&Declaration> {
+        self.declaration()
+            .filter(|declaration| declaration.is_semantic())
+    }
+}
+
 impl CalleeResolution {
     pub(crate) fn new(
         origin: CalleeOrigin,
@@ -426,6 +485,8 @@ impl CalleeResolution {
             uncertainty,
             lazy_shadow: None,
             ordinary_rebinding: false,
+            local_function: None,
+            sees_entry_attaches: false,
         }
     }
 
@@ -479,6 +540,66 @@ impl CalleeResolution {
                 self.ordinary_rebinding
                     .then_some(CalleeCandidate::Rebinding),
             )
+    }
+
+    /// The candidate this lookup selects ([`Self::selected()`]), owned so
+    /// that it outlives the lookup. A rebinding has ordinary arguments, as
+    /// a function without a declaration does. A named candidate keeps the
+    /// declaration the package gate admits ([`shapes_lookup()`]).
+    pub(crate) fn observed_callee(&self) -> ObservedCallee {
+        match self.selected() {
+            CalleeCandidate::Unconfirmed => ObservedCallee::Unconfirmed,
+            CalleeCandidate::Rebinding => ObservedCallee::Named(None),
+            CalleeCandidate::Named(_) => ObservedCallee::Named(
+                self.effects
+                    .candidate_arc()
+                    .filter(|declaration| shapes_lookup(declaration))
+                    .map(Arc::clone),
+            ),
+        }
+    }
+
+    /// The dropped attaches that explain this lookup's dispute and were
+    /// written within `range`.
+    pub(crate) fn attach_witnesses_within(
+        &self,
+        range: TextRange,
+    ) -> impl Iterator<Item = &DroppedAttach> {
+        self.uncertainty
+            .iter()
+            .flat_map(|uncertainty| {
+                uncertainty
+                    .witnesses
+                    .flow
+                    .iter()
+                    .chain(&uncertainty.witnesses.file)
+            })
+            .filter(move |attach| range.contains_range(attach.attach_range))
+    }
+
+    /// Let `attach` explain this lookup's attach dispute when the attach
+    /// supplies one of the alternatives the dispute keeps. An explanation
+    /// neither creates a dispute nor settles one.
+    pub(crate) fn explain_attach_dispute(&mut self, attach: &DroppedAttach) {
+        let Some(uncertainty) = &mut self.uncertainty else {
+            return;
+        };
+        let Some(supplied) = &attach.declaration else {
+            return;
+        };
+        let keeps_supplier = uncertainty.suppliers.iter().any(|supplier| {
+            supplier
+                .as_ref()
+                .is_some_and(|supplier| Arc::ptr_eq(supplier, supplied) || supplier == supplied)
+        });
+        let witnesses = &uncertainty.witnesses;
+        let known =
+            witnesses.flow.iter().chain(&witnesses.file).any(|seen| {
+                seen.attach_range == attach.attach_range && seen.package == attach.package
+            });
+        if keeps_supplier && !known {
+            uncertainty.witnesses.flow.push(attach.clone());
+        }
     }
 
     fn selected(&self) -> CalleeCandidate<'_> {
@@ -902,6 +1023,29 @@ mod tests {
                 },
                 &[named, candidate],
             );
+        }
+    }
+
+    #[test]
+    fn a_dispute_over_the_same_declaration_is_the_same_choice() {
+        // `observe_call()` keeps each distinct callee once, so an
+        // evaluation that finds the same declaration disputed rather than
+        // settled must not add a second one.
+        for (package, name) in [("base", "source"), ("base", "lapply")] {
+            let Some(declaration) = bundled_declarations().lookup(package, name) else {
+                panic!("Missing {name}")
+            };
+            let settled =
+                CalleeResolution::settled(CalleeOrigin::Import, Some(Arc::clone(&declaration)))
+                    .observed_callee();
+            let disputed = CalleeResolution::new(
+                CalleeOrigin::Import,
+                ImportedEffects::Disputed(Arc::clone(&declaration)),
+                None,
+            )
+            .observed_callee();
+            assert!(settled.is_same_choice(&disputed));
+            assert!(disputed.is_same_choice(&settled));
         }
     }
 }

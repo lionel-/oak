@@ -10,6 +10,7 @@ use salsa::Setter;
 use stdext::SortedVec;
 
 use crate::test_path::file_path;
+use crate::testing::install_library;
 use crate::tests::file_imports::install_packages;
 use crate::tests::test_db::make_package;
 use crate::tests::test_db::workspace_root;
@@ -793,7 +794,7 @@ fn test_source_reports_through_a_chain_of_sourced_files() {
 }
 
 #[test]
-fn test_global_source_from_a_function_keeps_the_local_value_unknown() {
+fn test_global_source_from_a_function_keeps_the_local_value() {
     // R sources `a.R`: `set.R` runs in the global environment and leaves the
     // function's `p` alone. With `local = TRUE`, it overwrites that `p`.
     let mut db = TestDb::new();
@@ -808,7 +809,7 @@ fn test_global_source_from_a_function_keeps_the_local_value_unknown() {
             "f <- function() {\n  p <- \"a.R\"\n  source(\"set.R\", local = TRUE)\n  source(p)\n}\n",
         ),
     ]);
-    assert_eq!(sourced_paths(&db, files[1]), ["set.R"]);
+    assert_eq!(sourced_paths(&db, files[1]), ["set.R", "a.R"]);
     assert_eq!(sourced_paths(&db, files[2]), ["set.R", "b.R"]);
 }
 
@@ -1030,6 +1031,196 @@ fn test_return_in_local_keeps_its_exit_handler_possible() {
         "p <- 'old.R'; local({ on.exit(source('h1.R')) }); source(p)",
     ] {
         assert_return_flow(main, &["h1.R"], &["h1.R"], &["p <- 'old.R'"]);
+    }
+}
+
+/// An `on.exit()` hook in a same-frame `evalq()` runs on both early return
+/// and fallthrough. Reads inside the body precede the hook. After the call,
+/// Oak withholds paths the hook may change rather than inferring `b.R`,
+/// because it scans the hook only at the end of the scan unit.
+///
+/// Check each body at file scope, in an uncalled function and in a called
+/// function. In the last case each resolved path appears both in the body
+/// and at the call.
+#[test]
+fn test_exit_hook_in_evalq_runs_when_the_evaluation_returns() {
+    let rows: &[(&str, &[&str])] = &[
+        (
+            "p <- 'a.R'; evalq({ on.exit(p <- 'b.R'); p <- 'c.R'; source(p) }); source(p)",
+            &["c.R"],
+        ),
+        (
+            "p <- 'a.R'; evalq({ on.exit(p <- 'b.R'); source(p) }); source(p)",
+            &["a.R"],
+        ),
+        (
+            "p <- 'a.R'; evalq({ on.exit(p <- 'b.R'); return(NULL) }); source(p)",
+            &[],
+        ),
+        (
+            "p <- 'a.R'; evalq({ on.exit(p <- 'b.R'); if (k) return(NULL); p <- 'c.R' }); source(p)",
+            &[],
+        ),
+        ("p <- 'a.R'; evalq(on.exit(p <- 'b.R')); source(p)", &[]),
+        (
+            "p <- 'a.R'; evalq({ if (k) on.exit(p <- 'b.R') }); source(p)",
+            &[],
+        ),
+        (
+            "p <- 'a.R'; eval(quote({ on.exit(p <- 'b.R') })); source(p)",
+            &[],
+        ),
+        // R reads `c.R`: the inner hook runs before `p <- 'c.R'`. The hook
+        // stays queued until the end of the scan unit, so the outer
+        // evaluation withholds its writes again, which loses the exact path.
+        (
+            "p <- 'a.R'; evalq({ evalq(on.exit(p <- 'b.R')); p <- 'c.R' }); source(p)",
+            &[],
+        ),
+        // A `break` or `next` leaves the body before the hook runs. The
+        // loop withholds the names its body may write, which include those
+        // of the hook.
+        (
+            "p <- 'a.R'; repeat evalq({ on.exit(p <- 'b.R'); break }); source(p)",
+            &[],
+        ),
+        (
+            "p <- 'a.R'; for (i in 1) evalq({ on.exit(p <- 'b.R'); next }); source(p)",
+            &[],
+        ),
+        (
+            "p <- 'a.R'; repeat evalq({ on.exit(q <- 'b.R'); break }); source(p)",
+            &["a.R"],
+        ),
+        // A later overwrite, a hook that writes another name, a hook in a
+        // fresh frame inside the body and a hook that is never registered
+        // leave the exact path.
+        (
+            "p <- 'a.R'; evalq({ on.exit(p <- 'b.R') }); p <- 'c.R'; source(p)",
+            &["c.R"],
+        ),
+        (
+            "p <- 'a.R'; evalq({ on.exit(q <- 'b.R') }); source(p)",
+            &["a.R"],
+        ),
+        (
+            "p <- 'a.R'; evalq(local({ on.exit(p <- 'b.R') })); source(p)",
+            &["a.R"],
+        ),
+        (
+            "p <- 'a.R'; evalq({ return(NULL); on.exit(p <- 'b.R') }); source(p)",
+            &["a.R"],
+        ),
+    ];
+    for (body, expected) in rows {
+        let called: Vec<&str> = expected.iter().chain(expected.iter()).copied().collect();
+        for (main, expected) in [
+            (body.to_string(), expected.to_vec()),
+            (format!("f <- function() {{ {body} }}"), expected.to_vec()),
+            (format!("f <- function() {{ {body} }}; f()"), called),
+        ] {
+            let mut db = TestDb::new();
+            let file = setup_with_candidates(&mut db, &[("w/c.R", ""), ("w/main.R", &main)])[1];
+            assert_eq!(
+                (main.as_str(), sourced_paths(&db, file)),
+                (
+                    main.as_str(),
+                    expected.iter().map(|path| path.to_string()).collect()
+                )
+            );
+        }
+    }
+}
+
+/// A hook that `f()` registers in an `evalq()` body writes `f`'s frame with
+/// `<-`, so the caller's `p` keeps its path after the call. A `<<-` in the
+/// hook may write the caller's `p`, so the path is withheld there.
+#[test]
+fn test_exit_hook_in_evalq_writes_the_frame_of_the_evaluation() {
+    for (main, expected) in [
+        (
+            "p <- 'a.R'; f <- function() { p <- 'x.R'; evalq({ on.exit(p <- 'b.R') }) }; f(); source(p)",
+            &["a.R"][..],
+        ),
+        (
+            "p <- 'a.R'; f <- function() evalq({ on.exit(p <- 'b.R') }); f(); source(p)",
+            &["a.R"],
+        ),
+        (
+            "p <- 'a.R'; f <- function() evalq({ on.exit(p <<- 'b.R') }); f(); source(p)",
+            &[],
+        ),
+    ] {
+        let mut db = TestDb::new();
+        let file = setup_with_candidates(&mut db, &[("w/main.R", main)])[0];
+        assert_eq!((main, sourced_paths(&db, file)), (
+            main,
+            expected.iter().map(|path| path.to_string()).collect()
+        ));
+    }
+}
+
+/// R runs the hook when `evalq()` returns, so `set.R` sets `p` to `b.R`
+/// before the last `source(p)`, and R sources `b.R`. The names a `source()`
+/// in a hook may write are unknown until the hook runs at the end of the
+/// scan unit, so Oak keeps `a.R`. It should at least withhold the path.
+#[test]
+#[ignore = "known gap: a `source()` in an exit hook of a same-frame evaluated body doesn't withhold the names its file writes"]
+fn test_sourcing_exit_hook_in_evalq_withholds_the_path() {
+    let body = "p <- 'a.R'; evalq({ on.exit(source('set.R', local = TRUE)) }); source(p)";
+    for main in [
+        body.to_string(),
+        format!("f <- function() {{ {body} }}"),
+        format!("f <- function() {{ {body} }}; f()"),
+    ] {
+        let mut db = TestDb::new();
+        let file =
+            setup_with_candidates(&mut db, &[("w/set.R", "p <- 'b.R'\n"), ("w/main.R", &main)])[1];
+        assert_eq!(
+            (main.as_str(), sourced_paths(&db, file)),
+            (main.as_str(), vec![String::from("set.R")])
+        );
+    }
+}
+
+/// When the body runs, R executes the hook on return from `evalq()` and
+/// sources `b.R` in both cases:
+///
+/// - `assign(nm, 'b.R')` writes `p` through a local that names it. The
+///   names withheld at the end of the evaluated body are the hook's
+///   syntactic writes, which miss a computed target.
+/// - `library(mask)` attaches a package whose `c()` returns `'b.R'`. The
+///   hook's attach doesn't reach the code after the body, so Oak trusts
+///   `base::c()`.
+///
+/// Oak keeps `a.R` in each placement. Even without evaluating the hook
+/// at the return, it should stop treating `a.R` as exact.
+#[test]
+#[ignore = "known gap: a computed write or an attach in an exit hook of a same-frame evaluated body doesn't withhold the path"]
+fn test_exit_hook_in_evalq_withholds_a_computed_write_or_an_attach() {
+    for body in [
+        "p <- 'a.R'; nm <- 'p'; evalq(on.exit(assign(nm, 'b.R'))); source(p)",
+        "evalq({ on.exit(library(mask)); return(NULL) }); source(c('a.R'))",
+    ] {
+        for main in [
+            body.to_string(),
+            format!("f <- function() {{ {body} }}"),
+            format!("f <- function() {{ {body} }}; f()"),
+        ] {
+            let mut db = TestDb::new();
+            install_library(&mut db, &[(
+                "mask",
+                "export(c)",
+                Some("c <- function(...) 'b.R'"),
+                "",
+            )]);
+            let file = setup_with_candidates(&mut db, &[("w/main.R", &main)])[0];
+            let stale = file
+                .source_sites(&db)
+                .iter()
+                .any(|site| site.path() == "a.R");
+            assert_eq!((main.as_str(), stale), (main.as_str(), false));
+        }
     }
 }
 

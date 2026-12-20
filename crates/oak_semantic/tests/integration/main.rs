@@ -5,6 +5,7 @@ mod contrib;
 mod declarations;
 mod diagnostics;
 mod fuzz;
+mod helper_observations;
 mod replacement;
 mod resolvers;
 mod source_calls;

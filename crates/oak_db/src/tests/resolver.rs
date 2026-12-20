@@ -1662,7 +1662,23 @@ fn test_conditional_attach_disputes_sourced_bindings() {
         let [(scope, site, _)] = index.uses_of("helper")[..] else {
             panic!("Expected one helper read")
         };
-        let bindings = index.use_def_map(scope).bindings_at_use(site);
+        // In a function body the global `source()` imports into the body's
+        // view of the global frame, which the read reaches through the file
+        // scope's snapshot.
+        let bindings = match index.enclosing_bindings(scope, site) {
+            Some((file, bindings)) if scope != ScopeId::from(0) => {
+                assert_eq!(file, ScopeId::from(0));
+                assert_eq!(
+                    index
+                        .use_def_map(scope)
+                        .bindings_at_use(site)
+                        .definition_count(),
+                    0
+                );
+                bindings
+            },
+            _ => index.use_def_map(scope).bindings_at_use(site),
+        };
         assert_eq!(
             (bindings.definition_count(), bindings.may_be_unbound()),
             (1, true)
@@ -1679,11 +1695,19 @@ fn test_enclosing_conditional_attach_vetoes_without_a_witness() {
         ("local({ x <- 'a.R'; source(x) })", true),
     ] {
         let definition = format!("f <- function() {{ {block} }}");
+        let called = format!("{definition}; f(); if (k) library(mask)");
         for body in [
             format!("if (k) library(mask); {definition}"),
-            format!("{definition}; f(); if (k) library(mask)"),
+            called.clone(),
         ] {
             for code in at_file_and_function_scope(&body) {
+                // The known call `f()` runs before the attach, so its
+                // evaluation uses base `local()` and sources `a.R` at the
+                // call, in either context. See below. The written body's
+                // `local()` stays disputed in both contexts.
+                if dynamic && body == called {
+                    continue;
+                }
                 let mut db = TestDb::new();
                 install_library(&mut db, &[("mask", "export(local)", None, "")]);
                 let file = make_script(&mut db, "main.R", &code);
@@ -1702,6 +1726,26 @@ fn test_enclosing_conditional_attach_vetoes_without_a_witness() {
                 assert!(source_paths(&db, file).is_empty());
             }
         }
+    }
+    // The body's own `source(x)` stays dynamic, since the attach can mask
+    // `local()` at a later call. The known call `f()` precedes the attach,
+    // so its evaluation sources `a.R` at the call. In a function body, the
+    // call's `source()` writes to the body's view of the global frame.
+    let body = "f <- function() { local({ x <- 'a.R'; source(x) }) }; f(); if (k) library(mask)";
+    for code in at_file_and_function_scope(body) {
+        let mut db = TestDb::new();
+        install_library(&mut db, &[("mask", "export(local)", None, "")]);
+        let file = make_script(&mut db, "main.R", &code);
+        let index = file.semantic_index(&db);
+        assert_eq!(index.diagnostics(), []);
+        assert!(file.diagnostics(&db).is_empty());
+        assert!(index.has_dynamic_source());
+        let sites: Vec<_> = file
+            .source_sites(&db)
+            .iter()
+            .map(|site| (site.path(), &code[usize::from(site.offset())..][..3]))
+            .collect();
+        assert_eq!(sites, vec![("a.R", "f()")]);
     }
 }
 
@@ -2740,16 +2784,35 @@ fn test_reattach_through_dependency_and_source() {
             &[],
             None,
         ),
+        // `attach.R` attaches `same` before `quoter`. Reattaching `same`
+        // doesn't move it ahead of `quoter` on the search path, so `f()`
+        // quotes `a`. The two entries for `attach.R` are the written site
+        // and `run()` (see
+        // `test_reattach_bodies_source_at_the_call_and_at_the_written_site()`).
         (
             lazy("source('attach.R'); ", "run()"),
+            [UNBOUND, BOUND],
+            &["attach.R", "attach.R"],
+            None,
+        ),
+        // Without `run()`, the body's attach of `same` is only a candidate,
+        // so `a` stays possible.
+        (
+            lazy("source('attach.R'); ", ""),
             [POSSIBLE, BOUND],
             &["attach.R"],
             None,
         ),
         (
-            lazy("if (k) source('attach.R'); ", "run()"),
+            lazy("if (k) source('attach.R'); ", ""),
             [POSSIBLE, BOUND],
             &["attach.R"],
+            Some("source('attach.R')"),
+        ),
+        (
+            lazy("if (k) source('attach.R'); ", "run()"),
+            [POSSIBLE, BOUND],
+            &["attach.R", "attach.R"],
             Some("source('attach.R')"),
         ),
     ] {
@@ -2757,6 +2820,80 @@ fn test_reattach_through_dependency_and_source() {
         let actual = CandidateAnswers::read(&mut db, &code, &[("attach.R", "library(same)")]);
         let expected = CandidateAnswers::new(bindings, paths, witness);
         assert_eq!((&code, actual), (&code, expected));
+    }
+}
+
+/// Each `source()` site of `main.R` as its path, the text at its offset up
+/// to the next `(`, and whether it is a load-time operation.
+fn candidate_sites(code: &str, scripts: &[(&str, &str)]) -> Vec<(String, String, bool)> {
+    let mut db = candidate_db(&[("wrapper", "", "same")], &[]);
+    let mut all = vec![("main.R", code)];
+    all.extend_from_slice(scripts);
+    let (_, files) = setup_workspace(&mut db, &all);
+    files[0]
+        .source_sites(&db)
+        .iter()
+        .map(|site| {
+            let start = usize::from(site.offset());
+            let head = code[start..].split('(').next().unwrap();
+            (
+                site.path().to_string(),
+                head.to_string(),
+                site.operation().is_some(),
+            )
+        })
+        .collect()
+}
+
+/// A top-level `run()` adds a load-time operation at the call, not at
+/// the written `source()` in its body. In an eager `local()` block the
+/// written `source()` itself is the load-time operation. Check the sites
+/// separately from which `f()` the reattach selects.
+#[test]
+fn test_reattach_bodies_source_at_the_call_and_at_the_written_site() {
+    let body = format!("library(quoter); library(same); {CANDIDATE_BODY}");
+    let lazy =
+        |prefix: &str, suffix: &str| format!("run <- function() {{ {prefix}{body} }}; {suffix}");
+    let site =
+        |path: &str, head: &str, operation: bool| (path.to_string(), head.to_string(), operation);
+    for (code, path, expected) in [
+        (lazy("source('attach.R'); ", "run()"), "attach.R", vec![
+            site("attach.R", "source", false),
+            site("attach.R", "run", true),
+        ]),
+        (
+            lazy("if (k) source('attach.R'); ", "run()"),
+            "attach.R",
+            vec![
+                site("attach.R", "source", false),
+                site("attach.R", "run", true),
+            ],
+        ),
+        (lazy("source('attach.R'); ", ""), "attach.R", vec![site(
+            "attach.R", "source", false,
+        )]),
+        (lazy("if (k) source('attach.R'); ", ""), "attach.R", vec![
+            site("attach.R", "source", false),
+        ]),
+        (
+            format!("local({{ if (k) source('attach.R'); {body} }})"),
+            "attach.R",
+            vec![site("attach.R", "source", true)],
+        ),
+        // With no earlier attach of `same`, `library(same)` puts it ahead
+        // of `quoter` on the search path. `f()` evaluates `a`, so both
+        // sites resolve `a.R`.
+        (lazy("", "run()"), "a.R", vec![
+            site("a.R", "source", false),
+            site("a.R", "run", true),
+        ]),
+        (lazy("", ""), "a.R", vec![site("a.R", "source", false)]),
+    ] {
+        let actual: Vec<_> = candidate_sites(&code, &[("attach.R", "library(same)")])
+            .into_iter()
+            .filter(|(site_path, _, _)| site_path == path)
+            .collect();
+        assert_eq!((code.as_str(), actual), (code.as_str(), expected));
     }
 }
 
@@ -2796,7 +2933,7 @@ fn test_shared_dependency_can_expose_a_later_binder() {
             POSSIBLE,
             None,
         ),
-        (lazy("run()"), BOUND, None),
+        (lazy(""), BOUND, None),
         (lazy("if (k) library(first); run()"), POSSIBLE, None),
     ] {
         let mut db = candidate_db(&[("first", "", "same"), ("second", "", "quoter, same")], &[
@@ -2806,6 +2943,14 @@ fn test_shared_dependency_can_expose_a_later_binder() {
         let expected = CandidateAnswers::new([a, BOUND], paths, witness);
         assert_eq!((&code, actual), (&code, expected));
     }
+    // `same` supplies `f()` at `run()`, so the index lists `a.R` at both
+    // the written site and the call.
+    let code = lazy("run()");
+    let mut db = candidate_db(&[("first", "", "same"), ("second", "", "quoter, same")], &[
+    ]);
+    let actual = CandidateAnswers::read(&mut db, &code, &[]);
+    let expected = CandidateAnswers::new([BOUND, BOUND], &["a.R", "a.R"], None);
+    assert_eq!((&code, actual), (&code, expected));
 }
 
 #[test]

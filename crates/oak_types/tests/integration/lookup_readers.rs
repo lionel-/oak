@@ -656,10 +656,39 @@ fn test_top_level_read_under_a_pinned_source_call() {
     );
 }
 
+/// The known call `load()` adds the view at that call, which supplies `1`.
+/// The body's `source()` keeps its end-of-file alternative.
 #[test]
 fn test_top_level_read_under_a_function_body_source_call() {
     let case = sourced_case(
         "load <- function() source(\"helper.R\")\nfilter <- 1\nload()\n",
+        "filter\n",
+        "filter",
+    );
+    assert_eq!(
+        case,
+        (
+            shown("function(x) | 1 | Unknown"),
+            steps(&[
+                "own chain",
+                "top level: undefined",
+                "package stats: definite",
+                "chain from main.R",
+                "top level: undefined",
+                "sourcing main.R: definite",
+                "chain from main.R",
+                "top level: undefined",
+                "file main.R (uncertain): possible",
+                "package stats: definite"
+            ])
+        )
+    );
+}
+
+#[test]
+fn test_top_level_read_under_an_uncalled_function_body_source_call() {
+    let case = sourced_case(
+        "load <- function() source(\"helper.R\")\nfilter <- 1\n",
         "filter\n",
         "filter",
     );
@@ -702,10 +731,36 @@ fn test_function_body_read_under_a_pinned_source_call() {
     );
 }
 
+/// The known call `load()` adds the deferred view of that call. It supplies
+/// the same `1` as the end-of-file alternative.
 #[test]
 fn test_function_body_read_under_a_function_body_source_call() {
     let case = sourced_case(
         "load <- function() source(\"helper.R\")\nfilter <- 1\nload()\n",
+        "g <- function() filter\n",
+        "filter",
+    );
+    assert_eq!(
+        case,
+        (
+            shown("function(x) | 1"),
+            steps(&[
+                "lexical: undefined",
+                "own chain",
+                "package stats: definite",
+                "chain from main.R",
+                "sourcing main.R: definite",
+                "chain from main.R",
+                "file main.R: definite"
+            ])
+        )
+    );
+}
+
+#[test]
+fn test_function_body_read_under_an_uncalled_function_body_source_call() {
+    let case = sourced_case(
+        "load <- function() source(\"helper.R\")\nfilter <- 1\n",
         "g <- function() filter\n",
         "filter",
     );

@@ -185,6 +185,45 @@ fn test_source_from_a_function_writes_the_global_environment() {
     assert_eq!(type_at(&db, main, "x\n"), shown("Unknown"));
 }
 
+/// A helper entered at its call writes the global environment through its
+/// `source()` calls. The read after the call joins the values its paths
+/// leave there, and a read in a body joins the body's own `x` on the paths
+/// that assign it.
+#[test]
+fn test_a_called_helpers_sources_supply_later_reads() {
+    let mut db = OakDatabase::new();
+    upsert(&mut db, "a.R", "x <- \"a\"\n");
+    upsert(&mut db, "b.R", "x <- \"b\"\n");
+    let rows = [
+        (
+            "x <- \"x\"\nh <- function() if (k) source(\"a.R\") else source(\"b.R\")\nh()\nx\n",
+            "\"a\" | \"b\"",
+        ),
+        (
+            "x <- \"x\"\nh <- function() if (k) source(\"a.R\")\nh()\nx\n",
+            "\"x\" | \"a\"",
+        ),
+        // Known gap: the scan doesn't settle a bare `source` callee in a
+        // loop, so its imports are possible writes. In R the loop exits
+        // only after `a.R`, so `x` is `"a"`.
+        (
+            "x <- \"x\"\nh <- function() repeat { source(\"a.R\"); if (c) break; source(\"b.R\") }\nh()\nx\n",
+            "\"x\" | \"a\" | \"b\"",
+        ),
+        (
+            "x <- \"x\"\nrun <- function(k) {\nh <- function() source(\"a.R\")\nif (k) x <- \"c\" else h()\nx\n}\n",
+            "\"c\" | \"a\"",
+        ),
+    ];
+    for (contents, expected) in rows {
+        let main = upsert(&mut db, "main.R", contents);
+        assert_eq!(
+            (contents, type_at(&db, main, "x\n")),
+            (contents, shown(expected))
+        );
+    }
+}
+
 #[test]
 fn test_writes_of_other_names_in_sourced_files_keep_types() {
     let mut db = OakDatabase::new();

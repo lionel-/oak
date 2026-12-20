@@ -12,6 +12,7 @@ use aether_syntax::RArgumentList;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
 use aether_syntax::RForStatement;
+use aether_syntax::RFunctionDefinition;
 use aether_syntax::RIfStatement;
 use aether_syntax::RParameters;
 use aether_syntax::RStatementList;
@@ -30,6 +31,8 @@ use oak_core::syntax_ext::RCallExt;
 use oak_core::syntax_ext::RIdentifierExt;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
+use smallvec::smallvec;
+use url::Url;
 
 use super::assignment_name;
 use super::assignment_root;
@@ -45,6 +48,7 @@ use super::control::ReturnBoundary;
 use super::control::Scan;
 use super::control::Snapshot;
 use super::control::Transfer;
+use super::control::Treatment;
 use super::effects::AssignOutcome;
 use super::effects::CallEffects;
 use super::effects::DeferredCall;
@@ -54,6 +58,10 @@ use super::for_variable_name;
 use super::frame_writes;
 use super::function_head;
 use super::insert_call_writes;
+use super::invocation::EffectOpKind;
+use super::invocation::InvocationRecord;
+use super::invocation::ObservedFrame;
+use super::invocation::ObservedImport;
 use super::is_super_assignment;
 use super::replacement_root;
 use super::CallHead;
@@ -96,6 +104,7 @@ use crate::semantic_index::ScopeKind;
 use crate::semantic_index::SemanticDiagnostic;
 use crate::semantic_index::SymbolFlags;
 use crate::semantic_index::UseKind;
+use crate::use_def_map::WriteFlow;
 use crate::value::Value;
 use crate::value_eval::literal_value;
 use crate::value_eval::within_budget;
@@ -253,7 +262,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///
     /// Runs before the walk of a scope. It decides NSE-ness at each call the
     /// same way the walk's [`is_locally_bound`](Self::is_locally_bound) would,
-    /// records the decision in `call_resolutions` for the walk to reuse, and adds
+    /// records the decision in `call_records` for the walk to reuse, and adds
     /// non-skipped definition names to `bound_anywhere`. Along the way it
     /// records the values static evaluation finds for plain assignments in
     /// `bound_so_far`, so effects such as `source(p)` read them, within the
@@ -385,6 +394,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             // value, since at top level it may overwrite this global binding.
             Some((name, range)) if is_super_assignment(bin) => {
                 self.scan_super_binding_package(&name, range);
+                // A call in a function body leaves the file frame alone (see
+                // `deferred_write_definition()`), so a helper call there needs no
+                // `DeferredWrite`.
+                if !self.scan.cursor.dead &&
+                    self.in_ordered_frame() &&
+                    self.enclosing_lazy_scope(self.current_scope).is_none()
+                {
+                    self.record_invocation_deferred_write(&name, range);
+                }
                 self.invalidate_value(&name);
                 FlowValue::unknown()
             },
@@ -504,8 +522,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 }
                 value
             },
-            AnyRExpression::RFunctionDefinition(function) if self.in_eager_file_frame() => {
-                FlowValue::Function(TopLevelFunction(function.syntax().text_trimmed_range()))
+            AnyRExpression::RFunctionDefinition(function) if self.in_ordered_frame() => {
+                FlowValue::Function(KnownFunction {
+                    range: function.syntax().text_trimmed_range(),
+                    frame: self.scan.frames.current,
+                })
             },
             _ => match literal_value(value).filter(within_budget) {
                 Some(value) => FlowValue::Static(StaticValue::without_lookups(value)),
@@ -514,19 +535,25 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
-    /// Whether code scanned here runs in the file's top-level frame, in the
-    /// order the scan visits it. `scan_scope_is_global()` is not enough: it
-    /// also holds in a lazy region such as an `on.exit()` hook, which binds in
-    /// the file's frame but runs at a time the scan does not order with the
-    /// file's statements. It is false in a `local()` body, which has a frame
-    /// of its own.
-    fn in_eager_file_frame(&self) -> bool {
-        self.scan_scope_is_global() &&
+    /// Whether code scanned here runs in the frame `self.scan.frames.current`
+    /// names, in the order the scan visits it: the file's top level, a
+    /// function body or an eager block frame. A lazy region such as an
+    /// `on.exit()` hook binds in its owner's frame but runs at a time the
+    /// scan does not order with the owner's statements.
+    fn in_ordered_frame(&self) -> bool {
+        self.scan.write_timing == EvalTiming::Eager &&
             !self
                 .scan
                 .open_scopes
                 .iter()
                 .any(|scope| scope.kind.is_lazy())
+    }
+
+    /// Return the literal's range only in its defining frame. An alias can
+    /// copy the function into a nested frame, where scanning its body would
+    /// resolve free names in the wrong environment.
+    pub(super) fn literal_in_current_frame(&self, function: KnownFunction) -> Option<TextRange> {
+        (function.frame == self.scan.frames.current).then_some(function.range)
     }
 
     /// Keep the scan's binding tables consistent with the definitions recorded
@@ -541,7 +568,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let root = if is_super_assignment(bin) {
             None
         } else {
-            replacement_root(target, &self.records.call_resolutions)
+            replacement_root(target, &self.records.call_records)
         };
         let Some(root) = root else {
             self.invalidate_target(Some(target));
@@ -936,11 +963,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             },
             Err(_) => CallHead::Dynamic,
         };
-        let resolution = self.resolve_head(&head, Some(call));
-        let (uses, frame_reads) = self.join_argument_uses(call, &resolution);
-        self.record_argument_lookups(call, &resolution, &uses, frame_reads);
-        let effects = self.resolve_effects(call, &head, &resolution, &uses);
+        let mut resolution = self.resolve_head(&head, Some(call));
+        self.observe_call(call, &resolution);
+        let effects = self.match_with_observations(call, &head, &mut resolution);
         self.scan_call_effects(call, effects);
+        self.record_evaluated_effects(call, &head, &resolution);
 
         // `` `<-`(p, v) `` writes `p` like `p <- v`, but the scan
         // records no definition for it. Invalidate the target's value
@@ -949,10 +976,55 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             self.invalidate_target(call.argument_value(0).as_ref());
         }
 
+        self.evaluate_helper(call, &head, &resolution);
+
         if !target.is_some_and(|name| self.can_store_result(name)) {
             return FlowValue::unknown();
         }
         self.call_result(call, &resolution)
+    }
+
+    /// Match `call` with the callees of `resolution`. If helper evaluations
+    /// reached this call before the body's own scan, that scan also matches
+    /// the callees they observed. The argument lookups recorded for the walk
+    /// and the returned effects use the same callees.
+    ///
+    /// An active evaluation adds observations but doesn't read them, since a
+    /// callee that another evaluation selected isn't an alternative to its
+    /// own.
+    ///
+    /// An observed attach witness explains `resolution`'s attach dispute
+    /// only if it supplies an alternative the dispute keeps. The caller goes
+    /// on using the `resolution` that the witnesses changed.
+    ///
+    /// Matching borrows the whole builder, so take the observations out of
+    /// `observed_calls` first. Put them back before returning, because
+    /// `scan_observed_imports()` reads them and a loop can scan the call
+    /// again.
+    fn match_with_observations(
+        &mut self,
+        call: &RCall,
+        head: &CallHead,
+        resolution: &mut CalleeResolution,
+    ) -> CallEffects {
+        let range = call.syntax().text_trimmed_range();
+        let observed = if self.scan.invocation.is_some() {
+            None
+        } else {
+            self.scan.observed_calls.remove(&range)
+        };
+        for attach in observed.iter().flat_map(|observed| &observed.witnesses) {
+            resolution.explain_attach_dispute(attach);
+        }
+
+        let (uses, frame_reads) = self.join_argument_uses(call, resolution, observed.as_ref());
+        self.record_argument_lookups(call, resolution, &uses, frame_reads);
+        let effects = self.resolve_effects(call, head, resolution, &uses, observed.as_ref());
+
+        if let Some(observed) = observed {
+            self.scan.observed_calls.insert(range, observed);
+        }
+        effects
     }
 
     /// Record the function lookups the callee's candidates add at the
@@ -981,7 +1053,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
         let entry = self
             .records
-            .call_resolutions
+            .call_records
             .entry(call.syntax().text_trimmed_range())
             .or_default();
         entry.lookups = lookups;
@@ -1034,13 +1106,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             transfers_control,
         } = effects;
         if source.is_some() || attach.is_some() || transfers_control {
-            let resolution = self
+            let record = self
                 .records
-                .call_resolutions
+                .call_records
                 .entry(call.syntax().text_trimmed_range())
                 .or_default();
-            resolution.continuation = continuation;
-            resolution.transfers_control = transfers_control;
+            record.continuation = continuation;
+            record.transfers_control = transfers_control;
         }
         // A placed `eval(quote(...))` returns before ordinary call effects.
         if !self.scan.cursor.dead {
@@ -1102,7 +1174,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         });
         if transfer.is_some() {
             self.records
-                .call_resolutions
+                .call_records
                 .entry(call.syntax().text_trimmed_range())
                 .or_default()
                 .return_early = transfer;
@@ -1137,11 +1209,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             let coverage = (!dynamic_attach && effect_selection != EffectSelection::Disputed)
                 .then_some(PathCoverage::Full);
             let occurrence = self.record_attach(&package, call_range, coverage);
+            let attach = AttachedPackage {
+                package: package.into_boxed_str(),
+                occurrence,
+            };
+            self.record_invocation_op(|| EffectOpKind::Attach(smallvec![attach.clone()]));
             self.records
-                .call_resolutions
+                .call_records
                 .entry(call_range)
                 .or_default()
-                .attach = Some((package, coverage, occurrence));
+                .attach = Some((attach, coverage));
         }
 
         // Cache each recognized path with its resolution. The walk reads them
@@ -1153,7 +1230,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             let range = call.syntax().text_trimmed_range();
             let destination = self.source_destination(env);
             self.records
-                .call_resolutions
+                .call_records
                 .entry(range)
                 .or_default()
                 .destination = Some(destination);
@@ -1170,23 +1247,23 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             // at the head's offset, and exclude the targets' own effects.
             if self.in_eager_attach_flow() {
                 self.records
-                    .call_resolutions
+                    .call_records
                     .entry(range)
                     .or_default()
                     .operation_input = Some(self.scan.attached_so_far.operation_input());
             }
             let single_path = paths.len() == 1;
             for sourced in paths {
-                let (resolutions, is_file) =
+                let (targets, is_file) =
                     self.scan_source_call(&sourced, range, env, destination, coverage);
-                let call = self.records.call_resolutions.entry(range).or_default();
+                let call = self.records.call_records.entry(range).or_default();
                 call.single_file = single_path && is_file;
                 let entries = &mut call.source;
 
                 // Nothing resolved, so keep the path as written for a consumer
                 // to report. A directory that holds no scanned R files lands
                 // here too.
-                if resolutions.is_empty() {
+                if targets.is_empty() {
                     log::trace!(
                         "Source call at {range:?}: no indexed R file resolved for {:?}",
                         sourced.path
@@ -1195,24 +1272,22 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     entries.push(SourcedFile {
                         path: sourced.path,
                         coverage,
-                        resolution: None,
-                        attaches: Vec::new(),
+                        target: None,
                     });
                     continue;
                 }
 
-                entries.extend(
-                    resolutions
-                        .into_iter()
-                        .map(|(resolution, attaches)| SourcedFile {
-                            path: sourced.path.clone(),
-                            coverage,
-                            resolution: Some(resolution),
-                            attaches,
-                        }),
-                );
+                entries.extend(targets.into_iter().map(|target| SourcedFile {
+                    path: sourced.path.clone(),
+                    coverage,
+                    target: Some(target),
+                }));
+            }
+            if self.scan.invocation.is_some() {
+                self.record_invocation_source(range, destination);
             }
         }
+        self.scan_observed_imports(call.syntax().text_trimmed_range());
 
         // A failed handler may still have identifiable targets (for example,
         // a literal assign target in an explicit environment, or a name
@@ -1276,6 +1351,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 effect: None,
                 placement: ActualPlacement::Selected,
                 competitor_catches_return: false,
+                also_captured: false,
                 before_code: item
                     .ok()
                     .and_then(|arg| arg.value())
@@ -1290,39 +1366,22 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             }
         }
         self.records
-            .call_resolutions
+            .call_records
             .entry(call.syntax().text_trimmed_range())
             .or_default()
             .arguments = ArgumentEffects::Scanned(actuals);
     }
 
+    /// A helper evaluation also observes that `quoted` evaluated the block
+    /// rather than capturing it, so the body's own scan can compare this
+    /// evaluation with one that captures the block (see
+    /// [`ObservedCallee::EvaluatedBlock`]).
     fn scan_quoted_block_in_caller(&mut self, quoted: &RCall, expr: &AnyRExpression) {
-        let Ok(quoted_args) = quoted.arguments() else {
+        let block = expr.syntax().text_trimmed_range();
+        let Some(arguments) = evaluated_block_arguments(quoted, block) else {
             return;
         };
-        let block = expr.syntax().text_trimmed_range();
-        let arguments = quoted_args
-            .items()
-            .iter()
-            .map(|item| {
-                let is_block = item
-                    .ok()
-                    .and_then(|arg| arg.value())
-                    .is_some_and(|value| value.syntax().text_trimmed_range() == block);
-                ArgumentEffect {
-                    uncertain: false,
-                    delayed_value: false,
-                    effect: is_block.then_some(ResolvedArgumentEffect::EvalQ {
-                        env: EvalEnv::Current,
-                        timing: EvalTiming::Eager,
-                    }),
-                    elsewhere: false,
-                    unplaced: false,
-                    order: ArgumentOrder::Written,
-                    competitor_catches_return: false,
-                }
-            })
-            .collect();
+        self.observe_evaluated_block(quoted, block);
         self.scan_call_arguments(quoted, Some(arguments), EffectSelection::Settled);
     }
 
@@ -1354,15 +1413,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let items = args.items();
         let string_sites: Vec<_> = self
             .records
-            .call_resolutions
+            .call_records
             .get(&call.syntax().text_trimmed_range())
-            .map(|resolution| {
-                resolution
-                    .lookups
-                    .iter()
-                    .map(|lookup| lookup.site)
-                    .collect()
-            })
+            .map(|record| record.lookups.iter().map(|lookup| lookup.site).collect())
             .unwrap_or_default();
         let Some(arguments) = arguments else {
             for arg in items.iter().flatten() {
@@ -1394,6 +1447,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     placement,
                     before_code: !argument.uncertain && argument.order == ArgumentOrder::BeforeCode,
                     competitor_catches_return: argument.competitor_catches_return,
+                    also_captured: argument.also_captured,
                 }
             })
             .collect();
@@ -1430,7 +1484,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         ..
                     })
                 );
-            LoopVisitor::<Scan>::in_actual(self, actual.placement, &value, |this| {
+            LoopVisitor::<Scan>::in_treatment(self, actual.treatment(), &value, |this| {
                 if elsewhere {
                     this.scan.write_summaries.push(NameSet::default());
                     let returned =
@@ -1474,12 +1528,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             });
             self.scan.enclosing_selection = enclosing;
         }
-        let resolution = self
+        let record = self
             .records
-            .call_resolutions
+            .call_records
             .entry(call.syntax().text_trimmed_range())
             .or_default();
-        resolution.arguments = ArgumentEffects::Scanned(actuals);
+        record.arguments = ArgumentEffects::Scanned(actuals);
     }
 
     /// After `if (k) quote <- identity`, `quote(return(1))` may leave the
@@ -1589,8 +1643,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // frame's own and outlive the call, unlike those of
                 // `local()`. The body catches `return()`, as `eval()`
                 // does, but a `break` in it reaches a loop around the
-                // call. NSE code is assumed not to reach past the call
-                // with `on.exit()`.
+                // call. An `on.exit()` hook registered in the body runs
+                // when the evaluation returns (see
+                // `invalidate_exit_hook_writes()`).
                 //
                 // Other shapes may select another environment, so
                 // withhold reads inside and record that the write set may be incomplete.
@@ -1598,18 +1653,27 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // If a competing callee forces an ordinary argument,
                 // `return()` leaves the enclosing target instead. Neither
                 // treatment adds a frame to remove before forwarding.
-                (EvalEnv::Current, EvalTiming::Eager) => LoopVisitor::<Scan>::in_region(
-                    self,
-                    actual.evaluation(*env, *timing),
-                    value,
-                    |this| {
-                        let ((), returned) =
-                            LoopVisitor::<Scan>::in_return_boundary(this, boundary, end, |this| {
-                                this.scan_expression(value)
-                            });
-                        this.pass_on_argument_return(returned, actual)
-                    },
-                ),
+                (EvalEnv::Current, EvalTiming::Eager) => {
+                    let watermark = self.scan.deferred_bodies.len();
+                    LoopVisitor::<Scan>::in_region(
+                        self,
+                        actual.evaluation(*env, *timing),
+                        value,
+                        |this| {
+                            let ((), mut returned) = LoopVisitor::<Scan>::in_return_boundary(
+                                this,
+                                boundary,
+                                end,
+                                |this| this.scan_expression(value),
+                            );
+                            this.invalidate_exit_hook_writes(
+                                watermark,
+                                returned.as_mut().map(|returned| &mut returned.bindings),
+                            );
+                            this.pass_on_argument_return(returned, actual)
+                        },
+                    )
+                },
 
                 // Calls like `on_load()`. Its body runs later and binds
                 // into the owner scope, so we queue it and scan it at the
@@ -1660,6 +1724,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     self.scan.open_scopes.push(OpenScope {
                         kind: actual.placement.nested_scope(EvalTiming::Eager),
                         bindings: BindingSites::new(),
+                        frame: fresh_frame.then_some(range),
                     });
                     // Join the block's returns before running exit hooks.
                     // If a competing callee forces an ordinary argument,
@@ -1866,6 +1931,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.scan.open_scopes.push(OpenScope {
                     kind: ScopeKind::Nse(EvalEnv::Current, EvalTiming::Lazy),
                     bindings: BindingSites::new(),
+                    frame: None,
                 });
 
                 // A `return()` ends this hook, not the remaining hooks.
@@ -1899,6 +1965,52 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.scan.attach_entry = old_entry;
                 self.scan.attached_on_entry = old_on_entry;
             }
+        }
+    }
+
+    /// R runs `on.exit()` hooks when a `Current + Eager` evaluation such as
+    /// `evalq()` returns. Oak scans them at the end of the scan unit (see
+    /// [`Self::scan_deferred_bodies()`]). Until then, treat names written by
+    /// live hooks queued since `watermark` as possible writes in the current
+    /// frame. A hook's `<-` writes only that frame. Marking it untracked as
+    /// [`Self::invalidate_value()`] does would invalidate the name outside
+    /// the function too.
+    ///
+    /// The queue doesn't distinguish exit hooks from later work such as
+    /// `on_load()`, so both can cost us an exact value here. Conversely,
+    /// `frame_writes()` sees only syntax. It misses computed targets such as
+    /// `assign(nm, v)` and package attaches, so Oak may still trust a value
+    /// or callee the hook changes.
+    ///
+    /// Apply the same writes to `forwarded`. If a competing callee forces
+    /// an ordinary argument, its return reaches the enclosing target, and
+    /// the hooks run on that path too.
+    fn invalidate_exit_hook_writes(&mut self, watermark: usize, forwarded: Option<&mut FlowState>) {
+        let mut writes = NameSet::default();
+        for hook in self
+            .scan
+            .deferred_bodies
+            .get(watermark..)
+            .unwrap_or_default()
+        {
+            if !hook.dead {
+                writes.extend(frame_writes(&hook.body, &self.resolver));
+            }
+        }
+        self.possible_writes(&writes);
+        if let Some(forwarded) = forwarded {
+            std::mem::swap(&mut self.scan.bound_so_far, forwarded);
+            self.possible_writes(&writes);
+            std::mem::swap(&mut self.scan.bound_so_far, forwarded);
+        }
+    }
+
+    fn possible_writes(&mut self, writes: &NameSet) {
+        if writes.is_incomplete() {
+            self.unknown_write();
+        }
+        for name in writes.names() {
+            self.possible_write_in(TrackedFrame::Current, name);
         }
     }
 
@@ -1946,7 +2058,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.mark_untracked(&binding.name);
             }
             self.records
-                .call_resolutions
+                .call_records
                 .entry(range)
                 .or_default()
                 .assign
@@ -2049,11 +2161,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         });
     }
 
-    /// Resolve one `sourced` path, bind the names it brings in, and return its
-    /// resolutions and whether it names a file. Each resolution includes the
-    /// attach occurrences it forwards. A directory yields one resolution per R file
-    /// in it, in load order; a file yields at most one. Empty when the resolver
-    /// can't locate the target.
+    /// Resolve one path and bind the names it brings in. A file yields at
+    /// most one target. A directory yields one per R file in load order.
+    /// If the path doesn't resolve, the target list is empty. The flag
+    /// distinguishes a file from a directory with a single target.
     fn scan_source_call(
         &mut self,
         sourced: &SourcePath,
@@ -2061,7 +2172,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         env: SelectedEnv,
         destination: SourceDestination,
         coverage: Option<PathCoverage>,
-    ) -> (Vec<(SourceResolution, Vec<AttachOccurrence>)>, bool) {
+    ) -> (Vec<SourcedTarget>, bool) {
         // FileOrDir prefers a file. A directory with only one entry is
         // still a directory, not a direct call of that file.
         let (resolutions, is_file) = match sourced.target {
@@ -2081,21 +2192,134 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             },
         };
 
-        let resolutions = resolutions
+        let targets = resolutions
             .into_iter()
-            .map(|mut resolution| {
+            .map(|resolution| {
                 self.note_sourced_global_writes(&resolution, env);
-                let attaches = self.record_source_resolution(
-                    &mut resolution,
-                    source_range,
-                    env,
-                    destination,
-                    coverage,
-                );
-                (resolution, attaches)
+                self.record_source_resolution(resolution, source_range, env, destination, coverage)
             })
             .collect();
-        (resolutions, is_file)
+        (targets, is_file)
+    }
+
+    /// The body's own scan may not resolve a path that a helper call did.
+    /// Add those files as possible imports at `range`. Oak may not have
+    /// seen every call, so an observation cannot replace an earlier binding
+    /// or establish a value or callee kind. Files this scan already resolved
+    /// keep their ordinary coverage.
+    ///
+    /// The destination must match the body's global view or the same private
+    /// frame (see [`Self::current_frame_identity()`]). If this scan found no
+    /// destination, as for `source(path)` with an unknown `path`, use each
+    /// observed destination the scan can identify. An explicitly untracked
+    /// destination accepts no observations. Keep the observations for later
+    /// visits in a loop.
+    fn scan_observed_imports(&mut self, range: TextRange) {
+        let Some(observations) = self.scan.observed_calls.get(&range) else {
+            return;
+        };
+        if observations.imports.is_empty() || self.scan.invocation.is_some() {
+            return;
+        }
+        let any_global = observations
+            .imports
+            .keys()
+            .any(|file| file.frame == ObservedFrame::Global);
+        let destination = self
+            .records
+            .call_records
+            .get(&range)
+            .and_then(|record| record.destination);
+        // The evaluation found the global frame only where the file frame
+        // is global, so the check here adds no dependency on loader
+        // membership.
+        let global = match destination {
+            Some(SourceDestination::DeferredGlobal) => true,
+            None => any_global && self.in_body_blocks() && self.resolver.file_frame_is_global(),
+            Some(_) => false,
+        };
+        let private = match destination {
+            Some(SourceDestination::Current) | None => self.current_frame_identity(),
+            Some(_) => None,
+        };
+        let placement = |frame: ObservedFrame| match frame {
+            ObservedFrame::Global => global.then_some(TrackedFrame::File),
+            ObservedFrame::Private(frame) => {
+                (private == Some(frame)).then_some(TrackedFrame::Current)
+            },
+        };
+
+        // Fetch again: `file_frame_is_global()` above takes `&mut self`, and
+        // calling it before the first fetch would read loader membership for
+        // calls with no global observation.
+        let Some(observations) = self.scan.observed_calls.get(&range) else {
+            return;
+        };
+        let record = self.records.call_records.entry(range).or_default();
+        let resolved: FxHashSet<_> = record
+            .source
+            .iter()
+            .filter_map(|file| file.target.as_ref().map(|target| &target.url))
+            .collect();
+        let added: Vec<ObservedImport> = observations
+            .imports
+            .iter()
+            .filter(|(file, _)| placement(file.frame).is_some() && !resolved.contains(&file.url))
+            .map(|(file, names)| ObservedImport {
+                file: file.clone(),
+                names: names.clone(),
+            })
+            .collect();
+
+        let site = EffectSite::Witness(range);
+        let kind = CalleeKind::Unknown;
+        for import in &added {
+            let Some(tracked) = placement(import.file.frame) else {
+                continue;
+            };
+            for name in &import.names {
+                self.note_write_in(tracked, name);
+                self.scan.bound_so_far.possible_write(
+                    tracked,
+                    name,
+                    kind,
+                    site,
+                    Lookups::default(),
+                );
+                self.record_sites_in(
+                    tracked,
+                    name.clone(),
+                    site,
+                    kind.competes(UseKind::Function).then_some(site),
+                );
+            }
+        }
+        self.records
+            .call_records
+            .entry(range)
+            .or_default()
+            .observed_imports = added;
+    }
+
+    /// Match a private `source()` destination across a helper evaluation
+    /// and the body's own scan by the range of the innermost open scope
+    /// that owns bindings (see [`OpenScope::frame`]). With no such scope,
+    /// use the function scope's range, which is [`frame_identity()`]. File scope and blocks whose frame may be
+    /// shared or unidentified have no private frame identity.
+    pub(super) fn current_frame_identity(&self) -> Option<TextRange> {
+        let innermost = self
+            .scan
+            .open_scopes
+            .iter()
+            .rev()
+            .find(|scope| scope.kind.owns_bindings());
+        match innermost {
+            Some(scope) => scope.frame,
+            None => {
+                let scope = &self.scopes[self.current_scope];
+                (scope.kind == ScopeKind::Function).then_some(scope.range)
+            },
+        }
     }
 
     /// Where the selected environment is relative to the frame being scanned.
@@ -2104,6 +2328,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             SourceDestination::Current
         } else if self.in_file_blocks() && self.resolver.file_frame_is_global() {
             SourceDestination::FileFrame
+        } else if self.in_body_blocks() && self.resolver.file_frame_is_global() {
+            SourceDestination::DeferredGlobal
         } else {
             SourceDestination::Untracked
         }
@@ -2118,11 +2344,33 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// because its scope is the distinct `ScopeKind::UnidentifiedNested`
     /// variant, not `ScopeKind::Nse(EvalEnv::Nested, _)`.
     fn in_file_blocks(&self) -> bool {
-        self.current_scope == ScopeId::from(0) &&
-            self.scan
-                .open_scopes
-                .iter()
-                .all(|scope| scope.kind == ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Eager))
+        self.current_scope == ScopeId::from(0) && self.in_eager_nested_blocks()
+    }
+
+    /// Whether only eager `Nested` blocks separate the call from the
+    /// function body being scanned, as [`Self::in_file_blocks()`] requires
+    /// for file scope. A helper evaluated in the body qualifies too: its
+    /// body is scanned as such a block in the body's flow.
+    fn in_body_blocks(&self) -> bool {
+        self.scopes[self.current_scope].kind == ScopeKind::Function && self.in_eager_nested_blocks()
+    }
+
+    fn in_eager_nested_blocks(&self) -> bool {
+        self.scan
+            .open_scopes
+            .iter()
+            .all(|scope| scope.kind == ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Eager))
+    }
+
+    /// Whether a scope between the function body being scanned and the
+    /// file scope may bind `name`, earlier or later than the body's
+    /// definition. A lookup from the body then finds that binding before
+    /// the global one.
+    fn inherited_local_may_bind(&self, name: &str) -> bool {
+        self.ancestor_scope_ids(self.current_scope)
+            .skip(1)
+            .take_while(|scope| *scope != ScopeId::from(0))
+            .any(|scope| self.scope_binds_anywhere(scope, name))
     }
 
     /// Both forms of `source()` forward the file's [`WriteKinds::GLOBAL`]
@@ -2214,27 +2462,36 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// because its writes would bypass a private file frame.
     fn record_source_resolution(
         &mut self,
-        resolution: &mut SourceResolution,
+        resolution: SourceResolution,
         source_range: TextRange,
         env: SelectedEnv,
         destination: SourceDestination,
         coverage: Option<PathCoverage>,
-    ) -> Vec<AttachOccurrence> {
-        let writes = &resolution.writes;
+    ) -> SourcedTarget {
+        let SourceResolution {
+            url,
+            mut exports,
+            packages,
+            writes,
+            constants,
+            mut callees,
+        } = resolution;
         // The scan treats file scope as global here. Only a source into
         // a nested caller needs separate handling for global writes.
         let private = destination == SourceDestination::Current && !self.scan_scope_is_global();
+        // In a function body, `TrackedFrame::File` is the inherited frame,
+        // which stands for the global frame as well as the frames between.
         let frame = match destination {
-            SourceDestination::FileFrame => TrackedFrame::File,
+            SourceDestination::FileFrame | SourceDestination::DeferredGlobal => TrackedFrame::File,
             SourceDestination::Current | SourceDestination::Untracked => TrackedFrame::Current,
         };
         // A frame the scan doesn't track may still be reached by lookups
         // from here, so a delayed write landing there vetoes its target
         // file-wide, as a `<<-` target does.
         let (super_kinds, veto_kinds) = match destination {
-            SourceDestination::Current | SourceDestination::FileFrame => {
-                (WriteKinds::SUPER, WriteKinds::LAZY)
-            },
+            SourceDestination::Current |
+            SourceDestination::FileFrame |
+            SourceDestination::DeferredGlobal => (WriteKinds::SUPER, WriteKinds::LAZY),
             SourceDestination::Untracked => (
                 WriteKinds::SUPER.union(WriteKinds::LAZY),
                 WriteKinds::empty(),
@@ -2262,24 +2519,31 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             };
         // An unplaced write, as in `assign("p", v, envir = e)` or
         // `evalq(p <- v, e)`, may land in the current frame or any frame
-        // enclosing it, wherever the file runs. With a `FileFrame`
-        // destination, apply it to the current frame too. On block exit,
-        // invalidate the values it could have changed in an enclosing frame.
+        // enclosing it, wherever the file runs. With a `FileFrame` or
+        // `DeferredGlobal` destination, apply it to the current frame too.
+        // On block exit, invalidate the values it could have changed in an
+        // enclosing frame.
         //
-        // With a `FileFrame` destination, every other kind lands in the
-        // file frame: the file runs in the global environment, so its `<<-`
-        // and `inherits = TRUE` writes reach no other frame. With a
-        // `Current` destination, `<<-` from the file's closures and from its
-        // `local()` blocks, which `NON_EXPORTED` includes, can reach frames
-        // enclosing the current one, so these escape too.
-        // Delayed writes veto the name in the frame the file runs in. Global
-        // writes are handled separately. With an untracked destination, any
-        // of these writes could escape.
+        // With a `FileFrame` or `DeferredGlobal` destination, every other
+        // kind lands in the global frame: the file runs in the global
+        // environment, so its `<<-` and `inherits = TRUE` writes reach no
+        // other frame. With a `Current` destination, `<<-` from the file's
+        // closures and from its `local()` blocks, which `NON_EXPORTED`
+        // includes, can reach frames enclosing the current one, so these
+        // escape too. Delayed writes veto the name in the frame the file
+        // runs in. Global writes are handled separately. With an untracked
+        // destination, any of these writes could escape.
+        let global_destination = matches!(
+            destination,
+            SourceDestination::FileFrame | SourceDestination::DeferredGlobal
+        );
         let escape_kinds = match destination {
             SourceDestination::Current => WriteKinds::NON_EXPORTED
                 .union(WriteKinds::SUPER)
                 .union(WriteKinds::UNPLACED),
-            SourceDestination::FileFrame => WriteKinds::UNPLACED,
+            SourceDestination::FileFrame | SourceDestination::DeferredGlobal => {
+                WriteKinds::UNPLACED
+            },
             SourceDestination::Untracked => frame_kinds,
         };
         for (name, kinds) in writes.targets() {
@@ -2294,7 +2558,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             } else if kinds.intersects(frame_kinds) {
                 self.possible_write_unsummarized(frame, name);
             }
-            if destination == SourceDestination::FileFrame && kinds.contains(WriteKinds::UNPLACED) {
+            if global_destination && kinds.contains(WriteKinds::UNPLACED) {
                 self.possible_write_in(TrackedFrame::Current, name);
             }
             if kinds.contains(WriteKinds::UNPLACED) {
@@ -2321,17 +2585,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // Checking whether the file frame is global makes the index depend
         // on loader membership. Avoid that dependency here unless an imported
         // constant or callee kind needs the check.
-        let qualified = resolution
-            .constants
+        let qualified = constants
             .values()
             .any(|constant| constant.requires_global_frame) ||
-            resolution
-                .callees
-                .values()
-                .any(|callee| callee.requires_global_frame);
+            callees.values().any(|callee| callee.requires_global_frame);
         let global_frame = qualified &&
             match destination {
-                SourceDestination::FileFrame => true,
+                SourceDestination::FileFrame | SourceDestination::DeferredGlobal => true,
                 SourceDestination::Current => {
                     self.scan_scope_is_global() && self.resolver.file_frame_is_global()
                 },
@@ -2342,10 +2602,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // Sourced names originate in another file, so they have no binding site
         // here. Anchor the overwrite range at the `source()` call instead.
         // Cache caller-relative coverage so the walk uses the same decision.
-        for (name, export_coverage) in &mut resolution.exports {
+        for (name, export_coverage) in &mut exports {
             let in_doubt = private && writes.kinds(name).contains(WriteKinds::GLOBAL);
-            let tracked = destination != SourceDestination::Untracked && !in_doubt;
-            let callee = resolution.callees.get(name).copied().unwrap_or_default();
+            // A binding between the body and the global frame hides the
+            // import from the body without undoing it, so the name stays
+            // bound but neither its value nor its callee kind holds.
+            let shadowed = destination == SourceDestination::DeferredGlobal &&
+                self.inherited_local_may_bind(name);
+            let tracked = destination != SourceDestination::Untracked && !in_doubt && !shadowed;
+            let callee = callees.get(name).copied().unwrap_or_default();
             let kind = if tracked &&
                 !self.is_vetoed_in(frame, name) &&
                 self.scan.order == ScanOrder::AtSite &&
@@ -2361,7 +2626,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.mark_untracked(name);
             }
             if !kind.skips(UseKind::Function) {
-                resolution.callees.remove(name);
+                callees.remove(name);
             }
             // Even full coverage in the sourced file can't rule out an
             // earlier binding here if the export may be global instead.
@@ -2385,7 +2650,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 continue;
             }
             let constant = if tracked && self.scan.order == ScanOrder::AtSite {
-                resolution.constants.get(name).and_then(|constant| {
+                constants.get(name).and_then(|constant| {
                     let value = constant.holds_in(global_frame)?;
                     Some((value, constant.requires_global_frame))
                 })
@@ -2406,8 +2671,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             self.unknown_write();
         }
 
-        let mut occurrences = Vec::with_capacity(resolution.packages.len());
-        for package in &resolution.packages {
+        let mut attaches = Vec::with_capacity(packages.len());
+        for package in packages {
             // A function or lazy NSE scope has no pinned caller. Its
             // forwarded packages can mask a callee but cannot establish a
             // new declaration. File hooks share the file's arena scope.
@@ -2415,7 +2680,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.scopes[self.current_scope].kind.is_lazy();
             // Full coverage applies only to paths that reach the call. A
             // forwarded attach can still end at the close of an `if` arm.
-            let occurrence = self.record_attach(package, source_range, coverage);
+            let occurrence = self.record_attach(&package, source_range, coverage);
             if mask_only {
                 self.scan.mask_only_attaches.insert(occurrence);
                 self.scan.attached_so_far.include(AttachSite {
@@ -2424,15 +2689,26 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     occurrence,
                 });
             }
-            occurrences.push(occurrence);
+            attaches.push(AttachedPackage {
+                package: package.into_boxed_str(),
+                occurrence,
+            });
         }
-        occurrences
+        SourcedTarget {
+            url,
+            exports,
+            callees,
+            attaches,
+        }
     }
 
     /// Account for a global write reported by a file sourced into a private
     /// frame. If only eager blocks separate the call from a global file
     /// frame, the write can change that frame but not the intervening ones.
     /// This holds even for disputed blocks (see [`Self::source_destination()`]).
+    /// In a function body of a script, the write changes the inherited
+    /// frame, which stands for the global frame (see
+    /// [`SourceDestination::DeferredGlobal`]).
     /// If the file frame is global but the scan can't update it directly,
     /// as in a hook, propagate the invalidation on each block exit. Without
     /// a tracked destination, a delayed write must veto the name file-wide.
@@ -2442,16 +2718,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// also report it as [`WriteKinds::NON_EXPORTED`], making importers
     /// invalidate intervening frames the global write can't reach.
     fn possible_global_write(&mut self, name: &str, lazy: bool) {
-        let file_global =
-            self.current_scope == ScopeId::from(0) && self.resolver.file_frame_is_global();
-        if file_global && self.in_file_blocks() {
+        let in_blocks = self.in_file_blocks() || self.in_body_blocks();
+        if in_blocks && self.resolver.file_frame_is_global() {
             self.possible_write_unsummarized(TrackedFrame::File, name);
             if lazy {
                 self.scan.bound_so_far.veto(TrackedFrame::File, name);
             }
             return;
         }
-        if file_global {
+        if self.current_scope == ScopeId::from(0) && self.resolver.file_frame_is_global() {
             self.mark_untracked(name);
         }
         if lazy {
@@ -2459,7 +2734,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
-    /// Only a fully covered attach joins the current order. An unconfirmed
+    /// Only fully covered attaches join the chosen order (see
+    /// [`Self::replayed_attach_region()`]). An unconfirmed
     /// attach can still mask a callee but cannot witness a diagnostic, and
     /// it may attach a package other than `package`. An attach of a package
     /// already attached on every path leaves it in place, so it cannot
@@ -2654,6 +2930,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// The site must belong to the same scope as the definition. For a
     /// global `source()` in a script block, [`Self::walk_source_call()`]
     /// records the import in file scope, not in the block.
+    ///
+    /// In a function body, a tracked global import binds neither a local
+    /// nor a name at file load time. Record it in `body_globals` instead of
+    /// `bound_anywhere` so the walk can build the body's `GlobalView`. A
+    /// function defined in the body can run after the import, so its scan
+    /// still finds the import as a lazy shadow there.
     fn record_sites_in(
         &mut self,
         frame: TrackedFrame,
@@ -2662,8 +2944,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         competitor: Option<EffectSite>,
     ) {
         if frame == TrackedFrame::File {
-            stdext::soft_assert!(self.in_file_blocks());
-            self.scan.bound_anywhere[ScopeId::from(0)].add(name, site, competitor);
+            if self.in_file_blocks() {
+                self.scan.bound_anywhere[ScopeId::from(0)].add(name, site, competitor);
+            } else {
+                stdext::soft_assert!(self.in_body_blocks());
+                self.scan
+                    .body_globals
+                    .entry(self.current_scope)
+                    .or_insert_with(BindingSites::new)
+                    .add(name, site, competitor);
+            }
             return;
         }
         for frame in self.scan.open_scopes.iter_mut().rev() {
@@ -2793,8 +3083,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
     fn summarize_write_in(&mut self, frame: TrackedFrame, name: &str) {
         // In a lazy unit, `TrackedFrame::File` is the inherited seed, not the
-        // file's frame, and the first summary is the unit's own.
-        stdext::soft_assert!(frame == TrackedFrame::Current || self.in_file_blocks());
+        // file's frame, and the first summary is the unit's own. A global
+        // write from a function body changes neither the body's frame nor a
+        // block's, which are the frames its summaries describe.
+        stdext::soft_assert!(
+            frame == TrackedFrame::Current || self.in_file_blocks() || self.in_body_blocks()
+        );
+        if frame == TrackedFrame::File && !self.in_file_blocks() {
+            return;
+        }
         let summary = match frame {
             TrackedFrame::Current => self.scan.write_summaries.last_mut(),
             TrackedFrame::File => self.scan.write_summaries.first_mut(),
@@ -2930,6 +3227,31 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
+    /// Like an eager `local()` block with a known environment, the helper
+    /// has a fresh frame that catches returns and scans queued hooks before
+    /// it closes. The walk doesn't visit `body` at the call, so it needs no
+    /// local binding sites here. `frame` identifies the same frame in the
+    /// body's own scan (see [`OpenScope::frame`]).
+    pub(super) fn scan_fresh_block(&mut self, body: &AnyRExpression, frame: TextRange) {
+        self.scan.bound_so_far.push_frame(true);
+        self.scan.write_summaries.push(NameSet::default());
+        let watermark = self.scan.deferred_bodies.len();
+        let owner = self.scan.frames.enter();
+        self.scan.open_scopes.push(OpenScope {
+            kind: ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Eager),
+            bindings: BindingSites::new(),
+            frame: Some(frame),
+        });
+        let end = body.syntax().text_trimmed_range().end();
+        LoopVisitor::<Scan>::in_region(self, Evaluation::Isolated, body, |this| {
+            LoopVisitor::<Scan>::in_return_target(this, end, |this| this.scan_expression(body));
+            this.scan_deferred_bodies_reaching(watermark, None);
+        });
+        self.scan.frames.current = owner;
+        self.leave_block();
+        self.scan.open_scopes.pop();
+    }
+
     fn is_vetoed(&self, name: &str) -> bool {
         self.is_vetoed_in(TrackedFrame::Current, name)
     }
@@ -2944,6 +3266,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Unordered hooks and file-wide `<<-` targets prevent trusting the
     /// imported function, as does a region whose code may run again after
     /// a rebinding or in an environment the scan can't identify.
+    ///
+    /// A `true` result also keeps a call from entering a known helper, whose
+    /// name is definitely bound here. A `false` result alone doesn't allow
+    /// entry (see [`Self::helper_at_call()`]).
     pub(super) fn has_ordinary_rebinding(&self, sym: &str) -> bool {
         let state = &self.scan.bound_so_far;
         self.scan.order != ScanOrder::AtSite ||
@@ -2961,24 +3287,66 @@ fn names_unknown_binding(name: &str) -> bool {
     name.contains('\\')
 }
 
-/// What the scan resolved a single call to, for the walk to reuse. A call can
-/// carry several of these at once.
+/// The range that identifies a call frame of `function`. The walk gives
+/// the function scope this range, so `current_frame_identity()` in the
+/// body's own scan and a helper evaluation of the body agree on the frame.
+pub(super) fn frame_identity(function: &RFunctionDefinition) -> TextRange {
+    function.syntax().text_trimmed_range()
+}
+
+/// The treatment of `quoted`'s arguments when an enclosing `eval()` runs
+/// `block`, the expression `quoted` returns, in the caller's frame. The
+/// other arguments are ordinary.
+pub(super) fn evaluated_block_arguments(
+    quoted: &RCall,
+    block: TextRange,
+) -> Option<Vec<ArgumentEffect>> {
+    let arguments = quoted.arguments().ok()?;
+    let arguments = arguments
+        .items()
+        .iter()
+        .map(|item| {
+            let is_block = item
+                .ok()
+                .and_then(|arg| arg.value())
+                .is_some_and(|value| value.syntax().text_trimmed_range() == block);
+            ArgumentEffect {
+                uncertain: false,
+                delayed_value: false,
+                effect: is_block.then_some(ResolvedArgumentEffect::EvalQ {
+                    env: EvalEnv::Current,
+                    timing: EvalTiming::Eager,
+                }),
+                elsewhere: false,
+                unplaced: false,
+                order: ArgumentOrder::Written,
+                competitor_catches_return: false,
+                also_captured: false,
+            }
+        })
+        .collect();
+    Some(arguments)
+}
+
+/// A call can have several effects. The walk takes `lookups` and `arguments`
+/// from the scan before visiting the arguments. `walk_semantic_call()`
+/// applies the call's own effects after the arguments' writes.
 ///
 /// - `arguments`: the per-argument evaluation effects the call resolved to,
 ///   filled in flow order and consumed once by the walk.
 /// - `attach`: the package a `library()`/`require()` call attaches, recognized
 ///   shadow-aware on the resolve path. The walk reads it back to emit a scoped
 ///   `SemanticCall::Attach`.
-/// - `source`: the files a recognized `source()` call brings in, each with its
-///   resolution.
+/// - `source`: one entry per resolved file in load order, plus an entry for
+///   each unresolved path in its original position.
 /// - `assign`: the bindings `assign()`-like calls create in the current scope.
 /// - `lookups`: the function lookups the callee adds at its arguments, taken
 ///   once by the walk.
 #[derive(Default)]
-pub(super) struct CallResolution {
+pub(super) struct CallRecord {
     pub(super) continuation: CalleeContinuation,
     pub(super) arguments: ArgumentEffects,
-    pub(super) attach: Option<(String, Option<PathCoverage>, AttachOccurrence)>,
+    pub(super) attach: Option<(AttachedPackage, Option<PathCoverage>)>,
     pub(super) source: Vec<SourcedFile>,
     /// All targets of a load-time `source()` call share this attach input.
     pub(super) operation_input: Option<OperationInput>,
@@ -2998,6 +3366,23 @@ pub(super) struct CallResolution {
     /// callee's early return. Use this flag, not `return_early`, to record
     /// the `CalleeUsage::Effects` dependency.
     pub(super) transfers_control: bool,
+    /// The operations of a known helper the scan evaluated at this call,
+    /// for the walk to replay here. Taken once by the walk.
+    pub(super) invocation: Option<Box<InvocationRecord>>,
+    /// The files that evaluations of the enclosing helper sourced at this
+    /// `source()` call and the scan added as possible imports (see
+    /// `scan_observed_imports()`).
+    pub(super) observed_imports: Vec<ObservedImport>,
+}
+
+impl CallRecord {
+    /// Whether this call's decision relied on its callee's own effects: an
+    /// attach, a `source()`, or a transfer of control. A sourcing file that
+    /// masks the callee can undo each: if it masks `return()` with an
+    /// ordinary function, code the scan treated as unreachable may run.
+    pub(super) fn consumes_effects(&self) -> bool {
+        self.attach.is_some() || !self.source.is_empty() || self.transfers_control
+    }
 }
 
 /// A function lookup at an argument with proven placement, from
@@ -3028,8 +3413,14 @@ pub(super) enum SourceDestination {
     /// A global `source()` inside an eager block of a standalone script
     /// writes to the script's frame, even if the block is disputed.
     FileFrame,
+    /// A global `source()` in a function body of a standalone script, with
+    /// only eager blocks in between, writes to the global frame when the
+    /// body runs. The body's analysis tracks that frame as its inherited
+    /// frame. The walk records the imports in the body's private view of
+    /// the global frame, not in the script's flow (see `GlobalView`).
+    DeferredGlobal,
     /// The scan can't locate the global environment from here, as in a
-    /// function body or a package file's `local()` block. It records the
+    /// lazy NSE body or a package file's `local()` block. It records the
     /// imports in the current frame without trusting their values.
     Untracked,
 }
@@ -3053,15 +3444,38 @@ pub(super) struct FileExit {
     pub(super) unplaced_writes: NameSet,
 }
 
-/// A single file a `source()` call brings in: its statically-extracted path and
-/// the resolution the scan computed for it (`None` when it didn't resolve).
+/// One entry per file, with the original `source()` path. Files from the
+/// same directory share that path. If no file resolves, the scan keeps one
+/// entry with `target` set to `None` for diagnostics.
 #[derive(Clone)]
 pub(super) struct SourcedFile {
     pub(super) coverage: Option<PathCoverage>,
     pub(super) path: String,
-    pub(super) resolution: Option<SourceResolution>,
-    /// The occurrence of each package in `resolution.packages`, in order.
-    pub(super) attaches: Vec<AttachOccurrence>,
+    pub(super) target: Option<SourcedTarget>,
+}
+
+/// The part of a [`SourceResolution`] the walk needs. Only the scan uses
+/// the file's constants and write summary.
+#[derive(Clone)]
+pub(super) struct SourcedTarget {
+    pub(super) url: Url,
+    /// Each export's coverage at the `source()` call, not at the end of the
+    /// sourced file.
+    pub(super) exports: Vec<(String, Option<PathCoverage>)>,
+    /// Only exports that a bare call can skip in the destination frame.
+    pub(super) callees: FxHashMap<String, ExportFact<CalleeKind>>,
+    /// Attach occurrences in load order, including repeated packages.
+    pub(super) attaches: Vec<AttachedPackage>,
+}
+
+/// A package and the evaluation that attaches it. The name alone doesn't
+/// identify the attach, since one call can attach a package several times.
+#[derive(Clone)]
+pub(super) struct AttachedPackage {
+    // A helper's record holds one pair per attach. On 64-bit targets the
+    // pair takes 24 bytes with `Box<str>` and 32 with `String`.
+    pub(super) package: Box<str>,
+    pub(super) occurrence: AttachOccurrence,
 }
 
 /// Backs a [`CallContext`]'s [`ScopeContext`] with live scan state. Resolving
@@ -3172,6 +3586,10 @@ pub(super) struct FlowState {
     chain: Vec<Rc<FrameBindings>>,
     /// Hook order is unknown, so a sibling hook may have rebound a callee.
     unordered_hooks: bool,
+    /// The global writes of the helper being evaluated that reach this path
+    /// (see [`WriteFlow`]). Keep them with the bindings so snapshots, swaps
+    /// and joins carry both.
+    pub(super) writes: WriteFlow,
 }
 
 impl Default for FlowState {
@@ -3179,6 +3597,7 @@ impl Default for FlowState {
         Self {
             chain: vec![Rc::default()],
             unordered_hooks: false,
+            writes: WriteFlow::default(),
         }
     }
 }
@@ -3534,6 +3953,15 @@ pub(super) struct LocalLookup {
     pub(super) coverage: FrameCoverage,
     pub(super) competitor: Option<EffectSite>,
     pub(super) producers: Lookups,
+    /// For a bare call, the function it selects, if no nearer binding
+    /// competes and the frame that ends the lookup holds this function on
+    /// every path. The winning binding itself is recorded as a competitor
+    /// because a function value has kind `CalleeKind::Unknown`, so only the
+    /// frames before it can rule the function out.
+    ///
+    /// The frame that ends the lookup need not be the function's defining
+    /// frame: an alias copies the value into another frame.
+    pub(super) function: Option<KnownFunction>,
 }
 
 impl FlowState {
@@ -3548,6 +3976,7 @@ impl FlowState {
             return lookup;
         }
         for (index, frame) in self.chain.iter().enumerate().rev() {
+            let nearer_competitor = lookup.competitor.is_some();
             let coverage = if let Some(binding) = frame.callees.get(name) {
                 let skip = binding.kind.skips(kind);
                 if skip {
@@ -3564,6 +3993,12 @@ impl FlowState {
             };
             if coverage.ends_path() || index == 0 {
                 lookup.coverage = coverage;
+                if coverage.ends_path() && kind == UseKind::Function && !nearer_competitor {
+                    lookup.function = match frame.values.get(name) {
+                        Some(FlowValue::Function(function)) => Some(*function),
+                        _ => None,
+                    };
+                }
                 break;
             }
         }
@@ -3574,6 +4009,7 @@ impl FlowState {
         FlowState {
             chain: vec![Rc::new(FrameBindings::inherited(seed.names)), Rc::default()],
             unordered_hooks: seed.unordered_hooks,
+            writes: WriteFlow::default(),
         }
     }
 
@@ -3625,7 +4061,7 @@ impl FlowState {
 
     /// A loop checks for overwrites in its own frame even when the scan
     /// has entered a nested block (see [`BackEdge::reaches()`]).
-    fn depth(&self) -> usize {
+    pub(super) fn depth(&self) -> usize {
         self.chain.len() - 1
     }
 
@@ -3662,7 +4098,7 @@ impl FlowState {
         self.status(name).is_some()
     }
 
-    fn has_unordered_hooks(&self) -> bool {
+    pub(super) fn has_unordered_hooks(&self) -> bool {
         self.unordered_hooks
     }
 
@@ -3882,7 +4318,16 @@ impl FlowState {
     /// Join another path's state at a branch or loop join, frame by frame:
     /// a name stays definitely bound in a frame only if it is on both paths,
     /// so a binding made on just one path becomes possible.
-    fn merge(&mut self, other: FlowState) {
+    fn merge(&mut self, mut other: FlowState) {
+        let writes = std::mem::take(&mut other.writes);
+        self.merge_frames(other);
+        self.writes.merge(writes);
+    }
+
+    /// [`Self::merge()`] without the helper evaluation's writes, for a
+    /// state whose writes are joined some other way, as at a loop exit
+    /// (see `leave_loop()`).
+    fn merge_frames(&mut self, other: FlowState) {
         stdext::soft_assert!(self.chain.len() == other.chain.len());
         for (mine, theirs) in self.chain.iter_mut().zip(other.chain) {
             if Rc::ptr_eq(mine, &theirs) {
@@ -4027,22 +4472,24 @@ enum FlowValue {
     /// records the same dependencies as evaluating its expression directly.
     Other(CalleeKind, Lookups),
     /// Every reaching path supplies the same function literal evaluated in
-    /// this file's top-level frame. Its callee kind is `CalleeKind::Unknown`,
+    /// the same frame of this scan. Its callee kind is `CalleeKind::Unknown`,
     /// the same as for a function value without an identity, so losing the
     /// identity at a join changes no callee decision.
-    Function(TopLevelFunction),
+    Function(KnownFunction),
 }
 
-/// A function literal evaluated in the file's top-level frame, which is
-/// therefore its defining environment. Identified by the literal's range, so
-/// two literals with the same text are different functions. The range is
-/// valid only for the scan of the file that contains it.
+/// A function's identity within one scan pairs the literal's range with
+/// its defining frame. The range distinguishes literals with identical
+/// text. The frame distinguishes closures over the same literal, as in
+/// `make(1)` and `make(2)` for `make <- function(x) function() x`.
 ///
-/// A literal in any other frame has no such identity: `make(1)` and
-/// `make(2)` for `make <- function(x) function() x` share a literal but not
-/// a defining environment.
+/// Each scan and each block frame gets a fresh `FrameId`. Neither part of
+/// the identity is valid outside the scan that recorded it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TopLevelFunction(TextRange);
+pub(super) struct KnownFunction {
+    range: TextRange,
+    frame: FrameId,
+}
 
 impl FlowValue {
     /// No evaluation determines the binding's current value, so earlier
@@ -4132,9 +4579,18 @@ pub(super) struct Actual {
     pub(super) placement: ActualPlacement,
     /// See `ArgumentEffect::competitor_catches_return`.
     competitor_catches_return: bool,
+    /// See `ArgumentEffect::also_captured`.
+    pub(super) also_captured: bool,
 }
 
 impl Actual {
+    pub(super) fn treatment(&self) -> Treatment {
+        Treatment {
+            placement: self.placement,
+            also_captured: self.also_captured,
+        }
+    }
+
     pub(super) fn evaluation(&self, env: EvalEnv, timing: EvalTiming) -> Evaluation {
         Evaluation::evalq(env, timing, self.uncertain, self.placement)
     }
@@ -4216,6 +4672,11 @@ impl Actual {
 pub(super) struct OpenScope {
     pub(super) kind: ScopeKind,
     pub(super) bindings: BindingSites,
+    /// Only a known fresh frame has an identity. Use the block's range for
+    /// a settled eager block and the function definition's range for a
+    /// helper, matching its function scope. Use `None` if the block may
+    /// share a frame or the scan can't identify it.
+    pub(super) frame: Option<TextRange>,
 }
 
 /// An attach evaluated outside a lazy scope and tracked across the file.
@@ -4294,6 +4755,10 @@ impl BindingSites {
             UseKind::Value => Some(evidence.site),
             UseKind::Function => evidence.competitor,
         }
+    }
+
+    pub(super) fn names(&self) -> impl Iterator<Item = &String> {
+        self.by_name.keys()
     }
 
     fn sites(&self) -> impl Iterator<Item = (&String, EffectSite, Option<EffectSite>)> {
@@ -4452,15 +4917,26 @@ impl<R: ImportsResolver> LoopVisitor<Scan> for SemanticIndexBuilder<R> {
             depth: self.scan.bound_so_far.depth(),
             calls: Vec::new(),
         });
+        self.record_invocation_loop_entry();
         matches!(expr, AnyRExpression::RForStatement(_))
     }
     fn leave_loop(
         &mut self,
         ends_on_exhaustion: bool,
         header: Option<Self::State>,
-        exit: Option<&mut Self::State>,
-        returned: Option<&mut Self::State>,
+        mut exit: Option<&mut Self::State>,
+        mut returned: Option<&mut Self::State>,
     ) {
+        // The joins below approximate the back edge for the scan's own
+        // bindings and attaches, and leave a helper evaluation's writes
+        // alone. Those take the exact loop carry here instead.
+        self.record_invocation_loop_exit(
+            header.as_ref().map(|header| &header.bindings.writes),
+            exit.as_deref_mut().map(|exit| &mut exit.bindings.writes),
+            returned
+                .as_deref_mut()
+                .map(|returned| &mut returned.bindings.writes),
+        );
         if let (Some(edge), Some(back)) = (self.scan.back_edges.pop(), &header) {
             self.flush_loop_disputes(edge, &back.bindings);
         }
@@ -4472,7 +4948,7 @@ impl<R: ImportsResolver> LoopVisitor<Scan> for SemanticIndexBuilder<R> {
             returned
                 .attaches
                 .include_unordered(&header.attaches, prefix);
-            returned.bindings.merge(header.bindings.clone());
+            returned.bindings.merge_frames(header.bindings.clone());
         }
         // No fixed point: a write on a previous iteration can veto an exit value.
         if let (Some(exit), Some(header)) = (exit, header) {
@@ -4488,7 +4964,7 @@ impl<R: ImportsResolver> LoopVisitor<Scan> for SemanticIndexBuilder<R> {
             } else {
                 exit.attaches.include_unordered(&header.attaches, prefix);
             }
-            exit.bindings.merge(header.bindings);
+            exit.bindings.merge_frames(header.bindings);
         }
     }
     fn repeated(&mut self, expr: &AnyRExpression) {
@@ -4516,7 +4992,6 @@ mod tests {
     use super::ScanEnv;
     use super::ScanOrder;
     use super::StaticValue;
-    use super::TopLevelFunction;
     use super::TrackedFrame;
     use super::UseKind;
     use crate::builder::body_names::tests::first_function;
@@ -4735,7 +5210,7 @@ mod tests {
 
     fn held_function(state: &FlowState, name: &str) -> Option<TextRange> {
         match state.visible_value(name).as_deref() {
-            Some(FlowValue::Function(TopLevelFunction(range))) => Some(*range),
+            Some(FlowValue::Function(function)) => Some(function.range),
             _ => None,
         }
     }

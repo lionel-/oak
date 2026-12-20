@@ -14,6 +14,7 @@ use oak_db::PackageFiles;
 use oak_db::Root;
 use oak_db::RootKind;
 use oak_ide::find_references;
+use oak_ide::goto_definition;
 use oak_ide::prepare_rename;
 use oak_ide::rename;
 use oak_package_metadata::namespace::Namespace;
@@ -197,6 +198,32 @@ fn test_rename_from_super_assignment_in_a_body() {
         range(31, 32),
         range(49, 50),
     ]);
+}
+
+/// `f()` runs after `x <- 2`, so its `<<-` sets `run()`'s `x` to 1 and
+/// `run()` returns 1. The read can see `x <<- 1` as well as `x <- 2`, so a
+/// rename from the read or from either of these writes must edit all
+/// three. Oak drops the `<<-` from the read. Renaming `x <- 2` and the read
+/// alone makes `run()` return 2. Renaming `x <- 0` alone is safe, since
+/// `x <- 2` replaces it before `f()` runs.
+#[test]
+#[ignore = "known gap: a `<<-` from a closure called after a later write to its target in the defining function doesn't reach the function's read"]
+fn test_rename_links_a_closure_super_assignment_after_a_later_write() {
+    let source = "run <- function() { x <- 0; f <- function() x <<- 1; x <- 2; f(); x }\n";
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "test.R", source);
+    let site = |needle: &str| {
+        let start = source.find(needle).unwrap() as u32;
+        range(start, start + 1)
+    };
+    let linked = vec![site("x <<-"), site("x <- 2"), site("x }")];
+    for needle in ["x <<-", "x <- 2", "x }"] {
+        let edits = rename(&db, file, site(needle).start(), "renamed").unwrap();
+        assert_eq!((needle, edit_ranges(&edits)), (needle, linked.clone()));
+    }
+    let targets = goto_definition(&db, file, site("x }").start());
+    let goto: Vec<_> = targets.iter().map(|target| target.focus_range).collect();
+    assert_eq!(goto, vec![site("x <<-"), site("x <- 2")]);
 }
 
 #[test]
@@ -499,6 +526,211 @@ fn test_rename_to_pre_wrapped_non_syntactic_name_agrees_across_sites() {
     ]);
 }
 
+// --- rename: code a helper evaluation may capture ---
+
+/// The first `f()` captures `y` through base `quote()`, the second
+/// evaluates it through `identity()`.
+const CAPTURED_ONCE: &str = "y <- 42L\nf <- function() quote(y)\nf()\nquote <- identity\nf()\n";
+
+#[test]
+fn test_rename_refuses_a_use_that_an_evaluation_may_capture() {
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "test.R", CAPTURED_ONCE);
+    let message = "Can't rename: `y` at test.R:2:23 may be captured as code rather than evaluated, so renaming it would change the captured expression.";
+    // From the binding, the rename closure reaches the evaluated use.
+    let err = rename(&db, file, offset(0), "z").unwrap_err();
+    assert_eq!(err.to_string(), message);
+    let cursor = offset_of(&db, file, "y)");
+    let err = rename(&db, file, cursor, "z").unwrap_err();
+    assert_eq!(err.to_string(), message);
+}
+
+/// One call of `f()` captures `y` and another evaluates it. In either
+/// order, rename refuses from the definition and from the use, while an
+/// unrelated local `y` in `g()` stays editable. A rebinding after the only
+/// call isn't a second call, and two functions that both evaluate `y`
+/// agree, so neither refuses.
+#[test]
+fn test_rename_refuses_captured_syntax_in_either_order() {
+    let unrelated = "g <- function() { y <- 3L; y }\n";
+    let rows = [
+        (
+            format!("y <- 42L\nf <- function() quote(y)\nf()\nquote <- identity\nf()\n{unrelated}"),
+            None,
+        ),
+        (
+            format!(
+                "y <- 42L\nquote <- identity\nf <- function() quote(y)\nf()\nquote <- 1L\nf()\n{unrelated}"
+            ),
+            None,
+        ),
+        (
+            format!("y <- 42L\nf <- function() quote(y)\nf()\nquote <- identity\n{unrelated}"),
+            Some(vec!["y <-"]),
+        ),
+        (
+            format!(
+                "y <- 42L\nquote <- identity\nf <- function() quote(y)\nf()\nquote <- function(x) x\nf()\n{unrelated}"
+            ),
+            Some(vec!["y <-", "y)"]),
+        ),
+    ];
+    for (source, expected) in rows {
+        let mut db = OakDatabase::new();
+        let file = upsert(&mut db, "test.R", &source);
+        let site = |needle: &str| {
+            let start = source.find(needle).unwrap() as u32;
+            range(start, start + 1)
+        };
+        let expected = expected.map(|needles| needles.into_iter().map(site).collect::<Vec<_>>());
+        let cursors: &[&str] = match expected {
+            Some(ref sites) if sites.len() == 1 => &["y <-"],
+            _ => &["y <-", "y)"],
+        };
+        for cursor in cursors {
+            let actual = rename(&db, file, site(cursor).start(), "z")
+                .ok()
+                .map(|edits| edit_ranges(&edits));
+            assert_eq!(
+                (source.as_str(), *cursor, actual),
+                (source.as_str(), *cursor, expected.clone())
+            );
+        }
+        let local = source.find("y <- 3L").unwrap() as u32;
+        let edits = rename(&db, file, offset(local), "z").unwrap();
+        let read = source.rfind("y }").unwrap() as u32;
+        assert_eq!(
+            (source.as_str(), edit_ranges(&edits)),
+            (source.as_str(), vec![
+                range(local, local + 1),
+                range(read, read + 1),
+            ])
+        );
+    }
+}
+
+/// `eval(quote(y))` evaluates `y` without calling `quote()` as an ordinary
+/// callee. Against an evaluation that returns `y` as a symbol, in either
+/// order, rename refuses from both ends. Evaluations that agree keep the
+/// ordinary edit.
+#[test]
+fn test_rename_refuses_a_use_that_an_eval_of_a_quote_reads_and_another_call_captures() {
+    let body = "f <- function() eval(quote(y))\n";
+    let rows = [
+        (
+            format!("y <- 42L\n{body}f()\neval <- identity\nf()\n"),
+            None,
+        ),
+        (
+            format!("y <- 42L\neval <- identity\n{body}f()\neval <- 1L\nf()\n"),
+            None,
+        ),
+        (format!("y <- 42L\n{body}f()\n"), Some(vec!["y <-", "y))"])),
+        (
+            format!("y <- 42L\n{body}f()\nf()\n"),
+            Some(vec!["y <-", "y))"]),
+        ),
+    ];
+    for (source, expected) in rows {
+        let mut db = OakDatabase::new();
+        let file = upsert(&mut db, "test.R", &source);
+        let site = |needle: &str| {
+            let start = source.find(needle).unwrap() as u32;
+            range(start, start + 1)
+        };
+        let expected = expected.map(|needles| needles.into_iter().map(site).collect::<Vec<_>>());
+        for cursor in ["y <-", "y))"] {
+            let actual = rename(&db, file, site(cursor).start(), "z")
+                .ok()
+                .map(|edits| edit_ranges(&edits));
+            assert_eq!(
+                (source.as_str(), cursor, actual),
+                (source.as_str(), cursor, expected.clone())
+            );
+        }
+    }
+}
+
+#[test]
+fn test_rename_beside_code_an_evaluation_may_capture() {
+    // `f` and `quote` are outside the captured argument.
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "test.R", CAPTURED_ONCE);
+    let cursor = offset_of(&db, file, "f <-");
+    let edits = rename(&db, file, cursor, "g").unwrap();
+    assert_eq!(edit_ranges(&edits), vec![
+        range(9, 10),
+        range(34, 35),
+        range(56, 57),
+    ]);
+
+    // A single evaluation captures `y`, so the capture holds no use of it.
+    let source = "y <- 42L\nf <- function() quote(y)\nf()\n";
+    let file = upsert(&mut db, "single.R", source);
+    let edits = rename(&db, file, offset(0), "z").unwrap();
+    assert_eq!(edit_ranges(&edits), vec![range(0, 1)]);
+}
+
+#[test]
+fn test_rename_keeps_argument_lookups_and_the_caller_bypass_of_a_called_helper() {
+    let mut db = OakDatabase::new();
+    let source = "target <- function(x) x\nrun <- function() lapply(1, target)\nrun()\n";
+    let file = upsert(&mut db, "lookup.R", source);
+    let argument = source.rfind("target").unwrap() as u32;
+    let edits = rename(&db, file, offset(0), "other").unwrap();
+    assert_eq!(edit_ranges(&edits), vec![
+        range(0, 6),
+        range(argument, argument + 6),
+    ]);
+
+    let source = "run <- function() {\n  eval(quote(x <- 1))\n  x\n}\nrun()\n";
+    let file = upsert(&mut db, "bypass.R", source);
+    let def = source.find("x <-").unwrap() as u32;
+    let read = source.rfind('x').unwrap() as u32;
+    let edits = rename(&db, file, offset(read), "z").unwrap();
+    assert_eq!(edit_ranges(&edits), vec![
+        range(def, def + 1),
+        range(read, read + 1)
+    ]);
+}
+
+/// Known gap: `bquote()` evaluates the hole `.(y)` and captures `z`,
+/// while `identity()` evaluates both names. Oak should refuse to rename
+/// `z` in either order. With capture first it edits only the definition,
+/// breaking the read. With evaluation first it edits both sites, changing
+/// the captured expression. Both calls evaluate `y`, so renaming it at
+/// both sites is correct.
+#[test]
+fn test_rename_in_a_capture_with_holes_that_an_evaluation_reads_is_a_known_gap() {
+    let site = |source: &str, needle: &str| {
+        let start = source.find(needle).unwrap() as u32;
+        range(start, start + 1)
+    };
+    let capture_first =
+        ". <- identity\ny <- 1L\nz <- 2L\nf <- function() bquote(.(y) + z)\nf()\nbquote <- identity\nf()\n";
+    let evaluation_first =
+        ". <- identity\ny <- 1L\nz <- 2L\nbquote <- identity\nf <- function() bquote(.(y) + z)\nf()\nbquote <- 1L\nf()\n";
+    let unrelated = format!("{capture_first}g <- function() {{ z <- 3L; z }}\n");
+    for (source, z_today) in [
+        (capture_first, vec!["z <-"]),
+        (evaluation_first, vec!["z <-", "z)"]),
+        (unrelated.as_str(), vec!["z <-"]),
+    ] {
+        let mut db = OakDatabase::new();
+        let file = upsert(&mut db, "test.R", source);
+        let z = site(source, "z <-").start();
+        let edits = rename(&db, file, z, "w").unwrap();
+        let expected: Vec<_> = z_today.iter().map(|needle| site(source, needle)).collect();
+        assert_eq!((source, edit_ranges(&edits)), (source, expected));
+        let y = site(source, "y <-").start();
+        let edits = rename(&db, file, y, "w").unwrap();
+        assert_eq!(
+            (source, edit_ranges(&edits)),
+            (source, vec![site(source, "y <-"), site(source, "y)"),])
+        );
+    }
+}
+
 // --- rename: cross-file workspace scripts ---
 
 #[test]
@@ -544,6 +776,163 @@ fn test_rename_spans_both_sourcing_files() {
         (b, range(0, 3)),
         (b, range(b_use, b_use + 3)),
     ]);
+}
+
+/// The sites a rename of `p` edits from each site of `p` in `main.R`,
+/// `a.R`, `b.R` and `h.R`, each site shown as its line with the name in
+/// brackets. `None` when Oak refuses the rename.
+fn renames_of_p(main: &str) -> Vec<(String, Option<Vec<String>>)> {
+    let sources = [
+        ("main.R", main),
+        ("a.R", "p <- 'a'\n"),
+        ("b.R", "p <- 'b'\n"),
+        ("h.R", "y <- p\n"),
+    ];
+    let mut db = OakDatabase::new();
+    let files: Vec<_> = sources
+        .iter()
+        .map(|(name, contents)| upsert(&mut db, name, contents))
+        .collect();
+    place_in_workspace_scripts(&mut db, files.clone());
+    let shown = |file: oak_db::File, start: usize| {
+        let Some(index) = files.iter().position(|candidate| *candidate == file) else {
+            panic!("Edit outside the fixture");
+        };
+        let (name, contents) = sources[index];
+        let line_start = contents[..start].rfind('\n').map_or(0, |at| at + 1);
+        let line_end = contents[start..]
+            .find('\n')
+            .map_or(contents.len(), |at| start + at);
+        format!(
+            "{name}: {}[p]{}",
+            &contents[line_start..start],
+            &contents[start + 1..line_end]
+        )
+    };
+    let mut actual = Vec::new();
+    for (file, (_, contents)) in files.iter().zip(sources) {
+        for (start, _) in contents.match_indices('p') {
+            let bytes = contents.as_bytes();
+            let is_name_char = |at: usize| bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_';
+            if (start > 0 && is_name_char(start - 1)) ||
+                (start + 1 < bytes.len() && is_name_char(start + 1))
+            {
+                continue;
+            }
+            let edits = rename(&db, *file, offset(start as u32), "q")
+                .ok()
+                .map(|edits| {
+                    let mut edits: Vec<_> = edits
+                        .iter()
+                        .map(|edit| shown(edit.file, usize::from(edit.range.start())))
+                        .collect();
+                    edits.sort();
+                    edits
+                });
+            actual.push((shown(*file, start), edits));
+        }
+    }
+    actual.sort();
+    actual
+}
+
+/// Cursors that rename the same sites, and those sites. `None` when Oak
+/// refuses the rename.
+type RenameGroup = (&'static [&'static str], Option<&'static [&'static str]>);
+
+/// The scan doesn't settle a bare `source` callee in a loop, so its imports
+/// are possible writes. The read after the call reaches every file the loop
+/// sources, and a rename from any end links them all. Known gap: in R the
+/// first loop exits only after `a.R`, so `b.R` can't reach the read. A `<<-` that assigns the helper's own `p`
+/// stays out of the file's links.
+#[test]
+fn test_rename_through_a_loop_in_a_called_helper() {
+    const ENTRY: &str = "main.R: [p] <- 0";
+    const READ: &str = "main.R: z <- [p]";
+    const A: &str = "a.R: [p] <- 'a'";
+    const B: &str = "b.R: [p] <- 'b'";
+    const H: &str = "h.R: y <- [p]";
+    const SUPER: &str = "main.R: [p] <<- 'super'";
+    const LOCAL: &str = "main.R: [p] <- 1";
+    const NEAR: &str = "main.R: local([p] <<- 'near')";
+    let rows: &[(&str, &[RenameGroup])] = &[
+        (
+            "p <- 0\nh <- function() {\nrepeat {\nsource('a.R')\nif (c) break\nsource('b.R')\n}\n}\nh()\nz <- p\n",
+            &[
+                (&[ENTRY, READ, A, B], Some(&[A, B, ENTRY, READ])),
+                // Nothing sources `h.R`, so its `p` is unbound.
+                (&[H], None),
+            ],
+        ),
+        (
+            "p <- 0\nh <- function() {\nrepeat {\nsource('a.R')\np <<- 'super'\nsource('h.R')\nif (c) break\nsource('b.R')\n}\n}\nh()\nz <- p\n",
+            &[(
+                &[ENTRY, SUPER, READ, A, B, H],
+                Some(&[A, B, H, ENTRY, SUPER, READ]),
+            )],
+        ),
+        (
+            "p <- 0\nh <- function() {\np <- 1\nrepeat {\nsource('a.R')\nlocal(p <<- 'near')\nsource('h.R')\nif (c) break\nsource('b.R')\n}\n}\nh()\nz <- p\n",
+            &[
+                (&[ENTRY, READ, A, B, H], Some(&[A, B, H, ENTRY, READ])),
+                (&[LOCAL], Some(&[LOCAL])),
+                (&[NEAR], Some(&[NEAR])),
+            ],
+        ),
+    ];
+    for (main, groups) in rows {
+        let mut expected: Vec<(String, Option<Vec<String>>)> = groups
+            .iter()
+            .flat_map(|(cursors, edits)| {
+                cursors.iter().map(move |cursor| {
+                    let mut edits: Option<Vec<String>> =
+                        edits.map(|edits| edits.iter().map(|edit| edit.to_string()).collect());
+                    if let Some(edits) = edits.as_mut() {
+                        edits.sort();
+                    }
+                    (cursor.to_string(), edits)
+                })
+            })
+            .collect();
+        expected.sort();
+        assert_eq!((*main, renames_of_p(main)), (*main, expected));
+    }
+}
+
+/// `source` holds `base::source()`, so each `source('a.R')` sets the global
+/// `y` to `7L` before the read, which returns `7L`. As for a direct
+/// `source('a.R')`, the read and `a.R`'s `y` must rename together, apart
+/// from the script's `y <- 42L`. Oak doesn't recognize the alias, so the
+/// read follows `y <- 42L`. Renaming that pair makes the read return `42L`.
+#[test]
+#[ignore = "known gap: a call through `source <- base::source` isn't recognized as `source()`"]
+fn test_rename_through_an_alias_of_base_source_follows_the_sourced_file() {
+    for main_source in [
+        "y <- 42L; source <- base::source; source('a.R'); y",
+        "y <- 42L; run <- function() { source <- base::source; source('a.R'); y }; run()",
+        "y <- 42L; run <- function() { child <- function() { source <- base::source; source('a.R'); y }; child() }; run()",
+    ] {
+        let mut db = OakDatabase::new();
+        let main = upsert(&mut db, "main.R", main_source);
+        let a = upsert(&mut db, "a.R", "y <- 7L");
+        place_in_workspace_scripts(&mut db, vec![main, a]);
+        let written = main_source.find("y <-").unwrap() as u32;
+        let read = main_source.rfind('y').unwrap() as u32;
+        let rename_from = |file: File, start: u32| {
+            let mut edits = edit_pairs(&rename(&db, file, offset(start), "renamed").unwrap());
+            edits.sort_by_key(|(file, range)| (*file != main, range.start()));
+            edits
+        };
+        let pair = vec![(main, range(read, read + 1)), (a, range(0, 1))];
+        assert_eq!(
+            (main_source, rename_from(main, read), rename_from(a, 0)),
+            (main_source, pair.clone(), pair)
+        );
+        assert_eq!(
+            (main_source, rename_from(main, written)),
+            (main_source, vec![(main, range(written, written + 1))])
+        );
+    }
 }
 
 #[test]

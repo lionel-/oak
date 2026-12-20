@@ -187,6 +187,16 @@ impl Probe {
 
 const REFUSED: &[&str] = &["refused"];
 
+/// A possible lookup of `'target'` (`^1`) that reaches `target <-` (`^0`).
+fn helper_lookup() -> Vec<Probe> {
+    vec![
+        goto(Mark(1), &["^0"]),
+        refs(Mark(0), &["^0", "^1"]),
+        rename_to(Mark(0), "g", &["^0=>g", "^1=>'g'"]),
+        rename_to(Mark(1), "g", &["^0=>g", "^1=>'g'"]),
+    ]
+}
+
 #[test]
 fn declared_lookups_at_arguments_for_navigation_and_rename() {
     let programs: Vec<(&str, Vec<Probe>)> = vec![
@@ -287,6 +297,52 @@ fn declared_lookups_at_arguments_for_navigation_and_rename() {
         (
             "lapply <- 1; ^f <- function(x) x; lapply(xs, ^\"f\")",
             vec![goto(Mark(1), &["^0"])],
+        ),
+        // One evaluation of `run()` calls base `lapply()`, which looks the
+        // string up, and the other calls a function without a declaration.
+        // The lookup is possible, from either end.
+        (
+            "^target <- function(x) x; lapply <- function(X, FUN) NULL; \
+                run <- function() lapply(1, ^'target'); run(); lapply <- 1L; run()",
+            helper_lookup(),
+        ),
+        (
+            "^target <- function(x) x; lapply <- 1L; \
+                run <- function() lapply(1, ^'target'); run(); \
+                lapply <- function(X, FUN) NULL; run()",
+            helper_lookup(),
+        ),
+        (
+            "^target <- function(x) x; run <- function() lapply(1, ^'target'); \
+                run(); library(mask); run()",
+            helper_lookup(),
+        ),
+        // `environment()` selects the frame of `run()`. Lookup starts
+        // there and reaches `target` in the enclosing global frame.
+        (
+            "^target <- function(x) x; do.call <- function(what, args, envir) NULL; \
+                run <- function() do.call(^'target', list(1), envir = environment()); \
+                run(); do.call <- 1L; run()",
+            helper_lookup(),
+        ),
+        // Controls: every evaluation calls `mask::lapply()`, or none runs
+        // after the attach.
+        (
+            "^target <- function(x) x; run <- function() lapply(1, ^'target'); \
+                library(mask); run()",
+            vec![
+                goto(Mark(1), &[]),
+                refs(Mark(0), &["^0"]),
+                rename_to(Mark(0), "g", &["^0=>g"]),
+            ],
+        ),
+        (
+            "^target <- function(x) x; run <- function() lapply(1, ^'target'); library(mask)",
+            vec![
+                goto(Mark(1), &[]),
+                refs(Mark(0), &["^0"]),
+                rename_to(Mark(0), "g", &["^0=>g"]),
+            ],
         ),
         // The fallback follows the ordinary value of the argument. A
         // function or a scalar string needs none.
@@ -1285,6 +1341,13 @@ impl Setup {
         let mut db = OakDatabase::new();
         let base = install_library_package(&mut db, "base", BASE_EXPORTS, "base.R", BASE);
         let pkg = install_library_package(&mut db, "pkg", &["f"], "pkg.R", "f <- function(x) x\n");
+        install_library_package(
+            &mut db,
+            "mask",
+            &["lapply"],
+            "mask.R",
+            "lapply <- function(X, FUN, ...) NULL\n",
+        );
         install_library_package(&mut db, "front", &[], "front.R", "");
         install_library_package(
             &mut db,

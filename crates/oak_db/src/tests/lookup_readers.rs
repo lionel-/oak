@@ -254,6 +254,9 @@ fn test_top_level_scope_with_a_local_write_and_an_unresolved_source() {
     });
 }
 
+/// The global `source()` imports into the body's view of the global frame,
+/// so the read takes the possible local, then the import at file scope. The
+/// local arm adds nothing to the global step, which is definite.
 #[test]
 fn test_function_scope_with_a_local_write_and_a_resolved_forward() {
     let mut db = TestDb::new();
@@ -269,7 +272,10 @@ fn test_function_scope_with_a_local_write_and_a_resolved_forward() {
         readers(&db, files[0], last(&db, files[0], "filter")),
         Readers {
             goto: strings(&["main.R:2:13", "helper.R:1:1"]),
-            paths: paths(&[("own", &["definitions main.R:2:13,helper.R:1:1"])]),
+            paths: paths(&[("own", &[
+                "definitions main.R:2:13?",
+                "definitions helper.R:1:1",
+            ])]),
             uncertain_attach: false,
             packages: strings(&[]),
             supplying_package: None,
@@ -1047,10 +1053,36 @@ fn test_top_level_read_under_a_pinned_source_call() {
     });
 }
 
+/// The body's `source()` can run at any call of `load()`, so the read keeps
+/// the end-of-file alternative. The known call `load()` adds the view at
+/// that call, where `filter <- 1` is definite.
 #[test]
 fn test_top_level_read_under_a_function_body_source_call() {
     let readers = sourced_readers(
         "load <- function() source(\"helper.R\")\nfilter <- 1\nload()\n",
+        "filter\n",
+        "filter",
+    );
+    assert_eq!(readers, Readers {
+        goto: strings(&["stats.R:1:1", "main.R:2:1"]),
+        paths: paths(&[
+            ("own", &["definitions stats stats.R:1:1"]),
+            ("main.R", &["definitions main.R:2:1"]),
+            ("main.R", &[
+                "definitions main.R:2:1?",
+                "definitions stats stats.R:1:1"
+            ])
+        ]),
+        uncertain_attach: false,
+        packages: strings(&["stats"]),
+        supplying_package: None,
+    });
+}
+
+#[test]
+fn test_top_level_read_under_an_uncalled_function_body_source_call() {
+    let readers = sourced_readers(
+        "load <- function() source(\"helper.R\")\nfilter <- 1\n",
         "filter\n",
         "filter",
     );
@@ -1091,10 +1123,32 @@ fn test_function_body_read_under_a_pinned_source_call() {
     });
 }
 
+/// The known call `load()` adds the deferred view of that call. It agrees
+/// with the end-of-file alternative the body's `source()` keeps.
 #[test]
 fn test_function_body_read_under_a_function_body_source_call() {
     let readers = sourced_readers(
         "load <- function() source(\"helper.R\")\nfilter <- 1\nload()\n",
+        "g <- function() filter\n",
+        "filter",
+    );
+    assert_eq!(readers, Readers {
+        goto: strings(&["stats.R:1:1", "main.R:2:1"]),
+        paths: paths(&[
+            ("own", &["definitions stats stats.R:1:1"]),
+            ("main.R", &["definitions main.R:2:1"]),
+            ("main.R", &["definitions main.R:2:1"])
+        ]),
+        uncertain_attach: false,
+        packages: strings(&["stats"]),
+        supplying_package: None,
+    });
+}
+
+#[test]
+fn test_function_body_read_under_an_uncalled_function_body_source_call() {
+    let readers = sourced_readers(
+        "load <- function() source(\"helper.R\")\nfilter <- 1\n",
         "g <- function() filter\n",
         "filter",
     );

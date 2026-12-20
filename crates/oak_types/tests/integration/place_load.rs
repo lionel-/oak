@@ -204,20 +204,23 @@ fn test_top_level_read_of_a_binding_the_sourcing_file_reassigns_is_its_value_at_
     assert_eq!(type_at(&db, files[1], "x"), shown("1L"));
 }
 
-/// `load()` sources `defs.R` while `x` is `1L`. The sourcing file is read
-/// through its end-of-file bindings, where `x` is `"after"`, which a
-/// top-level read in `defs.R` can't see, so the read is `Unknown`.
+/// At `load()`, the top-level read in `defs.R` sees `x <- 1L`. The body's
+/// `source()` also allows calls at unknown times. The end-of-file binding
+/// `x <- "after"` doesn't establish what the top-level read saw, so this
+/// alternative contributes `Unknown`. Without `load()`, only `Unknown`
+/// remains.
 #[test]
-fn test_top_level_read_through_a_function_body_source_is_unknown() {
-    let mut db = OakDatabase::new();
-    let files = workspace_scripts(&mut db, &[
-        (
-            "main.R",
-            "x <- 1L\nload <- function() source(\"defs.R\")\nload()\nx <- \"after\"\n",
-        ),
-        ("defs.R", "y <- x\n"),
-    ]);
-    assert_eq!(type_at(&db, files[1], "x"), shown("Unknown"));
+fn test_top_level_read_through_a_function_body_source_gains_the_value_at_a_known_call() {
+    for (call, expected) in [("load()\n", "1L | Unknown"), ("", "Unknown")] {
+        let mut db = OakDatabase::new();
+        let main =
+            format!("x <- 1L\nload <- function() source(\"defs.R\")\n{call}x <- \"after\"\n");
+        let files = workspace_scripts(&mut db, &[
+            ("main.R", main.as_str()),
+            ("defs.R", "y <- x\n"),
+        ]);
+        assert_eq!((call, type_at(&db, files[1], "x")), (call, shown(expected)));
+    }
 }
 
 /// `leaf.R` runs under `mid.R` sourced either from `a.R`, where `x` is `1L`,

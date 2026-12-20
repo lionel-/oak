@@ -204,6 +204,13 @@ impl<'db> CalleePoint<'db> {
                 (index.scope_at(head.start()).0, head.start(), kind)
             },
         };
+        // Compare a helper's lookup in the context of the outer call, but
+        // keep the inner head's use kind and the continuation computed
+        // during that evaluation.
+        let (scope, offset) = match dependency.evaluated_at() {
+            Some(call) => (index.scope_at(call.start()).0, call.start()),
+            None => (scope, offset),
+        };
         let name = dependency.name();
         let mut shared = dependency.continuation().shared();
         if let Some(lazy) = index.enclosing_lazy_scope(scope) {

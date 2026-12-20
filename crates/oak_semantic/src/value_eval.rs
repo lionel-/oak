@@ -73,6 +73,8 @@ pub struct CalleeImport {
     /// reports it when `ambiguity` is `None`. An `EffectSite::Unconfirmed`
     /// site needs a witness from a loop's back edge.
     pub(crate) local_competitor: Option<EffectSite>,
+    /// See [`CalleeResolution::sees_entry_attaches`].
+    pub(crate) sees_entry_attaches: bool,
 }
 
 /// An exactly evaluated value paired with the import lookups that produced it.
@@ -524,6 +526,7 @@ impl CallContext<'_> {
             local_competitor: resolution
                 .local_competitor
                 .filter(|_| resolution.handler().is_some_and(Declaration::has_value)),
+            sees_entry_attaches: resolution.sees_entry_attaches,
         });
     }
 }

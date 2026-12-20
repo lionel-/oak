@@ -2000,6 +2000,7 @@ dependencies = [
  "anyhow",
  "biome_rowan",
  "biome_text_size",
+ "indexmap",
  "itertools 0.15.0",
  "log",
  "oak_core",

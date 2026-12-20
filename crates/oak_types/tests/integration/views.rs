@@ -150,29 +150,34 @@ fn test_loader_sibling_at_end_of_file_and_lazy_caller_at_source() {
 
 /// A top-level read under a function-body `source()` call runs while the
 /// call runs, so the sourcing file is an eager file read, possible because
-/// the call might not run in front of the read.
+/// the call might not run in front of the read. The known call `load()`
+/// adds the view at that call, where `x` is definite.
 #[test]
 fn test_file_layer_of_an_eager_sourcing_path_is_an_eager_file_read() {
-    let mut db = OakDatabase::new();
-    let files = workspace_scripts(&mut db, &[
-        (
-            "main.R",
-            "load <- function() source(\"helper.R\")\nx <- 1\nload()\n",
-        ),
-        ("helper.R", "x\n"),
-    ]);
-    assert_eq!(
-        views_at(&db, files[1], "x\n"),
-        lines(&[
-            "own",
-            "bindings: unbound",
-            "package: unbound",
-            "from main.R",
-            "bindings: unbound",
-            "eager file main.R: possible",
-            "package: unbound"
-        ])
-    );
+    let eager_file = [
+        "from main.R",
+        "bindings: unbound",
+        "eager file main.R: possible",
+        "package: unbound",
+    ];
+    let at_call = [
+        "from main.R",
+        "bindings: unbound",
+        "source call main.R: definite",
+    ];
+    let own = ["own", "bindings: unbound", "package: unbound"];
+    for (call, views) in [
+        ("load()\n", [&own[..], &at_call, &eager_file].concat()),
+        ("", [&own[..], &eager_file].concat()),
+    ] {
+        let mut db = OakDatabase::new();
+        let main = format!("load <- function() source(\"helper.R\")\nx <- 1\n{call}");
+        let files = workspace_scripts(&mut db, &[("main.R", main.as_str()), ("helper.R", "x\n")]);
+        assert_eq!(
+            (call, views_at(&db, files[1], "x\n")),
+            (call, lines(&views))
+        );
+    }
 }
 
 /// A top-level read under a top-level `source()` call reads the sourcing file

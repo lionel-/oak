@@ -1,6 +1,7 @@
 mod contrib;
 mod cycle_results;
 mod db;
+mod deferred_global_source;
 mod environment;
 mod environment_packages;
 mod file;
@@ -22,6 +23,7 @@ mod file_visible_names;
 mod frame_bindings;
 mod function;
 mod fuzz;
+mod helper_invocation;
 mod identifier;
 mod identity;
 mod inputs;

@@ -32,6 +32,16 @@ impl ActualPlacement {
     }
 }
 
+/// Both passes must visit the argument on the same paths and in the same
+/// frame.
+#[derive(Clone, Copy)]
+pub(super) struct Treatment {
+    pub(super) placement: ActualPlacement,
+    /// Another evaluation of the call captures the actual whole, so the
+    /// visit happens on a possible path only.
+    pub(super) also_captured: bool,
+}
+
 pub(super) enum Evaluation {
     Immediate,
     PossibleArgument,
@@ -239,6 +249,23 @@ pub(super) trait LoopVisitor<Pass>: Sized {
             self.resume(exit, value.syntax().text_trimmed_range().end());
         }
         result
+    }
+
+    /// Whole capture skips the argument entirely. Unlike uncertain frame
+    /// placement, it preserves the entry attaches and cursor as well as the
+    /// bindings on the skipped path.
+    fn in_treatment<T>(
+        &mut self,
+        treatment: Treatment,
+        value: &AnyRExpression,
+        visit: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        if treatment.also_captured {
+            return self.on_possible_path(value, |this| {
+                this.in_actual(treatment.placement, value, visit)
+            });
+        }
+        self.in_actual(treatment.placement, value, visit)
     }
 
     /// `bquote()` evaluates each hole with `eval()`, which catches

@@ -346,6 +346,10 @@ pub struct ArgumentEffect {
     /// it as a body. A `return()` can therefore end that body instead of
     /// leaving the enclosing return target.
     pub(crate) competitor_catches_return: bool,
+    /// One helper evaluation captures this argument whole and another
+    /// evaluates it. Visit it on a possible path and keep its range so a
+    /// rename can't change the captured code.
+    pub(crate) also_captured: bool,
 }
 
 /// An environment read and the code it places must agree on their order.
@@ -386,6 +390,17 @@ impl ArgumentEffect {
             }
         }
         self.competitor_catches_return |= catches && self.effect.is_none();
+        self.also_captured |= other.also_captured;
+    }
+
+    /// Captured as code with no hole evaluated, as by `quote()`.
+    pub(crate) fn captures_whole(&self) -> bool {
+        matches!(&self.effect, Some(ResolvedArgumentEffect::Quote { holes }) if holes.is_empty())
+    }
+
+    /// Evaluated in some frame, now or later, rather than captured.
+    pub(crate) fn is_evaluated(&self) -> bool {
+        !matches!(self.effect, Some(ResolvedArgumentEffect::Quote { .. }))
     }
 
     fn catches_return(&self) -> bool {

@@ -38,8 +38,8 @@ pub(crate) fn report(diagnostic: &SemanticDiagnostic) -> Diagnostic {
     }
 }
 
-/// The primary range is always the call site. The reason's competing site
-/// becomes a single annotation.
+/// The primary range is always the call site. The reason's competing site,
+/// if it has one, becomes a single annotation.
 fn ambiguous_callee_resolution(
     name: &str,
     call_range: TextRange,
@@ -48,27 +48,33 @@ fn ambiguous_callee_resolution(
     let (message, annotation) = match reason {
         AmbiguityReason::LazyShadow { overwrite_range } => (
             format!("R may call a different function if the assignment to `{name}` runs first."),
-            Annotation {
+            Some(Annotation {
                 range: *overwrite_range,
                 message: "This assignment may run before the call.".to_string(),
-            },
+            }),
         ),
         AmbiguityReason::ConditionalShadow { binding_range } => (
             format!("A conditional assignment to `{name}` may change which function R calls here."),
-            Annotation {
+            Some(Annotation {
                 range: *binding_range,
                 message: format!("`{name}` is assigned on this path."),
-            },
+            }),
         ),
         AmbiguityReason::ConditionalAttach {
             package,
             attach_range,
         } => (
             format!("Attaching `{package}` may change which function R calls for `{name}()`."),
-            Annotation {
+            Some(Annotation {
                 range: *attach_range,
                 message: format!("This call can attach `{package}`."),
-            },
+            }),
+        ),
+        AmbiguityReason::ConflictingArgumentTreatment => (
+            format!(
+                "Depending on the call to the enclosing function, an argument of `{name}()` is evaluated or captured as code.\nOak cannot tell which parts of the argument always run."
+            ),
+            None,
         ),
     };
 
@@ -76,7 +82,7 @@ fn ambiguous_callee_resolution(
         DiagnosticKind::AmbiguousCalleeResolution,
         message,
         call_range,
-        vec![annotation],
+        annotation.into_iter().collect(),
     )
 }
 

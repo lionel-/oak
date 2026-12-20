@@ -136,4 +136,12 @@ impl<'db> File {
             .analysis_range_at(scope.range(), offset)?;
         Some((self.scope(db, scope_id)?, range))
     }
+
+    /// Whether `range` overlaps an argument that one evaluation of a call
+    /// in a known helper captures whole and another evaluates. The index
+    /// analyzes the argument as evaluated, but editing it also changes the
+    /// captured code. Reads the whole semantic index.
+    pub fn overlaps_also_captured(self, db: &'db dyn Db, range: TextRange) -> bool {
+        self.semantic_index(db).overlaps_also_captured(range)
+    }
 }

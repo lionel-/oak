@@ -3987,12 +3987,12 @@ fn reaching_reads(source: &str, name: &str) -> Vec<Vec<String>> {
 }
 
 #[test]
-#[ignore = "A handler registered in a same-frame evaluated body runs after the code that follows the body"]
+#[ignore = "known gap: the definitions of a handler registered in a same-frame evaluated body don't reach the reads after the body"]
 fn test_value_same_frame_exit_handler_reaches_later_read() {
     // R runs the handler when `evalq()` ends, with or without `return()`,
-    // and sources `b.R` in both. Oak drains the handler with the enclosing
-    // unit, after `source(p)`, and follows `a.R`. A conservative answer
-    // leaves the path unknown and lets the handler's write reach the read.
+    // and sources `b.R` in both. The scan leaves the path unknown. The
+    // handler's write should also reach the read, but the walk doesn't put
+    // the handler's definitions on the paths that leave the body.
     for call in ["return()\n", ""] {
         let code =
             format!("p <- \"a.R\"\nevalq({{\n  on.exit(p <- \"b.R\")\n  {call}}})\nsource(p)\n");
@@ -7674,9 +7674,10 @@ reactive({
 }
 
 #[test]
-fn test_todo_effects_of_a_called_function_are_not_applied() {
-    // At runtime, `g()` attaches shiny before `reactive()` runs. The index does
-    // not infer local-function effects, so `reactive()` is not recognized as NSE.
+fn test_effects_of_a_called_function_are_applied() {
+    // `g()` attaches `shiny` before `reactive()` runs. Oak recognizes
+    // `reactive()` as NSE, so `x` binds in its scope just as it does
+    // after a top-level `library(shiny)`.
     let index = index_with_base(
         "\
 g <- function() library(shiny)
@@ -7687,16 +7688,148 @@ reactive({
 ",
     );
     let file = ScopeId::from(0);
+    let reactive = ScopeId::from(2);
 
-    assert_eq!(index.attached_packages_anywhere(), vec!["shiny"]);
+    assert_eq!(index.attached_packages_anywhere(), vec!["shiny", "shiny"]);
+    assert_eq!(index.attached_packages(), vec!["shiny"]);
+    let calls: Vec<_> = index
+        .semantic_calls()
+        .iter()
+        .map(|call| (call.range(), call.scope()))
+        .collect();
+    assert_eq!(calls, vec![
+        (TextRange::new(16.into(), 30.into()), ScopeId::from(1)),
+        (TextRange::new(31.into(), 34.into()), file),
+    ]);
+
+    assert_eq!(index.scope_ids().count(), 3);
+    assert!(index.symbols(file).get("x").is_none());
+    assert_eq!(
+        index.symbols(reactive).get("x").unwrap().flags(),
+        SymbolFlags::IS_BOUND
+    );
+
+    // Without the call, `reactive()` is an ordinary call.
+    let index = index_with_base(
+        "\
+g <- function() library(shiny)
+reactive({
+    x <- 1
+})
+",
+    );
     assert!(index.attached_packages().is_empty());
-
     assert_eq!(index.scope_ids().count(), 2);
     assert_eq!(
         index.symbols(file).get("x").unwrap().flags(),
         SymbolFlags::IS_BOUND
     );
 }
+
+/// An unidentified environment can supply a function that writes any name,
+/// in any frame. Even `with(w, 1)` therefore leaves exports and unplaced
+/// writes incomplete when evaluated, and a write inside `with()` is
+/// unplaced. A called helper reports the same writes as `local()`. An
+/// uncalled helper contributes only the writes its lazy scan reports to
+/// the file. In all forms, escaping writes with known targets keep their
+/// names.
+///
+/// A bare `globalenv()` is a lookup that a sourcing file may resolve
+/// differently, so the destination of `assign()` depends on it. That makes
+/// every kind of the report incomplete, including `GLOBAL` and `UNPLACED`,
+/// without adding `UNPLACED` to the named target `y`. `base::globalenv()`
+/// depends on no such lookup.
+#[test]
+fn test_a_called_helper_reports_the_exports_of_the_same_local_block() {
+    const NON_EXPORTED: WriteKinds = WriteKinds::NON_EXPORTED;
+    const SUPER: WriteKinds = WriteKinds::SUPER;
+    const GLOBAL: WriteKinds = WriteKinds::GLOBAL;
+    const UNPLACED: WriteKinds = WriteKinds::UNPLACED;
+    const NONE: WriteKinds = WriteKinds::empty();
+    let unknown_frame = NON_EXPORTED.union(UNPLACED);
+    let escaping = SUPER.union(GLOBAL);
+    // Each row gives the body and three export answers, in order, for
+    // direct evaluation, `local()` or a called helper, and an uncalled helper.
+    let rows: Vec<(&str, ExportAnswer, ExportAnswer, ExportAnswer)> = vec![
+        (
+            "with(w, 1)",
+            (unknown_frame, vec![]),
+            (unknown_frame, vec![]),
+            (NONE, vec![]),
+        ),
+        (
+            "with(w, y <- 1)",
+            (unknown_frame, vec![("y", UNPLACED)]),
+            (unknown_frame, vec![("y", unknown_frame)]),
+            (NONE, vec![]),
+        ),
+        (
+            "with(w, y <<- 1)",
+            (unknown_frame, vec![("y", SUPER.union(UNPLACED))]),
+            (unknown_frame, vec![("y", SUPER.union(UNPLACED))]),
+            (NONE, vec![("y", SUPER)]),
+        ),
+        (
+            "with(w, assign('y', 1, envir = globalenv()))",
+            (unknown_frame, vec![("y", unknown_frame.union(SUPER))]),
+            (unknown_frame, vec![("y", unknown_frame.union(SUPER))]),
+            (NONE, vec![("y", SUPER)]),
+        ),
+        (
+            "y <<- 1",
+            (NONE, vec![("y", SUPER)]),
+            (NONE, vec![("y", SUPER)]),
+            (NONE, vec![("y", SUPER)]),
+        ),
+        (
+            "assign('y', 1, envir = globalenv())",
+            (unknown_frame.union(GLOBAL), vec![("y", escaping)]),
+            (unknown_frame.union(GLOBAL), vec![(
+                "y",
+                escaping.union(NON_EXPORTED),
+            )]),
+            (NONE, vec![("y", SUPER)]),
+        ),
+        (
+            "assign('y', 1, envir = base::globalenv())",
+            (NONE, vec![("y", escaping)]),
+            (NON_EXPORTED, vec![("y", escaping.union(NON_EXPORTED))]),
+            (NONE, vec![("y", SUPER)]),
+        ),
+    ];
+    for (body, direct, block, uncalled) in rows {
+        for (code, expected) in [
+            (body.to_string(), direct),
+            (format!("local({{ {body} }})"), block.clone()),
+            (format!("f <- function() {{ {body} }}; f()"), block),
+            (format!("f <- function() {{ {body} }}"), uncalled),
+        ] {
+            let index = index_with_base(&code);
+            let writes = index.export_writes();
+            let mut targets: Vec<_> = writes
+                .targets()
+                .map(|(name, kinds)| (name.to_string(), kinds))
+                .collect();
+            targets.sort_by(|left, right| left.0.cmp(&right.0));
+            let expected = (
+                expected.0,
+                expected
+                    .1
+                    .into_iter()
+                    .map(|(name, kinds)| (name.to_string(), kinds))
+                    .collect::<Vec<_>>(),
+            );
+            assert_eq!(
+                (&code, writes.incomplete(), targets),
+                (&code, expected.0, expected.1)
+            );
+            assert_eq!(writes.has_dynamic_exports(), !expected.0.is_empty());
+        }
+    }
+}
+
+/// Incomplete export kinds and named targets with their kinds.
+type ExportAnswer = (WriteKinds, Vec<(&'static str, WriteKinds)>);
 
 // --- `on.exit` (Current + Lazy) ---
 

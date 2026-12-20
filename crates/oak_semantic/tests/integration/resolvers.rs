@@ -31,6 +31,8 @@ pub struct TestImportsResolver {
     always_attached: Vec<String>,
     /// Number of calls to [`ImportsResolver::resolve_effects()`] for bare names.
     consultations: Rc<Cell<usize>>,
+    /// Number of calls to [`ImportsResolver::attach_lookup()`].
+    attach_lookups: Rc<Cell<usize>>,
     /// `source()` paths this resolver knows, mapped to the names they export.
     sources: HashMap<String, SourceResolution>,
     /// Directory listings keyed by path and walk mode, so a declaration that
@@ -39,6 +41,7 @@ pub struct TestImportsResolver {
     /// Explicit exports keep locked-binding checks independent of the stubs,
     /// which describe call semantics rather than binding existence.
     exports: HashMap<String, Vec<String>>,
+    file_frame_is_global: bool,
 }
 
 impl TestImportsResolver {
@@ -57,10 +60,19 @@ impl TestImportsResolver {
         Self {
             always_attached,
             consultations: Rc::new(Cell::new(0)),
+            attach_lookups: Rc::new(Cell::new(0)),
             sources: HashMap::new(),
             source_dirs: HashMap::new(),
             exports: HashMap::new(),
+            file_frame_is_global: false,
         }
+    }
+
+    /// Treat the file frame as the global environment, as for a script.
+    /// Oak can then track a helper's global `source()` imports at the call site.
+    pub fn with_global_file_frame(mut self) -> Self {
+        self.file_frame_is_global = true;
+        self
     }
 
     /// Declare that `package` exports `names`, making them locked `<<-`
@@ -78,6 +90,15 @@ impl TestImportsResolver {
     pub fn with_source(mut self, path: &str, names: &[&str]) -> Self {
         self.sources
             .insert(path.to_string(), source_resolution(path, names));
+        self
+    }
+
+    /// Register a sourced file like [`Self::with_source()`] that exports
+    /// nothing and attaches `packages` in order.
+    pub fn with_attaching_source(mut self, path: &str, packages: &[&str]) -> Self {
+        let mut resolution = source_resolution(path, &[]);
+        resolution.packages = packages.iter().map(|package| package.to_string()).collect();
+        self.sources.insert(path.to_string(), resolution);
         self
     }
 
@@ -127,6 +148,12 @@ impl TestImportsResolver {
     pub fn consultations(&self) -> Rc<Cell<usize>> {
         Rc::clone(&self.consultations)
     }
+
+    /// A handle to the attach lookup counter, read like
+    /// [`Self::consultations()`].
+    pub fn attach_lookups(&self) -> Rc<Cell<usize>> {
+        Rc::clone(&self.attach_lookups)
+    }
 }
 
 impl ImportsResolver for TestImportsResolver {
@@ -156,6 +183,10 @@ impl ImportsResolver for TestImportsResolver {
         bundled_declarations()
     }
 
+    fn file_frame_is_global(&self) -> bool {
+        self.file_frame_is_global
+    }
+
     fn attach_lookup(
         &mut self,
         name: &str,
@@ -163,6 +194,7 @@ impl ImportsResolver for TestImportsResolver {
         attached: &[String],
         changed: Range<usize>,
     ) -> AttachLookup {
+        self.attach_lookups.set(self.attach_lookups.get() + 1);
         let first = attached.iter().enumerate().rev().find(|(site, package)| {
             !self.always_attached.contains(package) &&
                 !attached[..*site].contains(package) &&

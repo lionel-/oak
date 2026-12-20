@@ -369,6 +369,7 @@ impl CallMatch<'_> {
                 order,
                 delayed_value: delayed.is_some_and(|(value, _)| argument.formal == Some(value)),
                 competitor_catches_return: false,
+                also_captured: false,
             });
         }
         Some(arguments)
@@ -994,6 +995,7 @@ fn inert_arguments(count: usize) -> Vec<ArgumentEffect> {
         order: ArgumentOrder::Written,
         delayed_value: false,
         competitor_catches_return: false,
+        also_captured: false,
     };
     vec![inert; count]
 }

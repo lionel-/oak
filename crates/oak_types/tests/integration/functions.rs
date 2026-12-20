@@ -14,6 +14,7 @@ use crate::support::type_at;
 use crate::support::type_in;
 use crate::support::upsert;
 use crate::support::workspace_package;
+use crate::support::workspace_scripts;
 
 #[test]
 fn test_function_values_display_their_headers() {
@@ -183,6 +184,113 @@ fn test_identity_distinguishes_literals_with_identical_text() {
         panic!("Expected two functions")
     };
     assert_eq!(union.elements(&db), &[first, second]);
+}
+
+/// The scan enters a helper through the literal its call head selects.
+/// That literal's identity is a member of the head's type, read where the
+/// call is. `x` shows that the call was entered: only `a.R` binds it.
+/// `(program, the literal the scan enters, the call head, a literal with
+/// the same text that the head doesn't select)`.
+#[test]
+fn test_an_entered_helper_is_a_member_of_its_call_head_type() {
+    let rows = [
+        // An alias keeps the literal after the original name is rebound.
+        (
+            "f <- function() source('a.R')\ng <- f\nf <- identity\ng()\nx\n",
+            "f <- function",
+            "g()",
+            None,
+        ),
+        (
+            "f <- function() source('a.R')\nh <- function() source('a.R')\nf()\nx\n",
+            "f <- function",
+            "f()",
+            Some("h <- function"),
+        ),
+        // A helper local to a deferred body.
+        (
+            "h <- function() source('a.R')\nrun <- function() {\n  f <- function() source('a.R')\n  f()\n  x\n}\n",
+            "f <- function",
+            "f()",
+            Some("h <- function"),
+        ),
+    ];
+    for (text, literal, head, other) in rows {
+        let mut db = OakDatabase::new();
+        let files = workspace_scripts(&mut db, &[("main.R", text), ("a.R", "x <- 1L\n")]);
+        let model = SemanticModel::new(&db, files[0]);
+        let at = |needle: &str| {
+            let Some(offset) = text.rfind(needle) else {
+                panic!("Missing {needle}")
+            };
+            let Some(ty) = model.type_at(TextSize::from(offset as u32)) else {
+                panic!("Missing type of {needle}")
+            };
+            ty
+        };
+        let entered = at(literal);
+        assert!(matches!(entered, Type::Function(_)));
+        let head_type = at(head);
+        assert_eq!((text, is_member(&db, head_type, entered)), (text, true));
+        if let Some(other) = other {
+            let other = at(other);
+            assert!(matches!(other, Type::Function(_)));
+            assert_ne!(other, entered);
+            assert_eq!((text, head_type.contains(&db, other)), (text, false));
+        }
+        assert_eq!((text, type_at(&db, files[0], "x\n")), (text, shown("1L")));
+    }
+}
+
+/// Whether `member` is `ty` itself or one of its union's elements. Unlike
+/// [`Type::contains()`], under which `Unknown` contains every function,
+/// `Unknown` adds no implicit members: a union of `Unknown` and an explicit
+/// literal still has that literal as a member, but no other function.
+fn is_member<'db>(db: &'db OakDatabase, ty: Type<'db>, member: Type<'db>) -> bool {
+    match ty {
+        Type::Union(union) => union.elements(db).contains(&member),
+        _ => ty == member,
+    }
+}
+
+/// A call head whose type is `Unknown`, or a union of `Unknown` and
+/// another literal, contains the helper's literal but doesn't have it as a
+/// member, so it can't show that the scan entered the helper.
+#[test]
+fn test_an_unknown_call_head_has_no_helper_member() {
+    for (text, unknown_alone) in [
+        ("f <- function() source('a.R')\ng <- e$f\ng()\n", true),
+        (
+            "f <- function() source('a.R')\nh <- function() 1\nif (k) g <- h else g <- e$f\ng()\n",
+            false,
+        ),
+    ] {
+        let mut db = OakDatabase::new();
+        let files = workspace_scripts(&mut db, &[("main.R", text), ("a.R", "x <- 1L\n")]);
+        let model = SemanticModel::new(&db, files[0]);
+        let at = |needle: &str| {
+            let Some(offset) = text.rfind(needle) else {
+                panic!("Missing {needle}")
+            };
+            let Some(ty) = model.type_at(TextSize::from(offset as u32)) else {
+                panic!("Missing type of {needle}")
+            };
+            ty
+        };
+        let entered = at("f <- function");
+        assert!(matches!(entered, Type::Function(_)));
+        let head_type = at("g()");
+        let includes_unknown = match head_type {
+            Type::Union(union) => union.elements(&db).contains(&Type::Unknown),
+            _ => false,
+        };
+        assert_eq!(
+            (text, head_type == Type::Unknown, includes_unknown),
+            (text, unknown_alone, !unknown_alone)
+        );
+        assert_eq!((text, head_type.contains(&db, entered)), (text, true));
+        assert_eq!((text, is_member(&db, head_type, entered)), (text, false));
+    }
 }
 
 #[test]

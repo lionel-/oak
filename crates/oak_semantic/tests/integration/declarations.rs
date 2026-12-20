@@ -190,8 +190,15 @@ fn test_environment_identities_that_cannot_place_a_block() {
 #[test]
 fn test_frame_mutation_and_timing_limits() {
     // The prepass does not see writes from a block through a captured frame.
-    let code = "f <- function() { p <- 'a.R'; e <- environment(); g <- function() evalq(p <- 'b.R', e); g(); source(p) }";
+    // R sources `b.R` here.
+    let code = "f <- function() { p <- 'a.R'; e <- environment(); g <- function(x) evalq(p <- 'b.R', e); g(1); source(p) }";
     assert_eq!(sourced_paths(code), ["a.R"]);
+    assert_eq!(nse_scopes(&index_with_base(code)), [UNIDENTIFIED_EAGER]);
+    // At `g()` the scan sees the write through the captured frame, so the
+    // earlier path is no longer exact. R sources `b.R`.
+    let code = "f <- function() { p <- 'a.R'; e <- environment(); g <- function() evalq(p <- 'b.R', e); g(); source(p) }";
+    assert!(sourced_paths(code).is_empty());
+    assert!(index_with_base(code).has_dynamic_source());
     assert_eq!(nse_scopes(&index_with_base(code)), [UNIDENTIFIED_EAGER]);
     // A replacement loses the root's identity but not its aliases'.
     let index = index_with_base(
@@ -632,8 +639,13 @@ fn test_candidate_reattach_in_lazy_body() {
     for (suffix, a, path) in [
         ("run()", (true, true), Some("a.R")),
         ("library(same); run()", (false, false), None),
-        // The scan uses the file's final search path, not the path at run().
-        ("run(); library(same)", (false, false), None),
+        // `run()` first attaches `same` after `quoter`, so lookup finds
+        // `same::f()` first and evaluates `a`. Reattaching `same` at file
+        // scope doesn't move it.
+        ("run(); library(same)", (true, true), Some("a.R")),
+        // Without the call, the body reads the file's final search path,
+        // where `same` is already attached.
+        ("library(same)", (false, false), None),
         // When k is true, quoter wins: the body's second attach does not
         // move same. The file attach has no witness in the body.
         ("if (k) library(same); run()", (false, true), None),
@@ -645,6 +657,71 @@ fn test_candidate_reattach_in_lazy_body() {
         assert_eq!((suffix, read_binding(&index, "b")), (suffix, (true, true)));
         assert_source_path(&index, path);
         assert!(index.diagnostics().is_empty());
+    }
+}
+
+#[test]
+fn test_candidate_observed_in_a_helper_directs_argument_matching() {
+    // The attach at the end of `run()` changes which `f()` a later call
+    // selects. The body's scan starts with the first observed choice and
+    // also considers the final search path. When the two disagree, `a`
+    // isn't an exact input. Without a call, `same::f()` alone can bind `a`.
+    let table = evalq_table();
+    let same_first =
+        "library(same); run <- function() { f(a <- 'a.R', b <- 1); source(a); library(quoter) }";
+    let quoter_first =
+        "library(quoter); run <- function() { f(a <- 'a.R', b <- 1); source(a); library(same) }";
+    for (code, a, also_captured, expected_diagnostics) in [
+        // `same::f()` evaluates `a` at `run()`, but the final search path
+        // selects `quoter::f()`.
+        (
+            format!("{same_first}; run()"),
+            (false, true),
+            vec![],
+            vec![],
+        ),
+        // The second evaluation selects `quoter::f()`, which captures `a`.
+        (
+            format!("{same_first}; run(); run()"),
+            (false, true),
+            vec!["a <- 'a.R'"],
+            vec![("ConflictingArgumentTreatment", "f(a <- 'a.R', b <- 1)")],
+        ),
+        (same_first.to_string(), (true, true), vec![], vec![]),
+        // The only evaluation captures `a`. Under that capture, the written
+        // evaluation through `same::f()` is a possible alternative that
+        // adds no definition.
+        (
+            format!("{quoter_first}; run()"),
+            (false, false),
+            vec![],
+            vec![],
+        ),
+        (
+            format!("{quoter_first}; run(); run()"),
+            (false, true),
+            vec!["a <- 'a.R'"],
+            vec![("ConflictingArgumentTreatment", "f(a <- 'a.R', b <- 1)")],
+        ),
+    ] {
+        let index = build_with(&code, TableResolver(&table));
+        let answer = crate::helper_observations::answer_of(&index, &code, "a");
+        let diagnostics: Vec<_> = answer
+            .diagnostics
+            .iter()
+            .map(|(reason, cause, _)| (*reason, *cause))
+            .collect();
+        assert_eq!(
+            (
+                code.as_str(),
+                read_binding(&index, "a"),
+                answer.also_captured,
+                diagnostics
+            ),
+            (code.as_str(), a, also_captured, expected_diagnostics)
+        );
+        let expected_path = (a == (true, true)).then_some("a.R");
+        assert_source_path(&index, expected_path);
     }
 }
 
@@ -984,24 +1061,49 @@ fn test_candidate_later_attach_in_lazy_body() {
 
 #[test]
 fn test_candidate_effect_warnings() {
-    let code = "run <- function() evalq(base::library(grid)); if (k) evalq <- identity; run()";
-    let index = index_with_base(code);
-    assert_eq!(semantic_call_kinds(&index), [&SemanticCallKind::Attach {
+    // The body's attach is listed in the body. The known call `run()` adds
+    // it again at the call, also unconditional, since both callees evaluate
+    // the argument.
+    let attach = SemanticCallKind::Attach {
         package: "grid".into(),
         region: AttachRegion::Unconditional,
-    }]);
-    // Known gap: neither callee warrants a warning because both evaluate
-    // the argument in the caller. Closing this gap needs a single rule for
-    // when to warn about an ambiguous callee. That rule is still open.
-    assert_eq!(index.diagnostics(), [
-        SemanticDiagnostic::AmbiguousCalleeResolution {
-            name: "evalq".into(),
-            call_range: TextRange::new(18.into(), 44.into()),
-            reason: AmbiguityReason::LazyShadow {
-                overwrite_range: TextRange::new(53.into(), 58.into()),
-            },
-        }
-    ]);
+    };
+    for (call, attaches) in [
+        ("; run()", vec![
+            (TextRange::new(24.into(), 43.into()), ScopeId::from(1)),
+            (TextRange::new(72.into(), 77.into()), ScopeId::from(0)),
+        ]),
+        ("", vec![(
+            TextRange::new(24.into(), 43.into()),
+            ScopeId::from(1),
+        )]),
+    ] {
+        let code =
+            format!("run <- function() evalq(base::library(grid)); if (k) evalq <- identity{call}");
+        let index = index_with_base(&code);
+        let calls: Vec<_> = index
+            .semantic_calls()
+            .iter()
+            .map(|semantic_call| {
+                assert_eq!(semantic_call.kind(), &attach);
+                (semantic_call.range(), semantic_call.scope())
+            })
+            .collect();
+        assert_eq!((call, calls), (call, attaches));
+        // Known gap: neither callee warrants a warning because both evaluate
+        // the argument in the caller. Closing this gap needs a single rule
+        // for when to warn about an ambiguous callee. That rule is still
+        // open. Evaluating the call reports nothing more.
+        assert_eq!(index.diagnostics(), [
+            SemanticDiagnostic::AmbiguousCalleeResolution {
+                name: "evalq".into(),
+                call_range: TextRange::new(18.into(), 44.into()),
+                reason: AmbiguityReason::LazyShadow {
+                    overwrite_range: TextRange::new(53.into(), 58.into()),
+                },
+            }
+        ]);
+    }
 }
 
 #[test]
@@ -2519,6 +2621,34 @@ fn test_return_operand_write_reaches_the_end_of_its_target() {
         );
         assert_eq!((call, sourced_paths(&code)), (call, Vec::<String>::new()));
     }
+}
+
+/// `leave()` binds `p` itself and then returns early, so the end of
+/// `evalq()` sees its write but not the one after it.
+#[test]
+fn test_a_call_that_returns_early_makes_its_own_write_first() {
+    let Some(base) = stubs::text("base") else {
+        panic!("Missing base stub")
+    };
+    let base = parse_stub(&parse(base, RParserOptions::default()).tree());
+    let source = "leave <- function(x, value) declare(oak({
+        Assign(.(x), .(value), envir = .(parent.frame()))
+        ReturnEarly(.(value))
+    }))";
+    let leaving = parse_stub(&parse(source, RParserOptions::default()).tree());
+    assert_eq!(leaving.diagnostics(), []);
+    let table = DeclarationTable::new([("base", &base), ("leaving", &leaving)]);
+
+    let code = "library(leaving); p <- 1; evalq({ leave('p', 2); p <- 3 }); p";
+    let index = build_with(code, TableResolver(&table));
+    let [(scope, site, _)] = index.uses_of("p")[..] else {
+        panic!("Expected one read of `p`")
+    };
+    let reaching: Vec<&str> = index
+        .reaching_definitions(scope, site)
+        .map(|(scope, id)| &code[Range::from(index.definitions(scope)[id].range())])
+        .collect();
+    assert_eq!(reaching, ["'p'"]);
 }
 
 #[test]

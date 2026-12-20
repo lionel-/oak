@@ -126,17 +126,25 @@ fn lazy_reads_after_source() {
             "",
             "1 | 2 | \"during\"",
         ),
-        // Known limits: the grandparent and the function-body caller
-        // should each add 2. Neither contributes a later write here.
+        // Known limit: the deferred read misses the grandparent's later
+        // `x <- 2`.
         (
             bound,
             "source('h.R')\n",
             "source('main.R')\nx <- 2\nf()\n",
             "1",
         ),
+        // `load()` sources `h.R` in the script's frame, so `f()` can see
+        // the later `x <- 2`. Without the call, `h.R` never runs.
         (
             bound,
-            "load <- function() source('h.R')\nload()\nx <- 2\nf()\n",
+            "load <- function() source('h.R')\nload()\n@x <- 2\nf()\n",
+            "",
+            "1 | 2",
+        ),
+        (
+            bound,
+            "load <- function() source('h.R')\nx <- 2\nf()\n",
             "",
             "1",
         ),
@@ -379,14 +387,27 @@ fn test_own_binding_on_some_paths_reaches_the_caller() {
     );
 }
 
-/// Known limit: with the default `local = FALSE`, `source()` evaluates
-/// `defs.R` in the global environment wherever the call sits, so at run time
-/// the read sees `main.R`'s later write. Only calls at a file's top level
-/// make it a top-level caller, so the answer stays `defs.R`'s own
-/// definition.
+/// With `local = FALSE`, `load()` sources `defs.R` globally, so a deferred
+/// read can see the later write in `main.R`. Oak considers both the known
+/// call and the body's end-of-file alternative. Without `load()`, `main.R`
+/// isn't a top-level caller and only the definition in `defs.R` remains.
 #[test]
-fn test_function_body_source_call_is_not_a_caller() {
+fn test_function_body_source_call_is_a_caller_only_through_a_known_call() {
     let main = format!("load <- function() source(\"defs.R\")\nload()\n{AFTER}");
+    assert_eq!(
+        readers(&[("defs.R", DEFS), ("main.R", &main)], 0),
+        Readers {
+            goto: strings(&["defs.R:1", "main.R:3"]),
+            paths: strings(&[
+                "own: defs.R:1 (definite)",
+                "from main.R: main.R:3 (possible), defs.R:1 (definite)",
+                "from main.R: main.R:3 (definite)",
+            ]),
+            help: (None, String::from("UserCode")),
+            ty: Some(String::from("1L | \"after\"")),
+        }
+    );
+    let main = format!("load <- function() source(\"defs.R\")\n{AFTER}");
     assert_eq!(
         readers(&[("defs.R", DEFS), ("main.R", &main)], 0),
         own_definition()

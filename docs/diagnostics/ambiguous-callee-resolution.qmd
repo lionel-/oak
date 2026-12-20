@@ -27,6 +27,19 @@ local <- identity
 
 R looks up `local` when you call `f()`, not when you define it. Oak points to the later assignment because it can't tell whether it runs before the call. Attaching a package on only one branch can also change which function R finds.
 
+## When calls of a function disagree
+
+```r
+y <- 42L
+quote <- identity
+f <- function() quote(y)
+f()
+quote <- 1L
+f()
+```
+
+The first call of `f()` evaluates `y` through `identity()` and returns `42L`. Before the second call, `quote` holds a number, so R skips it and calls `base::quote()`, which returns `y` as code. Oak points to `quote(y)` itself because the two calls disagree about whether its argument runs. Oak cannot tell which parts of the argument always run, so it treats each as one that may or may not run. It also refuses to rename `y`: renaming only the definition breaks the first call, and renaming both changes the code the second call returns.
+
 ## When Oak stays quiet
 
 Oak doesn't report uncertainty alone. The choice must affect an analysis decision, such as where an assignment belongs or which file a call to `source()` loads. If you assign `local <- identity` unconditionally before the block in the first example, Oak can follow that assignment without choosing between two interpretations.

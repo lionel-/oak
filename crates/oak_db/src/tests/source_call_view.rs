@@ -161,6 +161,16 @@ fn the_fuzz_probe_counts_load_time_operations() {
     assert_eq!(source_operation_count(files[0].semantic_index(&db)), 3);
 }
 
+#[test]
+fn the_fuzz_probe_counts_each_call_of_a_helper() {
+    // The two calls to `setup()` get distinct ranks. The written `source()`
+    // in the body has none.
+    let mut db = TestDb::new();
+    let main = "setup <- function() source('a.R')\nsetup()\nsetup()\n";
+    let files = scripts(&mut db, &[("w/main.R", main), ("w/a.R", "x <- 1\n")]);
+    assert_eq!(source_operation_count(files[0].semantic_index(&db)), 2);
+}
+
 /// Each load-time rank in `file`'s `Source` sites, once, in walk order.
 /// A directory call's targets appear together and share one rank.
 fn operation_ranks(db: &TestDb, file: File) -> Vec<SourceRank> {

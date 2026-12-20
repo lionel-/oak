@@ -10,7 +10,9 @@ use oak_core::syntax_ext::strip_parentheses;
 use super::control::LoopVisitor;
 use super::control::Scan;
 use super::frame_writes;
+use super::invocation::CallObservations;
 use super::named_head;
+use super::scan::evaluated_block_arguments;
 use super::scan::BackEdge;
 use super::scan::FlowState;
 use super::scan::ScanBindings;
@@ -36,6 +38,7 @@ use crate::effects::Effects;
 use crate::effects::FrameReads;
 use crate::effects::JoinedUses;
 use crate::effects::LookupFrames;
+use crate::effects::ObservedCallee;
 use crate::effects::ResolvedArgumentEffect;
 use crate::name_set::NameSet;
 use crate::resolver::ImportsResolver;
@@ -141,20 +144,31 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// arguments. Where a candidate looks a name up is read like the
     /// environments of other operations, at the call. Also return the
     /// environment arguments read, for the inherited-shadow check.
+    ///
+    /// Include observed callees as additional candidates, but read their
+    /// environment arguments at the written call. A lookup supplied only by
+    /// an observed callee is possible, not definite. Repeating an existing
+    /// candidate doesn't change its lookup.
     pub(super) fn join_argument_uses(
         &mut self,
         call: &RCall,
         resolution: &CalleeResolution,
+        observed: Option<&CallObservations>,
     ) -> (JoinedUses, FrameReads) {
         let is_global = self.scan_scope_is_global();
         let mut bindings = ScanBindings { builder: self };
         let mut ctx = CallContext::new(&mut bindings);
         let mut frames = LookupFrames::scan(&mut ctx, is_global);
+        let callees = observed
+            .into_iter()
+            .flat_map(|observed| &observed.callees)
+            .map(ObservedCallee::declaration);
         let uses = JoinedUses::new(
             call,
             resolution
                 .candidates()
-                .map(|candidate| candidate.declaration()),
+                .map(|candidate| candidate.declaration())
+                .chain(callees),
             &mut frames,
         );
         let reads = frames.into_reads();
@@ -172,6 +186,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         head: &CallHead,
         resolution: &CalleeResolution,
         uses: &JoinedUses,
+        observed: Option<&CallObservations>,
     ) -> CallEffects {
         let is_global = self.scan_scope_is_global();
         let transfer_site = self.is_transfer_site();
@@ -192,7 +207,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             }
         }
         let (effects, changes_arguments) =
-            self.match_call_effects(call, head, resolution, uses, selected, transfers);
+            self.match_call_effects(call, head, resolution, uses, selected, transfers, observed);
         if let (CallHead::Bare { name, kind, .. }, Some(competitor)) =
             (head, resolution.local_competitor)
         {
@@ -219,8 +234,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         uses: &JoinedUses,
         selected: Option<CallMatch>,
         transfers: bool,
+        observed: Option<&CallObservations>,
     ) -> (CallEffects, bool) {
-        let selection = if resolution.disputed() || resolution.has_possible_attach() {
+        let mut selection = if resolution.disputed() || resolution.has_possible_attach() {
             EffectSelection::Disputed
         } else if resolution.call_is_disputed() {
             EffectSelection::Unfixed
@@ -268,6 +284,28 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             let imports = ctx.into_callee_imports();
             argument_lookups |= !imports.is_empty();
             self.record_callee_imports(imports);
+        }
+        // Observations can change how arguments are treated and make the
+        // call disputed, but they don't select a different effect handler.
+        if let Some(observed) = observed.filter(|observed| !observed.callees.is_empty()) {
+            let mut bindings = ScanBindings { builder: self };
+            let mut ctx = CallContext::new(&mut bindings);
+            let matched = join_observed_treatments(call, arguments, &observed.callees, &mut ctx);
+            argument_lookups |= ctx.uses_imported_frame();
+            let imports = ctx.into_callee_imports();
+            argument_lookups |= !imports.is_empty();
+            self.record_callee_imports(imports);
+            arguments = matched.arguments;
+            if matched.disputed {
+                selection = selection.max(EffectSelection::Disputed);
+            }
+            if let (CallHead::Bare { name, .. }, true) = (head, matched.conflicting) {
+                self.record_ambiguity(
+                    name,
+                    call.syntax().text_trimmed_range(),
+                    AmbiguityReason::ConflictingArgumentTreatment,
+                );
+            }
         }
         let Some(call_match) = selected else {
             let mut effects = CallEffects {
@@ -641,11 +679,22 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// the walk never visits. The walk links the heads it does visit.
     /// Several effects can consume one lookup. Keep one dependency per call
     /// range and continuation, but report ambiguity only once per call.
-    fn record_callee_imports(&mut self, callee_imports: impl IntoIterator<Item = CalleeImport>) {
+    ///
+    /// A helper evaluation writes to scratch records, so it keeps the
+    /// lookups for the file's records instead (see
+    /// `consume_in_evaluation()`).
+    pub(super) fn record_callee_imports(
+        &mut self,
+        callee_imports: impl IntoIterator<Item = CalleeImport>,
+    ) {
         if self.scan.cursor.dead {
             return;
         }
         for import in callee_imports {
+            if self.scan.invocation.is_some() {
+                self.consume_in_evaluation(import);
+                continue;
+            }
             if !self.records.record_value_lookup(&import) {
                 continue;
             }
@@ -728,6 +777,190 @@ fn joined_arguments(
         rejected = false;
     }
     arguments
+}
+
+/// The written call's argument treatment after joining the treatments of
+/// the callees that helper evaluations selected at the call.
+struct ObservedMatch {
+    arguments: Option<Vec<ArgumentEffect>>,
+    /// The callees changed the treatment of some actual, so the call's
+    /// arguments are disputed.
+    disputed: bool,
+    /// One accepted callee captures an actual, whole or with holes, and
+    /// another evaluates it.
+    conflicting: bool,
+}
+
+/// The accepted treatments of one actual, folded in the order the callees
+/// were first selected.
+#[derive(Default)]
+struct ObservedActual {
+    /// The first accepted treatment, joined with the written one and then
+    /// with each later accepted treatment.
+    joined: Option<ArgumentEffect>,
+    /// The first treatment that evaluates the actual, joined with each
+    /// later one that doesn't capture it whole.
+    live: Option<ArgumentEffect>,
+    captured_whole: bool,
+    captured_with_holes: bool,
+    /// A callee at this call evaluates the actual. The `eval(quote(y))`
+    /// shortcut doesn't count: what decides there is the callee of the
+    /// enclosing `eval()`, whose own written lookup reports any ordinary
+    /// ambiguity at that call.
+    evaluated_by_callee: bool,
+}
+
+impl ObservedActual {
+    fn add(&mut self, treatment: &ArgumentEffect, written: &ArgumentEffect, shortcut: bool) {
+        match &mut self.joined {
+            Some(joined) => joined.join_treatment(treatment),
+            None => {
+                let mut joined = treatment.clone();
+                joined.join_treatment(written);
+                joined.uncertain |= written.uncertain;
+                self.joined = Some(joined);
+            },
+        }
+        if treatment.captures_whole() {
+            self.captured_whole = true;
+            return;
+        }
+        if treatment.is_evaluated() {
+            self.evaluated_by_callee |= !shortcut;
+        } else {
+            self.captured_with_holes = true;
+        }
+        match &mut self.live {
+            Some(live) => {
+                live.join_treatment(treatment);
+                live.uncertain |= treatment.uncertain;
+            },
+            None if treatment.is_evaluated() => self.live = Some(treatment.clone()),
+            None => {},
+        }
+    }
+
+    /// If one callee captures the actual whole and another evaluates it,
+    /// keep the first evaluation's frame and timing and mark the actual as
+    /// also captured instead of joining the capture into it. A capture
+    /// with holes uses the ordinary join.
+    fn finish(self, written: &ArgumentEffect) -> ArgumentEffect {
+        if self.captured_whole && !self.captured_with_holes {
+            if let Some(mut live) = self.live {
+                live.also_captured = true;
+                if !written.captures_whole() {
+                    live.join_treatment(written);
+                    live.uncertain |= written.uncertain;
+                }
+                return live;
+            }
+        }
+        // With no accepted callee, keep the written scopes. A rejection
+        // alone doesn't establish evaluation.
+        self.joined.unwrap_or_else(|| ArgumentEffect {
+            uncertain: true,
+            ..written.clone()
+        })
+    }
+
+    fn is_conflicting(&self) -> bool {
+        self.evaluated_by_callee && (self.captured_whole || self.captured_with_holes)
+    }
+}
+
+/// Match each observed callee against the written call in the written
+/// context and fold its treatment into each actual. The first callee that
+/// accepts the call supplies the representative treatment. The other
+/// callees and the body's own match join it as alternatives, preserving
+/// any uncertainty in that match. Rejected or unconfirmed callees only add
+/// uncertainty.
+///
+/// Neither the body's own match nor a rejection establishes a conflict
+/// between capture and evaluation (see [`ObservedActual::finish()`]).
+fn join_observed_treatments(
+    call: &RCall,
+    written: Option<Vec<ArgumentEffect>>,
+    callees: &[ObservedCallee],
+    ctx: &mut CallContext<'_>,
+) -> ObservedMatch {
+    let all_ordinary = callees
+        .iter()
+        .all(|callee| matches!(callee, ObservedCallee::Named(_)) && callee.handler().is_none());
+    if written.is_none() && all_ordinary {
+        return ObservedMatch {
+            arguments: None,
+            disputed: false,
+            conflicting: false,
+        };
+    }
+    let count = call.arguments().map_or(0, |args| args.items().len());
+    let written = written.unwrap_or_else(|| vec![ArgumentEffect::default(); count]);
+    let mut actuals: Vec<ObservedActual> =
+        written.iter().map(|_| ObservedActual::default()).collect();
+    let mut has_unknown = false;
+    for callee in callees {
+        // A rejected match or unconfirmed callee makes the treatment
+        // uncertain without establishing either capture or evaluation.
+        let Some(arguments) = observed_treatment(call, callee, count, ctx) else {
+            has_unknown = true;
+            continue;
+        };
+        let shortcut = matches!(callee, ObservedCallee::EvaluatedBlock { .. });
+        for ((actual, written), treatment) in actuals.iter_mut().zip(&written).zip(&arguments) {
+            actual.add(treatment, written, shortcut);
+        }
+    }
+    let conflicting = actuals.iter().any(ObservedActual::is_conflicting);
+    let mut disputed = false;
+    let arguments = actuals
+        .into_iter()
+        .zip(&written)
+        .map(|(actual, written)| {
+            let mut actual = actual.finish(written);
+            if has_unknown {
+                actual.uncertain = true;
+            }
+            disputed |= actual.also_captured ||
+                actual.uncertain != written.uncertain ||
+                actual.effect != written.effect;
+            actual
+        })
+        .collect();
+    ObservedMatch {
+        arguments: Some(arguments),
+        disputed,
+        conflicting,
+    }
+}
+
+/// Match `callee` against the written call, reading any environment
+/// argument in the written context rather than the evaluation's. `None`
+/// means the treatment is unknown.
+fn observed_treatment(
+    call: &RCall,
+    callee: &ObservedCallee,
+    count: usize,
+    ctx: &mut CallContext<'_>,
+) -> Option<Vec<ArgumentEffect>> {
+    match callee {
+        ObservedCallee::Unconfirmed => return None,
+        ObservedCallee::EvaluatedBlock { block } => {
+            return evaluated_block_arguments(call, *block);
+        },
+        ObservedCallee::Named(_) => {},
+    }
+    let Some(declaration) = callee.handler() else {
+        return Some(vec![ArgumentEffect::default(); count]);
+    };
+    let call_match = CallMatch::new(declaration, call);
+    if call_match.is_rejected() {
+        return None;
+    }
+    Some(
+        call_match
+            .argument_effects(ctx)
+            .unwrap_or_else(|| vec![ArgumentEffect::default(); count]),
+    )
 }
 
 /// A concrete winning supplier can challenge the scope we indexed, but

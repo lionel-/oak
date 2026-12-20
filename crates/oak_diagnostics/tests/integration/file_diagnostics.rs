@@ -306,6 +306,26 @@ with <- identity
 }
 
 #[test]
+fn test_diagnostic_conflicting_argument_treatment() {
+    // The first `f()` evaluates `y` through `identity()`. The second skips
+    // the scalar and calls base `quote()`, which captures `y`. The body's
+    // own lookup has no competing site to report, so the warning points at
+    // the call whose argument the two calls treat differently.
+    let db = TestDb::new();
+    let source = "\
+y <- 42L
+quote <- identity
+f <- function() quote(y)
+f()
+quote <- 1L
+f()
+";
+    let file = new_file(&db, "a.R", source);
+
+    insta::assert_snapshot!(render("a.R", source, file.reports(&db)));
+}
+
+#[test]
 fn test_diagnostic_lazy_shadow_reassignment() {
     // `f` is never called, so there's no way to know whether
     // `local <- identity` at file scope would run before or after `f`'s

@@ -1,5 +1,7 @@
 use biome_rowan::TextSize;
+use oak_index_vec::Idx;
 use oak_semantic::effects::DirWalk;
+use oak_semantic::semantic_index::AttachRegion;
 use oak_semantic::semantic_index::DefinitionId;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::ScopeId;
@@ -592,6 +594,390 @@ fn test_directory_targets_share_one_operation() {
     );
 }
 
+/// `alpha` occurs twice in `three.R` and once in each file in `dir`.
+/// Sourcing `probe.R` lets us inspect which attaches reach the next
+/// operation without adding any of its own.
+fn forwarding_resolver() -> TestImportsResolver {
+    let mut exporting = source_report("dir/1.R", &["x"], ExportWrites::default(), &[]);
+    exporting.packages = strings(&["alpha"]);
+    let mut attaching = source_report("dir/2.R", &[], ExportWrites::default(), &[]);
+    attaching.packages = strings(&["alpha", "beta"]);
+    TestImportsResolver::with_base()
+        .with_attaching_source("three.R", &["alpha", "beta", "alpha"])
+        .with_attaching_source("two.R", &["gamma", "delta"])
+        .with_source("plain.R", &["x"])
+        .with_source("probe.R", &[])
+        .with_source_dir_reports("dir", DirWalk::Shallow, vec![exporting, attaching])
+}
+
+/// The call rows identify each `Source` and `Attach` by slot. Each input
+/// row lists the attach slots that reach one load-time operation. Selected
+/// slots appear in reverse flow order, possible slots in ascending slot order.
+fn call_rows(index: &SemanticIndex, source: &str) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut ranks = Vec::new();
+    for (slot, call) in index.semantic_calls().iter().enumerate() {
+        let start = usize::from(call.offset());
+        let head = source[start..].split('(').next().unwrap();
+        let kind = match call.kind() {
+            SemanticCallKind::Source { path, resolved } => {
+                let target = match resolved {
+                    Some(url) => url.path().trim_start_matches('/'),
+                    None => "unresolved",
+                };
+                let operation = match call.source_operation() {
+                    Some(SourceOperationLink { rank, position }) => {
+                        if !ranks.contains(&rank) {
+                            ranks.push(rank);
+                        }
+                        format!("operation {}.{position}", rank.index())
+                    },
+                    None => String::from("no operation"),
+                };
+                format!("source {path} -> {target}, {operation}")
+            },
+            SemanticCallKind::Attach { package, region } => {
+                let region = match region {
+                    AttachRegion::Unknown => String::from("unknown"),
+                    AttachRegion::Unconditional => String::from("unconditional"),
+                    AttachRegion::Conditional { end } if *end == call.range().end() => {
+                        String::from("to the end of the call")
+                    },
+                    AttachRegion::Conditional { end } => format!("to {end:?}"),
+                };
+                format!("attach {package}, {region}")
+            },
+        };
+        rows.push(format!("{slot} {head}: {kind}"));
+    }
+    for rank in ranks {
+        let selection = index.source_selection(rank).unwrap();
+        let selected: Vec<usize> = selection.selected_slots().collect();
+        rows.push(format!(
+            "input {}: selected {selected:?}, possible {:?}",
+            rank.index(),
+            selection.possible_slots()
+        ));
+    }
+    rows
+}
+
+fn assert_call_rows(resolver: impl Fn() -> TestImportsResolver, programs: &[(&str, &[&str])]) {
+    for (source, expected) in programs {
+        let index = build_with(source, resolver());
+        assert_eq!(
+            (*source, call_rows(&index, source)),
+            (*source, strings(expected))
+        );
+    }
+}
+
+/// With `local = TRUE`, the file's imports stay in the helper, but package
+/// attaches affect the global search path. At `f()`, the walk replays the
+/// attaches in load order without adding a `Source` slot or operation.
+#[test]
+fn test_a_private_source_in_a_helper_forwards_only_attaches() {
+    assert_call_rows(forwarding_resolver, &[
+        (
+            "f <- function() source('three.R', local = TRUE); f(); base::source('probe.R')",
+            &[
+                "0 source: source three.R -> three.R, no operation",
+                "1 source: attach alpha, unconditional",
+                "2 source: attach beta, unconditional",
+                "3 source: attach alpha, unconditional",
+                "4 f: attach alpha, unconditional",
+                "5 f: attach beta, unconditional",
+                "6 f: attach alpha, unconditional",
+                "7 base::source: source probe.R -> probe.R, operation 0.0",
+                "input 0: selected [6, 5, 4], possible []",
+            ],
+        ),
+        (
+            "f <- function() if (k) source('three.R', local = TRUE); f(); base::source('probe.R')",
+            &[
+                "0 source: source three.R -> three.R, no operation",
+                "1 source: attach alpha, to the end of the call",
+                "2 source: attach beta, to the end of the call",
+                "3 source: attach alpha, to the end of the call",
+                "4 f: attach alpha, unknown",
+                "5 f: attach beta, unknown",
+                "6 f: attach alpha, unknown",
+                "7 base::source: source probe.R -> probe.R, operation 0.0",
+                "input 0: selected [], possible [4, 5, 6]",
+            ],
+        ),
+        (
+            "f <- function() source('three.R', local = TRUE); if (k) f(); base::source('probe.R')",
+            &[
+                "0 source: source three.R -> three.R, no operation",
+                "1 source: attach alpha, unconditional",
+                "2 source: attach beta, unconditional",
+                "3 source: attach alpha, unconditional",
+                "4 f: attach alpha, to the end of the call",
+                "5 f: attach beta, to the end of the call",
+                "6 f: attach alpha, to the end of the call",
+                "7 base::source: source probe.R -> probe.R, operation 0.0",
+                "input 0: selected [], possible [4, 5, 6]",
+            ],
+        ),
+        (
+            "f <- function() source('plain.R', local = TRUE); f(); base::source('probe.R')",
+            &[
+                "0 source: source plain.R -> plain.R, no operation",
+                "1 base::source: source probe.R -> probe.R, operation 0.0",
+                "input 0: selected [], possible []",
+            ],
+        ),
+        (
+            "f <- function() source('gone.R', local = TRUE); f(); base::source('probe.R')",
+            &[
+                "0 source: source gone.R -> unresolved, no operation",
+                "1 base::source: source probe.R -> probe.R, operation 0.0",
+                "input 0: selected [], possible []",
+            ],
+        ),
+    ]);
+}
+
+/// Each target keeps its own attaches even if it exports no names. An
+/// unresolved path keeps its position in the operation. In a script, Oak
+/// records the targets at `f()` as well as in the body. If Oak can't track
+/// the global frame, it records only the attaches at `f()`.
+#[test]
+fn test_each_target_of_one_call_forwards_its_own_attaches() {
+    let script = || forwarding_resolver().with_global_file_frame();
+    assert_call_rows(script, &[
+        ("sourceDir('dir'); base::source('probe.R')", &[
+            "0 sourceDir: source dir -> dir/1.R, operation 0.0",
+            "1 sourceDir: attach alpha, unconditional",
+            "2 sourceDir: source dir -> dir/2.R, operation 0.1",
+            "3 sourceDir: attach alpha, unconditional",
+            "4 sourceDir: attach beta, unconditional",
+            "5 base::source: source probe.R -> probe.R, operation 1.0",
+            "input 0: selected [], possible []",
+            "input 1: selected [4, 3, 1], possible []",
+        ]),
+        (
+            "f <- function() sourceDir('dir'); f(); base::source('probe.R')",
+            &[
+                "0 sourceDir: source dir -> dir/1.R, no operation",
+                "1 sourceDir: attach alpha, unconditional",
+                "2 sourceDir: source dir -> dir/2.R, no operation",
+                "3 sourceDir: attach alpha, unconditional",
+                "4 sourceDir: attach beta, unconditional",
+                "5 f: source dir -> dir/1.R, operation 0.0",
+                "6 f: attach alpha, unconditional",
+                "7 f: source dir -> dir/2.R, operation 0.1",
+                "8 f: attach alpha, unconditional",
+                "9 f: attach beta, unconditional",
+                "10 base::source: source probe.R -> probe.R, operation 1.0",
+                "input 0: selected [], possible []",
+                "input 1: selected [9, 8, 6], possible []",
+            ],
+        ),
+        (
+            "targets::tar_source(c('three.R', 'gone.R', 'two.R')); base::source('probe.R')",
+            &[
+                "0 targets::tar_source: source three.R -> three.R, operation 0.0",
+                "1 targets::tar_source: attach alpha, unconditional",
+                "2 targets::tar_source: attach beta, unconditional",
+                "3 targets::tar_source: attach alpha, unconditional",
+                "4 targets::tar_source: source gone.R -> unresolved, operation 0.1",
+                "5 targets::tar_source: source two.R -> two.R, operation 0.2",
+                "6 targets::tar_source: attach gamma, unconditional",
+                "7 targets::tar_source: attach delta, unconditional",
+                "8 base::source: source probe.R -> probe.R, operation 1.0",
+                "input 0: selected [], possible []",
+                "input 1: selected [7, 6, 3, 2, 1], possible []",
+            ],
+        ),
+        (
+            "f <- function() targets::tar_source(c('three.R', 'gone.R', 'two.R')); f(); base::source('probe.R')",
+            &[
+                "0 targets::tar_source: source three.R -> three.R, no operation",
+                "1 targets::tar_source: attach alpha, unconditional",
+                "2 targets::tar_source: attach beta, unconditional",
+                "3 targets::tar_source: attach alpha, unconditional",
+                "4 targets::tar_source: source gone.R -> unresolved, no operation",
+                "5 targets::tar_source: source two.R -> two.R, no operation",
+                "6 targets::tar_source: attach gamma, unconditional",
+                "7 targets::tar_source: attach delta, unconditional",
+                "8 f: source three.R -> three.R, operation 0.0",
+                "9 f: attach alpha, unconditional",
+                "10 f: attach beta, unconditional",
+                "11 f: attach alpha, unconditional",
+                "12 f: source gone.R -> unresolved, operation 0.1",
+                "13 f: source two.R -> two.R, operation 0.2",
+                "14 f: attach gamma, unconditional",
+                "15 f: attach delta, unconditional",
+                "16 base::source: source probe.R -> probe.R, operation 1.0",
+                "input 0: selected [], possible []",
+                "input 1: selected [15, 14, 11, 10, 9], possible []",
+            ],
+        ),
+    ]);
+    assert_call_rows(forwarding_resolver, &[
+        (
+            "f <- function() sourceDir('dir'); f(); base::source('probe.R')",
+            &[
+                "0 sourceDir: source dir -> dir/1.R, no operation",
+                "1 sourceDir: attach alpha, unconditional",
+                "2 sourceDir: source dir -> dir/2.R, no operation",
+                "3 sourceDir: attach alpha, unconditional",
+                "4 sourceDir: attach beta, unconditional",
+                "5 f: attach alpha, unconditional",
+                "6 f: attach alpha, unconditional",
+                "7 f: attach beta, unconditional",
+                "8 base::source: source probe.R -> probe.R, operation 0.0",
+                "input 0: selected [7, 6, 5], possible []",
+            ],
+        ),
+        (
+            "f <- function() targets::tar_source(c('three.R', 'gone.R', 'two.R')); f(); base::source('probe.R')",
+            &[
+                "0 targets::tar_source: source three.R -> three.R, no operation",
+                "1 targets::tar_source: attach alpha, unconditional",
+                "2 targets::tar_source: attach beta, unconditional",
+                "3 targets::tar_source: attach alpha, unconditional",
+                "4 targets::tar_source: source gone.R -> unresolved, no operation",
+                "5 targets::tar_source: source two.R -> two.R, no operation",
+                "6 targets::tar_source: attach gamma, unconditional",
+                "7 targets::tar_source: attach delta, unconditional",
+                "8 f: attach alpha, unconditional",
+                "9 f: attach beta, unconditional",
+                "10 f: attach alpha, unconditional",
+                "11 f: attach gamma, unconditional",
+                "12 f: attach delta, unconditional",
+                "13 base::source: source probe.R -> probe.R, operation 0.0",
+                "input 0: selected [12, 11, 10, 9, 8], possible []",
+            ],
+        ),
+    ]);
+}
+
+/// At file scope and in an eager `local()` block, `source(local = TRUE)`
+/// is a load-time operation. Its attaches can reach the next `source()`
+/// even outside the block.
+#[test]
+fn test_a_local_source_outside_a_helper_forwards_its_attaches() {
+    let certain: &[&str] = &[
+        "0 source: source three.R -> three.R, operation 0.0",
+        "1 source: attach alpha, unconditional",
+        "2 source: attach beta, unconditional",
+        "3 source: attach alpha, unconditional",
+        "4 base::source: source probe.R -> probe.R, operation 1.0",
+        "input 0: selected [], possible []",
+        "input 1: selected [3, 2, 1], possible []",
+    ];
+    let possible: &[&str] = &[
+        "0 source: source three.R -> three.R, operation 0.0",
+        "1 source: attach alpha, to the end of the call",
+        "2 source: attach beta, to the end of the call",
+        "3 source: attach alpha, to the end of the call",
+        "4 base::source: source probe.R -> probe.R, operation 1.0",
+        "input 0: selected [], possible []",
+        "input 1: selected [], possible [1, 2, 3]",
+    ];
+    assert_call_rows(forwarding_resolver, &[
+        (
+            "source('three.R', local = TRUE); base::source('probe.R')",
+            certain,
+        ),
+        (
+            "local({ source('three.R', local = TRUE) }); base::source('probe.R')",
+            certain,
+        ),
+        (
+            "if (k) source('three.R', local = TRUE); base::source('probe.R')",
+            possible,
+        ),
+        (
+            "local({ if (k) source('three.R', local = TRUE) }); base::source('probe.R')",
+            possible,
+        ),
+    ]);
+}
+
+/// Only the first `source()` definitely runs. The second call's attaches
+/// are certain only inside the `if` arm, so their region is unknown at
+/// `f()`. The third call may select `identity()`, so its attaches have
+/// no known region even inside the helper.
+#[test]
+fn test_forwarded_attaches_are_as_certain_as_their_source_call() {
+    let script = || forwarding_resolver().with_global_file_frame();
+    assert_call_rows(script, &[
+        (
+            "source('two.R'); if (k) source('two.R'); if (k) source <- identity; source('two.R'); base::source('probe.R')",
+            &[
+                "0 source: source two.R -> two.R, operation 0.0",
+                "1 source: attach gamma, unconditional",
+                "2 source: attach delta, unconditional",
+                "3 source: source two.R -> two.R, operation 1.0",
+                "4 source: attach gamma, to the end of the call",
+                "5 source: attach delta, to the end of the call",
+                "6 source: source two.R -> two.R, operation 2.0",
+                "7 source: attach gamma, unknown",
+                "8 source: attach delta, unknown",
+                "9 base::source: source probe.R -> probe.R, operation 3.0",
+                "input 0: selected [], possible []",
+                "input 1: selected [2, 1], possible []",
+                "input 2: selected [2, 1], possible [4, 5]",
+                "input 3: selected [2, 1], possible [4, 5, 7, 8]",
+            ],
+        ),
+        (
+            "f <- function() { source('two.R'); if (k) source('two.R'); if (k) source <- identity; source('two.R') }; f(); base::source('probe.R')",
+            &[
+                "0 source: source two.R -> two.R, no operation",
+                "1 source: attach gamma, unconditional",
+                "2 source: attach delta, unconditional",
+                "3 source: source two.R -> two.R, no operation",
+                "4 source: attach gamma, to the end of the call",
+                "5 source: attach delta, to the end of the call",
+                "6 source: source two.R -> two.R, no operation",
+                "7 source: attach gamma, unknown",
+                "8 source: attach delta, unknown",
+                "9 f: source two.R -> two.R, operation 0.0",
+                "10 f: attach gamma, unconditional",
+                "11 f: attach delta, unconditional",
+                "12 f: source two.R -> two.R, operation 1.0",
+                "13 f: attach gamma, unknown",
+                "14 f: attach delta, unknown",
+                "15 f: source two.R -> two.R, operation 2.0",
+                "16 f: attach gamma, unknown",
+                "17 f: attach delta, unknown",
+                "18 base::source: source probe.R -> probe.R, operation 3.0",
+                "input 0: selected [], possible []",
+                "input 1: selected [11, 10], possible []",
+                "input 2: selected [11, 10], possible [13, 14]",
+                "input 3: selected [11, 10], possible [13, 14, 16, 17]",
+            ],
+        ),
+        (
+            "f <- function() { source('two.R', local = TRUE); if (k) source('two.R', local = TRUE); if (k) source <- identity; source('two.R', local = TRUE) }; f(); base::source('probe.R')",
+            &[
+                "0 source: source two.R -> two.R, no operation",
+                "1 source: attach gamma, unconditional",
+                "2 source: attach delta, unconditional",
+                "3 source: source two.R -> two.R, no operation",
+                "4 source: attach gamma, to the end of the call",
+                "5 source: attach delta, to the end of the call",
+                "6 source: source two.R -> two.R, no operation",
+                "7 source: attach gamma, unknown",
+                "8 source: attach delta, unknown",
+                "9 f: attach gamma, unconditional",
+                "10 f: attach delta, unconditional",
+                "11 f: attach gamma, unknown",
+                "12 f: attach delta, unknown",
+                "13 f: attach gamma, unknown",
+                "14 f: attach delta, unknown",
+                "15 base::source: source probe.R -> probe.R, operation 0.0",
+                "input 0: selected [10, 9], possible [11, 12, 13, 14]",
+            ],
+        ),
+    ]);
+}
+
 #[test]
 fn test_eager_local_source_is_an_operation() {
     let source = "local({ library(p); source('h.R') })";
@@ -639,6 +1025,47 @@ fn counts(index: &SemanticIndex) -> [usize; 4] {
         published.selected,
         published.possible,
     ]
+}
+
+/// An evaluation keeps the attaches it added to the chosen order, not the
+/// order the call already had. Each row puts 50 attaches before the
+/// helper's definition and calls it 20 times, and states how many attaches
+/// each call keeps for replay.
+#[test]
+fn test_a_helper_evaluation_keeps_only_its_own_chosen_attaches() {
+    let rows = [
+        ("f <- function() library(a)", 1),
+        ("f <- function() { library(a); library(a) }", 2),
+        // A join keeps an attach only if both paths made it.
+        ("f <- function() if (k) library(a) else library(b)", 0),
+        (
+            "f <- function() { if (k) library(a) else library(b); library(c) }",
+            1,
+        ),
+        ("f <- function() { if (k) return(1); library(a) }", 0),
+        (
+            "f <- function() { library(a); if (k) return(1); library(b) }",
+            1,
+        ),
+        // Attaches forwarded from a sourced file.
+        ("f <- function() source('lib.R')", 2),
+        // The nested call isn't entered, so `g()`'s attach is not kept.
+        (
+            "g <- function() library(b); f <- function() { library(a); g() }",
+            1,
+        ),
+    ];
+    let attaches: String = (0..50).map(|i| format!("library(p{i}); ")).collect();
+    let calls = "f(); ".repeat(20);
+    for (helper, per_call) in rows {
+        let source = format!("{attaches}{helper}; {calls}");
+        let resolver = attach_resolver().with_attaching_source("lib.R", &["a", "b"]);
+        let index = build_with(&source, resolver);
+        assert_eq!(
+            (helper, index.retained_exit_attaches()),
+            (helper, 20 * per_call)
+        );
+    }
 }
 
 #[test]

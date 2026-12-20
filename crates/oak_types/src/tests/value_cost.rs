@@ -748,7 +748,9 @@ fn lazy_reads_after_source_depend_on_the_demanded_value() {
 
 /// A function in `main.R` sources `helper.R`, so `helper.R`'s top-level read
 /// of `f` runs while that call runs and reads `main.R` as an uncertain file
-/// layer.
+/// layer. The known call `load()` adds the view at that call: two source call
+/// views, one binding at the call, one more chain and file layer binding,
+/// and the inference of `f`'s definition, which the view supplies.
 #[test]
 fn test_sourced_file_read_under_a_function_body_source_call() {
     let mut cost = CostDb::new();
@@ -757,6 +759,54 @@ fn test_sourced_file_read_under_a_function_body_source_call() {
         (
             "main.R",
             "f <- function() 1\nload <- function() source(\"helper.R\")\nload()\n",
+        ),
+        ("helper.R", "f\n"),
+    ]);
+    let offset = offsets(&cost.db, files[1], "f\n")[0];
+    assert_eq!(cost.costs(files[1], &[offset, offset]), vec![
+        Cost {
+            work: LookupCounts {
+                step_evaluations: 7,
+                alternative_builds: 1,
+                alternative_chains: 3,
+                tail_expansions: 3,
+                source_call_views: 2,
+                source_call_bindings: 1,
+                file_layer_bindings: 2,
+                ..LookupCounts::default()
+            },
+            cross_file_layers: 2,
+            inherited_layers: 2,
+            binding_at_source_call: 1,
+            source_call_binds: 1,
+            resolve_export: 1,
+            source_call_place: 1,
+            infer_definition_types: 1,
+            ..Cost::default()
+        },
+        Cost {
+            work: LookupCounts {
+                step_evaluations: 7,
+                alternative_builds: 1,
+                alternative_chains: 3,
+                tail_expansions: 2,
+                source_call_bindings: 1,
+                file_layer_bindings: 2,
+                ..LookupCounts::default()
+            },
+            ..Cost::default()
+        },
+    ]);
+}
+
+#[test]
+fn test_sourced_file_read_under_an_uncalled_function_body_source_call() {
+    let mut cost = CostDb::new();
+    install_library(&mut cost);
+    let files = workspace_scripts(&mut cost, &[
+        (
+            "main.R",
+            "f <- function() 1\nload <- function() source(\"helper.R\")\n",
         ),
         ("helper.R", "f\n"),
     ]);

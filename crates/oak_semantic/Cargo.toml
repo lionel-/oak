@@ -25,6 +25,7 @@ aether_syntax.workspace = true
 anyhow.workspace = true
 biome_rowan.workspace = true
 biome_text_size.workspace = true
+indexmap.workspace = true
 itertools.workspace = true
 log.workspace = true
 oak_core.workspace = true

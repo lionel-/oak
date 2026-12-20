@@ -61,6 +61,9 @@ pub(crate) use callee::resolve_qualified_effects;
 use effects::writer_argument;
 use effects::writes_names;
 use effects::EffectSelection;
+use invocation::ActiveInvocation;
+use invocation::CallObservations;
+use invocation::HELPER_ALLOWANCE;
 use oak_core::string::decode_string;
 use oak_core::syntax_ext::assignment_target_root;
 use oak_core::syntax_ext::strip_parentheses;
@@ -75,7 +78,7 @@ use rustc_hash::FxHashSet;
 use scan::ArgumentEffects;
 use scan::AttachStatus;
 use scan::BindingSites;
-use scan::CallResolution;
+use scan::CallRecord;
 use scan::DeferredBody;
 use scan::FileAttach;
 use scan::FileExit;
@@ -129,6 +132,8 @@ use crate::semantic_index::UseKind;
 use crate::source_operation::SelectionCounts;
 use crate::source_operation::SourceOperations;
 use crate::use_def_map::Bindings;
+use crate::use_def_map::GlobalProjections;
+use crate::use_def_map::GlobalView;
 use crate::use_def_map::UseDefMapBuilder;
 use crate::value::Value;
 
@@ -137,6 +142,7 @@ mod body_names;
 mod callee;
 mod control;
 mod effects;
+mod invocation;
 mod records;
 mod scan;
 mod super_targets;
@@ -212,6 +218,12 @@ struct ScanState {
     cursor: control::Cursor<scan::ScanPredecessor>,
     frames: scan::Frames,
     bound_anywhere: IndexVec<ScopeId, BindingSites>,
+    // For each function body of a script, the names its global `source()`
+    // calls may import into the global frame, with their binding sites. The
+    // walk gives the body a `GlobalView` of these names, and the scans of
+    // functions defined in the body check them for lazy shadows (see
+    // `lazy_shadow_in_arena()`). Absent for most bodies.
+    body_globals: FxHashMap<ScopeId, scan::BindingSites>,
     bound_so_far: FlowState,
     order: ScanOrder,
     // While visiting a promise, a named write can outlive a later assignment.
@@ -312,6 +324,18 @@ struct ScanState {
     // `Current + Lazy` bodies (e.g. `rlang::on_load()`) queued at their call
     // sites, scanned when their enclosing scan unit finishes.
     deferred_bodies: Vec<DeferredBody>,
+    // The operations of the helper the scan is evaluating at its call, if
+    // any. The writes that reach each path live in `bound_so_far`, so every
+    // snapshot and join carries them.
+    invocation: Option<ActiveInvocation>,
+    // Callees and imports observed at each call in a helper's body, keyed
+    // by that inner call's range. The enclosing scan evaluates the helper
+    // before the walk reaches its definition, so the body's own scan can
+    // use observations from calls written after the definition.
+    observed_calls: FxHashMap<TextRange, CallObservations>,
+    // Per-call limit on the trimmed body size in bytes. Tests can raise
+    // `HELPER_ALLOWANCE` to exercise replay on larger bodies.
+    helper_allowance: u32,
 }
 
 /// State written by the walk pass: the per-scope arenas and the flat outputs
@@ -324,6 +348,8 @@ struct WalkState {
     loops: usize,
     independent_skips: FxHashMap<(ScopeId, DefinitionId), CalleeKind>,
     captures: FxHashMap<ScopeId, Vec<CapturedRegion>>,
+    /// See `SemanticIndex::also_captured()`.
+    also_captured: Vec<TextRange>,
     cursor: control::Cursor<walk::OwnerSnapshot>,
     symbol_tables: IndexVec<ScopeId, SymbolTableBuilder>,
     definitions: IndexVec<ScopeId, IndexVec<DefinitionId, Definition>>,
@@ -341,6 +367,13 @@ struct WalkState {
     // Each operation's first `Source` slot and scan input, indexed by `SourceRank`.
     source_operations: Vec<(usize, OperationInput)>,
     namespace_accesses: Vec<NamespaceAccess>,
+    // The view of the global frame of each function body being walked
+    // whose global `source()` calls import names (see `GlobalView`).
+    global_views: FxHashMap<ScopeId, GlobalView>,
+    global_projections: GlobalProjections,
+    // The file scope's definitions that only a `GlobalView` holds, each
+    // with the body whose view holds it.
+    body_global_imports: Vec<(DefinitionId, ScopeId)>,
 }
 
 impl<R: ImportsResolver> SemanticIndexBuilder<R> {
@@ -381,6 +414,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 cursor: Default::default(),
                 frames: Default::default(),
                 bound_anywhere,
+                body_globals: FxHashMap::default(),
                 bound_so_far: FlowState::default(),
                 order: ScanOrder::AtSite,
                 write_timing: EvalTiming::Eager,
@@ -407,12 +441,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 attach_status: FxHashMap::default(),
                 open_scopes: Vec::new(),
                 deferred_bodies: Vec::new(),
+                invocation: None,
+                observed_calls: FxHashMap::default(),
+                helper_allowance: HELPER_ALLOWANCE,
             },
             walk: WalkState {
                 in_delayed_value: false,
                 loops: 0,
                 independent_skips: FxHashMap::default(),
                 captures: FxHashMap::default(),
+                also_captured: Vec::new(),
                 cursor: Default::default(),
                 symbol_tables,
                 definitions,
@@ -424,6 +462,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 attach_slots: FxHashMap::default(),
                 source_operations: Vec::new(),
                 namespace_accesses: Vec::new(),
+                global_views: FxHashMap::default(),
+                global_projections: GlobalProjections::default(),
+                body_global_imports: Vec::new(),
             },
         }
     }
@@ -530,6 +571,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     fn finish(mut self) -> SemanticIndex {
         self.scopes[ScopeId::from(0)].descendants.end = self.scopes.next_id();
 
+        // The file scope's lazy snapshots have taken in every later
+        // definition, so the global views can now overlay them.
+        std::mem::take(&mut self.walk.global_projections)
+            .apply(&mut self.walk.use_def_maps[ScopeId::from(0)]);
+
         // Add `on.exit()`/`on_load()` assignments to exports only after eager
         // uses and snapshots are complete, since these contexts are not live
         // during initial execution.
@@ -589,9 +635,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             self.walk.independent_skips,
             source_calls,
             source_operations,
-        );
+        )
+        .with_also_captured(self.walk.also_captured)
+        .with_body_global_imports(self.walk.body_global_imports);
         #[cfg(feature = "testing")]
-        let index = index.with_static_reads(records.static_reads);
+        let index = index
+            .with_static_reads(records.static_reads)
+            .with_retained_exit_attaches(records.retained_exit_attaches);
         index
     }
 
@@ -798,14 +848,14 @@ fn assignment_root(target: &AnyRExpression) -> Option<String> {
 /// the walk consumes them in `take_argument_effects()`.
 fn replacement_root(
     target: &AnyRExpression,
-    call_resolutions: &FxHashMap<TextRange, CallResolution>,
+    call_records: &FxHashMap<TextRange, CallRecord>,
 ) -> Option<RIdentifier> {
     let AnyRExpression::RIdentifier(root) = assignment_target_root(target)? else {
         return None;
     };
     for node in root.syntax().ancestors() {
         if let Some(call) = RCall::cast_ref(&node) {
-            if !evaluates_first_argument_here(&call, call_resolutions) {
+            if !evaluates_first_argument_here(&call, call_records) {
                 return None;
             }
         }
@@ -818,11 +868,11 @@ fn replacement_root(
 
 fn evaluates_first_argument_here(
     call: &RCall,
-    call_resolutions: &FxHashMap<TextRange, CallResolution>,
+    call_records: &FxHashMap<TextRange, CallRecord>,
 ) -> bool {
-    let effect = call_resolutions
+    let effect = call_records
         .get(&call.syntax().text_trimmed_range())
-        .and_then(|resolution| match &resolution.arguments {
+        .and_then(|record| match &record.arguments {
             ArgumentEffects::Ordinary => None,
             ArgumentEffects::Scanned(actuals) => actuals.first(),
             ArgumentEffects::Walked => {
@@ -1271,7 +1321,6 @@ fn is_super_assignment(bin: &RBinaryExpression) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::mem;
     use std::ops::Range;
 
     use aether_parser::parse;
@@ -1282,8 +1331,8 @@ mod tests {
     use biome_rowan::AstNode;
     use biome_rowan::TextRange;
     use biome_rowan::TextSize;
+    use url::Url;
 
-    use super::build_index;
     use super::call_head;
     use super::control::LoopVisitor;
     use super::control::ReturnBoundary;
@@ -1292,9 +1341,7 @@ mod tests {
     use super::frame_writes;
     use super::super_targets;
     use super::writer_argument;
-    use super::BindingSites;
     use super::CallHead;
-    use super::OpenScope;
     use super::SemanticIndexBuilder;
     use crate::effects::CalleeOrigin;
     use crate::effects::DeclarationTable;
@@ -1303,14 +1350,13 @@ mod tests {
     use crate::resolver::ImportedEffects;
     use crate::semantic_index::CalleeSite;
     use crate::semantic_index::CalleeUsage;
-    use crate::semantic_index::EvalEnv;
-    use crate::semantic_index::EvalTiming;
     use crate::semantic_index::ScopeId;
-    use crate::semantic_index::ScopeKind;
+    use crate::semantic_index::SemanticCallKind;
     use crate::semantic_index::SemanticDiagnostic;
     use crate::semantic_index::UseKind;
     use crate::stubs::bundled_declarations;
     use crate::stubs::parse_stub;
+    use crate::ExportWrites;
     use crate::ImportsResolver;
     use crate::NoopImportsResolver;
     use crate::SourceResolution;
@@ -1424,98 +1470,150 @@ mod tests {
         }
     }
 
+    /// The file scan evaluates `f()` before the walk indexes the body. It
+    /// keeps observations and dependencies evaluated at `f()`, but leaves
+    /// nested body seeds, eager binding sites, skips, call records,
+    /// diagnostics and the body's own dependencies to the body's scan.
+    /// Locals stay out of file scope and the ambiguity is reported once.
     #[test]
-    fn test_separate_records_leave_written_records_alone() {
-        let source = r#"if (flag) library(pkg)
-f <- function() {
-    if (flag) c <- identity
-    n <- 1
-    local({ y <- 1 })
-    g <- function() 1
-    source(c("a.R"))
-}
-"#;
-        let text_range = |text: &str| {
-            let Some(start) = source.find(text) else {
-                panic!("Missing `{text}`")
+    fn test_an_invocation_leaves_the_records_of_the_body_alone() {
+        for early in ["", "if (k) return(NULL)\n    "] {
+            let source = format!(
+                "if (flag) library(pkg)\nf <- function() {{\n    {early}if (flag) c <- identity\n    n <- 1\n    local({{ y <- 1 }})\n    g <- function() 1\n    source(c(\"a.R\"))\n}}\nf()\n"
+            );
+            let text_range = |text: &str| {
+                let Some(start) = source.find(text) else {
+                    panic!("Missing `{text}`")
+                };
+                TextRange::at(TextSize::from(start as u32), TextSize::of(text))
             };
-            TextRange::at(TextSize::from(start as u32), TextSize::of(text))
-        };
-        let tree = parse(source, RParserOptions::default()).tree();
-        let reference = build_index(&tree, BaseImports);
+            let tree = parse(&source, RParserOptions::default()).tree();
+            let Some(function) = tree
+                .syntax()
+                .descendants()
+                .find_map(RFunctionDefinition::cast)
+            else {
+                panic!("Missing function")
+            };
+            let function_range = function.syntax().text_trimmed_range();
+            let outside = |range: &TextRange| !function_range.contains_range(*range);
 
-        let mut builder =
-            SemanticIndexBuilder::new(tree.syntax().text_trimmed_range(), BaseImports);
-        builder.scan.super_targets = super_targets::collect(&tree, &builder.resolver);
-        builder.scan_file(&tree.statements());
+            let mut builder =
+                SemanticIndexBuilder::new(tree.syntax().text_trimmed_range(), BaseImports);
+            builder.scan.super_targets = super_targets::collect(&tree, &builder.resolver);
+            builder.scan_file(&tree.statements());
 
-        // Scan `f`'s body into a separate record set before its written scan,
-        // then restore the evaluation state the visit changes. The kind of
-        // the pushed frame is arbitrary scaffolding, not the semantics of a
-        // call: it only needs to own the body's bindings so they stay out of
-        // the file scope's `bound_anywhere`.
-        let Some(body) = tree
-            .syntax()
-            .descendants()
-            .find_map(RFunctionDefinition::cast)
-            .and_then(|function| function.body().ok())
-        else {
-            panic!("Missing function body")
-        };
-        let written = mem::take(&mut builder.records);
-        let cursor = mem::take(&mut builder.scan.cursor);
-        let bound_so_far = builder.scan.bound_so_far.clone();
-        let import_dependent_write = builder.scan.import_dependent_write;
-        builder.scan.open_scopes.push(OpenScope {
-            kind: ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Eager),
-            bindings: BindingSites::new(),
-        });
-        builder.scan_expression(&body);
-        builder.scan.open_scopes.pop();
-        builder.scan.import_dependent_write = import_dependent_write;
-        builder.scan.bound_so_far = bound_so_far;
-        builder.scan.cursor = cursor;
-        let separate = mem::replace(&mut builder.records, written);
+            let mut observed: Vec<TextRange> =
+                builder.scan.observed_calls.keys().copied().collect();
+            observed.sort_by_key(|range| range.start());
+            let mut expected = vec![
+                text_range("local({ y <- 1 })"),
+                text_range(r#"source(c("a.R"))"#),
+                text_range(r#"c("a.R")"#),
+            ];
+            if !early.is_empty() {
+                expected.insert(0, text_range("return(NULL)"));
+            }
+            assert_eq!(observed, expected);
 
-        builder.walk_statement_list(&tree.statements());
-        assert_eq!(builder.finish(), reference);
+            let records = &mut builder.records;
+            assert_eq!(records.body_scans.keys().collect::<Vec<_>>(), [
+                &function_range
+            ]);
+            assert!(records.eager_bindings.is_empty());
+            assert!(records.independent_skips.keys().all(outside));
+            assert!(records.call_records.keys().all(outside));
+            assert!(records.diagnostics.iter().all(|diagnostic| {
+                !matches!(
+                    diagnostic,
+                    SemanticDiagnostic::AmbiguousCalleeResolution { call_range, .. }
+                        if !outside(call_range)
+                )
+            }));
+            let evaluated: Vec<_> = records
+                .take_sorted_dependencies()
+                .iter()
+                .filter(|dependency| !outside(&dependency.range()))
+                .map(|dependency| {
+                    (
+                        dependency.name().to_string(),
+                        dependency.usage(),
+                        dependency.evaluated_at(),
+                    )
+                })
+                .collect();
+            // `c` may be `identity`, so the scan doesn't follow `source()`
+            // and consumes no effects there. The early `return()` exits the
+            // evaluation.
+            let call = Some(text_range("f()"));
+            let mut expected = vec![("c".to_string(), CalleeUsage::Value, call)];
+            if !early.is_empty() {
+                expected.insert(0, ("return".to_string(), CalleeUsage::Effects, call));
+            }
+            assert_eq!(evaluated, expected);
+            let file = &builder.scan.bound_anywhere[ScopeId::from(0)];
+            assert!(["c", "n", "y", "g"].iter().all(|name| !file.binds(name)));
 
-        let body_range = body.syntax().text_trimmed_range();
-        assert_eq!(separate.body_scans.keys().collect::<Vec<_>>(), [
-            &text_range("function() 1")
-        ]);
-        let Some(eager) = separate.eager_bindings.get(&text_range("{ y <- 1 }")) else {
-            panic!("Missing eager bindings")
+            builder.walk_statement_list(&tree.statements());
+            let index = builder.finish();
+            let [diagnostic] = index.diagnostics() else {
+                panic!("Expected one diagnostic")
+            };
+            assert!(matches!(
+                diagnostic,
+                SemanticDiagnostic::AmbiguousCalleeResolution { name, call_range, .. }
+                    if name == "c" && *call_range == text_range(r#"c("a.R")"#)
+            ));
+        }
+    }
+
+    /// The scan checks a helper's body against the allowance before it
+    /// enters the body. This body is longer than the default allowance, so
+    /// the call isn't entered and the scan records no observations of the
+    /// body's calls. With a raised allowance the call enters the body and
+    /// issues exactly one load-time `source()` operation at the call for
+    /// each `source('a.R')` in the body, even though every one of them
+    /// follows a possible early return.
+    #[test]
+    fn test_a_helper_with_many_early_returns_replays_at_the_call() {
+        const STEPS: usize = 3000;
+        let body = "if (k) return(NULL); source('a.R'); ".repeat(STEPS);
+        let source = format!("f <- function() {{ {body} }}; f()");
+        let Some(call_start) = source.rfind("f()") else {
+            panic!("Missing call")
         };
-        assert!(eager.binds("y"));
-        let n = TextRange::at(text_range("n <- 1").start(), TextSize::from(1));
-        assert_eq!(separate.independent_skips.keys().collect::<Vec<_>>(), [&n]);
-        assert_eq!(separate.call_resolutions.keys().collect::<Vec<_>>(), [
-            &text_range("local({ y <- 1 })")
-        ]);
-        // `c` may be `identity`, so the source path is unknown.
-        assert!(separate.has_dynamic_source);
-        assert!(!separate.attach_candidates.is_empty());
-        assert!(separate
-            .attach_candidates
-            .keys()
-            .all(|offset| body_range.contains(*offset)));
-        let [diagnostic] = &separate.diagnostics[..] else {
-            panic!("Expected one diagnostic")
-        };
-        assert!(matches!(
-            diagnostic,
-            SemanticDiagnostic::AmbiguousCalleeResolution { name, call_range, .. }
-                if name == "c" && *call_range == text_range(r#"c("a.R")"#)
-        ));
-        let mut separate = separate;
-        let [value] = &separate.take_sorted_dependencies()[..] else {
-            panic!("Expected one dependency")
-        };
-        assert_eq!(value.name(), "c");
-        assert_eq!(value.range(), text_range(r#"c("a.R")"#));
-        assert_eq!(value.usage(), CalleeUsage::Value);
-        assert!(matches!(value.site(), CalleeSite::ScanOnly { .. }));
+        let call = TextRange::at(TextSize::from(call_start as u32), TextSize::of("f()"));
+        let tree = parse(&source, RParserOptions::default()).tree();
+
+        for allowance in [None, Some(u32::MAX)] {
+            let mut builder =
+                SemanticIndexBuilder::new(tree.syntax().text_trimmed_range(), EmptySources);
+            if let Some(allowance) = allowance {
+                builder.scan.helper_allowance = allowance;
+            }
+            builder.scan.super_targets = super_targets::collect(&tree, &builder.resolver);
+            builder.scan_file(&tree.statements());
+            let entered = builder
+                .records
+                .call_records
+                .get(&call)
+                .is_some_and(|record| record.invocation.is_some());
+            assert_eq!(entered, allowance.is_some());
+            assert_eq!(builder.scan.observed_calls.is_empty(), allowance.is_none());
+
+            builder.walk_statement_list(&tree.statements());
+            let index = builder.finish();
+            let at_call = index
+                .semantic_calls()
+                .iter()
+                .filter(|semantic_call| {
+                    matches!(semantic_call.kind(), SemanticCallKind::Source { .. }) &&
+                        semantic_call.offset() == call.start() &&
+                        semantic_call.source_operation().is_some()
+                })
+                .count();
+            assert_eq!(at_call, if allowance.is_some() { STEPS } else { 0 });
+        }
     }
 
     /// The scan and walk must agree on whether a disputed return can leave
@@ -1568,6 +1666,42 @@ f <- function() {
 
         fn declarations(&self) -> &DeclarationTable {
             bundled_declarations()
+        }
+    }
+
+    /// Like [`BaseImports`], but every path names an empty file, and the
+    /// file's frame is global, as a script's is, so a `source()` in a helper
+    /// body sources into it.
+    struct EmptySources;
+
+    impl ImportsResolver for EmptySources {
+        fn resolve_source(&mut self, path: &str) -> Option<SourceResolution> {
+            let url = Url::parse(&format!("file:///{path}")).ok()?;
+            Some(SourceResolution {
+                url,
+                exports: Vec::new(),
+                packages: Vec::new(),
+                writes: ExportWrites::default(),
+                constants: Default::default(),
+                callees: Default::default(),
+            })
+        }
+
+        fn resolve_effects(
+            &mut self,
+            name: &str,
+            kind: UseKind,
+            attached: &[String],
+        ) -> ImportedEffects {
+            BaseImports.resolve_effects(name, kind, attached)
+        }
+
+        fn declarations(&self) -> &DeclarationTable {
+            bundled_declarations()
+        }
+
+        fn file_frame_is_global(&self) -> bool {
+            true
         }
     }
 }
