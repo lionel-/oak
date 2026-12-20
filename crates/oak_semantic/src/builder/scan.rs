@@ -737,9 +737,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             for site in &rejoined {
                 if !other.iter().any(|other| {
                     other.package == site.package &&
-                        !self.scan.mask_only_attaches.contains(&other.range)
+                        !self.scan.mask_only_attaches.contains(&other.occurrence)
                 }) {
-                    self.scan.mask_only_attaches.insert(site.range);
+                    self.scan.mask_only_attaches.insert(site.occurrence);
                 }
             }
         }
@@ -800,8 +800,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     fn attach_effect_ended(&self, site: &AttachSite) -> bool {
         self.records
             .attach_effect_ends
-            .get(&site.range.start())
-            .is_some_and(|ends| ends.iter().any(|(package, _)| *package == site.package))
+            .contains_key(&site.occurrence)
     }
 
     /// Record a diagnostic when packages attached on both `if` arms have different
@@ -856,10 +855,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if left.len() < 2 || right.len() < 2 {
             return None;
         }
-        let before_here: FxHashSet<&str> = self
-            .attached_before_here()
-            .map(|(package, _)| package.as_str())
-            .collect();
+        let before_here: FxHashSet<&str> =
+            self.attached_before_here().map(String::as_str).collect();
         let packages: FxHashSet<&str> = right
             .iter()
             .map(|site| site.package.as_str())
@@ -877,12 +874,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Packages that can supply declarations on every path so far:
     /// the unit's `attached_on_entry` and its own attaches. Earlier entries
     /// in `attached_so_far` can include attaches made after this body runs.
-    fn attached_before_here(&self) -> impl Iterator<Item = (&String, TextRange)> {
-        let own = self.scan.lookup_sites_since(self.scan.attach_entry);
+    fn attached_before_here(&self) -> impl Iterator<Item = &String> {
+        let own = self.scan.lookup_packages_since(self.scan.attach_entry);
         self.scan
             .attached_on_entry
             .iter()
-            .map(|site| (&site.package, site.range))
+            .map(|site| &site.package)
             .chain(own)
     }
 
@@ -896,9 +893,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         for site in sites {
             self.records
                 .attach_effect_ends
-                .entry(site.range.start())
-                .or_default()
-                .push((site.package, end));
+                .entry(site.occurrence)
+                .or_insert(end);
         }
     }
 
@@ -2417,13 +2413,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             // new declaration. File hooks share the file's arena scope.
             let mask_only = coverage == Some(PathCoverage::Full) &&
                 self.scopes[self.current_scope].kind.is_lazy();
-            if mask_only {
-                self.scan.mask_only_attaches.insert(source_range);
-            }
             // Full coverage applies only to paths that reach the call. A
             // forwarded attach can still end at the close of an `if` arm.
             let occurrence = self.record_attach(package, source_range, coverage);
             if mask_only {
+                self.scan.mask_only_attaches.insert(occurrence);
                 self.scan.attached_so_far.include(AttachSite {
                     package: package.clone(),
                     range: source_range,
@@ -2483,25 +2477,22 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             AttachStatus::Unconfirmed
         } else if self
             .attached_before_here()
-            .any(|(attached, _)| attached == package)
+            .any(|attached| attached == package)
         {
             AttachStatus::Noop
         } else {
             AttachStatus::Confirmed
         };
-        let sites = self.scan.attach_status.entry(range).or_default();
-        match sites.iter_mut().find(|(site, _)| site == package) {
-            Some((_, recorded)) => *recorded = (*recorded).max(status),
-            None => sites.push((package.to_owned(), status)),
-        }
-        if !self.scopes[self.current_scope].kind.is_lazy() {
-            self.scan.attached_anywhere.push((
-                package.to_owned(),
-                EffectSite::from_coverage(coverage, range),
-            ));
-        }
         let occurrence = AttachOccurrence(self.scan.next_attach_occurrence);
         self.scan.next_attach_occurrence += 1;
+        self.scan.attach_status.insert(occurrence, status);
+        if !self.scopes[self.current_scope].kind.is_lazy() {
+            self.scan.attached_anywhere.push(FileAttach {
+                package: package.to_owned(),
+                site: EffectSite::from_coverage(coverage, range),
+                occurrence,
+            });
+        }
         let site = AttachSite {
             package: package.to_owned(),
             range,
@@ -2588,7 +2579,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     self.scan
                         .attached_so_far
                         .sites_since(self.scan.attach_entry)
-                        .filter(|site| !self.scan.mask_only_attaches.contains(&site.range)),
+                        .filter(|site| !self.scan.mask_only_attaches.contains(&site.occurrence)),
                 )
                 .collect(),
             possible: self.scan.attached_so_far.possible(),
@@ -4227,10 +4218,17 @@ pub(super) struct OpenScope {
     pub(super) bindings: BindingSites,
 }
 
-/// What the records of a package at one attach site establish, from most
-/// to least certain. Several records keep the least certain status,
-/// whatever their order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// An attach evaluated outside a lazy scope and tracked across the file.
+/// The range in `site`, when present, tells diagnostics where to point.
+/// Only `occurrence` identifies the evaluation.
+pub(super) struct FileAttach {
+    pub(super) package: String,
+    pub(super) site: EffectSite,
+    pub(super) occurrence: AttachOccurrence,
+}
+
+/// What one attach evaluation establishes about its package.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AttachStatus {
     /// The package was already attached on every path that reached the
     /// site, so the site cannot move it.

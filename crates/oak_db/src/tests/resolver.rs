@@ -2992,6 +2992,37 @@ fn test_attach_and_source_at_one_range() {
 }
 
 #[test]
+fn test_lazy_attach_beside_a_forwarded_attach_at_one_range() {
+    // Inside `run()`, the attach forwarded from `other.R` can only mask a
+    // callee. Even when both attaches share the range of `combo2()`, only
+    // `other` is mask-only. The direct attach of `quoter` still supplies
+    // `f()`, which quotes the assignment to `a`, as when `library()` and
+    // `source()` are separate calls.
+    let combo2 = "combo2 <- function(pkg, file) declare(oak({ \
+        Attach(.(substitute(pkg))); Source(.(file), envir = .(globalenv())) }))";
+    let prefix = "library(mix); library(same);";
+    for (code, paths) in [
+        (
+            format!(
+                "{prefix} run <- function() {{ library(quoter); source('other.R'); \
+                    {CANDIDATE_BODY} }}"
+            ),
+            &["other.R"][..],
+        ),
+        (
+            format!("{prefix} run <- function() {{ combo2(quoter, 'other.R'); {CANDIDATE_BODY} }}"),
+            &["other.R"][..],
+        ),
+    ] {
+        let mut db = candidate_db(&[("mix", "export(combo2)", ""), ("other", "", "")], &[]);
+        add_stub(&mut db, "mix", combo2);
+        let actual = CandidateAnswers::read(&mut db, &code, &[("other.R", "library(other)")]);
+        let expected = CandidateAnswers::new([UNBOUND, BOUND], paths, None);
+        assert_eq!((&code, actual), (&code, expected));
+    }
+}
+
+#[test]
 fn test_dependency_attached_before_the_site() {
     // quoter is attached before wrapper on every path, so wrapper cannot
     // move it, and other wins either way.

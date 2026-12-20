@@ -139,10 +139,13 @@ impl FlowAttaches {
         &self.packages
     }
 
-    pub(super) fn packages_since(&self, mark: usize) -> impl Iterator<Item = (&String, TextRange)> {
+    pub(super) fn packages_since(
+        &self,
+        mark: usize,
+    ) -> impl Iterator<Item = (&String, AttachOccurrence)> {
         self.packages
             .iter()
-            .zip(self.chosen.iter().map(|chosen| chosen.range))
+            .zip(self.chosen.iter().map(|chosen| chosen.occurrence))
             .skip(mark)
     }
 
@@ -160,14 +163,13 @@ impl FlowAttaches {
         self.packages.push(site.package);
     }
 
-    /// Compares written ranges, which identify one evaluation each as long
-    /// as a scan unit visits each written attach once.
+    /// The shared prefix ends at the first distinct evaluation, even if
+    /// both paths attach the same package at the same range.
     pub(super) fn common_prefix(&self, other: &Self) -> usize {
         self.chosen
             .iter()
             .zip(&other.chosen)
-            .zip(self.packages.iter().zip(&other.packages))
-            .take_while(|((a, b), (p, q))| a.range == b.range && p == q)
+            .take_while(|(a, b)| a.occurrence == b.occurrence)
             .count()
     }
 
@@ -248,9 +250,9 @@ impl FlowAttaches {
 
     /// File hooks also record their own sites in the file-wide list. A
     /// branch that cannot witness a warning here cannot do so via that list.
-    pub(super) fn is_local_mask(&self, range: TextRange) -> bool {
+    pub(super) fn is_local_mask(&self, occurrence: AttachOccurrence) -> bool {
         self.possible.iter().any(|site| {
-            site.range == range &&
+            site.occurrence == occurrence &&
                 !self
                     .inherited
                     .as_ref()

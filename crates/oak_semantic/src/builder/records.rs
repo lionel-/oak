@@ -16,6 +16,7 @@ use crate::effects::CalleeImport;
 use crate::effects::FrameReads;
 use crate::semantic_index::AmbiguityReason;
 use crate::semantic_index::AttachCandidates;
+use crate::semantic_index::AttachOccurrence;
 use crate::semantic_index::CalleeDependency;
 use crate::semantic_index::CalleeKind;
 use crate::semantic_index::CalleeSite;
@@ -49,13 +50,15 @@ pub(super) struct SiteRecords {
     /// In `local(function() x)` the eager argument and the lazy literal have
     /// the same range. The walk consumes their entries separately.
     pub(super) eager_bindings: FxHashMap<TextRange, BindingSites>,
-    /// Where a conditional attach stops holding, keyed by the attaching call's
-    /// offset, holding the (package, end) pairs recorded at that offset (almost
-    /// always one; a `source()` forwarding several packages can produce
-    /// several). Written when a branch or loop join drops the attach from
-    /// `attached_so_far`, and read by the walk onto the `SemanticCall` so an
-    /// offset-based consumer narrows the same way the scan does.
-    pub(super) attach_effect_ends: FxHashMap<TextSize, Vec<(String, TextSize)>>,
+    /// Where a conditional attach stops holding, keyed by the attach
+    /// evaluation. A call can attach several packages at one range, and one
+    /// range can attach the same package twice, as an attach and a source in
+    /// one call or two targets of a directory source can. Written when a
+    /// branch or loop join drops the attach from `attached_so_far`, and read
+    /// by the walk onto the `SemanticCall` so an offset-based consumer
+    /// narrows the same way the scan does. The first end recorded for an
+    /// evaluation is kept.
+    pub(super) attach_effect_ends: FxHashMap<AttachOccurrence, TextSize>,
     /// The package supplying the first search-path binding of each `<<-`
     /// target, keyed by the assigned name's range. Recorded by the scan because
     /// only the scan sees the attaches made before the site. By the time the

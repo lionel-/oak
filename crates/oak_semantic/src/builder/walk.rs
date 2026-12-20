@@ -621,7 +621,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // A runtime attach is global. Index it in the call's scope: a lazy
         // body need not run, and a disputed eager call need not attach.
         let range = call.syntax().text_trimmed_range();
-        let region = self.attach_region(range.start(), &package, coverage);
+        let region = self.attach_region(occurrence, coverage);
         self.push_attach(package, region, range, occurrence);
     }
 
@@ -649,24 +649,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// whether the attach runs and where its enclosing control region ends.
     fn attach_region(
         &self,
-        offset: TextSize,
-        package: &str,
+        occurrence: AttachOccurrence,
         coverage: Option<PathCoverage>,
     ) -> AttachRegion {
         if coverage != Some(PathCoverage::Full) {
             return AttachRegion::Unknown;
         }
-        let end = self
-            .records
-            .attach_effect_ends
-            .get(&offset)
-            .and_then(|ends| {
-                ends.iter()
-                    .find_map(|(site_package, end)| (site_package == package).then_some(*end))
-            });
-
-        match end {
-            Some(end) => AttachRegion::Conditional { end },
+        match self.records.attach_effect_ends.get(&occurrence) {
+            Some(&end) => AttachRegion::Conditional { end },
             None => AttachRegion::Unconditional,
         }
     }
@@ -801,7 +791,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             // handles it like a local `library()` call.
             stdext::soft_assert!(attaches.len() == resolution.packages.len());
             for (pkg, occurrence) in resolution.packages.into_iter().zip(attaches) {
-                let region = self.attach_region(call_offset, &pkg, coverage);
+                let region = self.attach_region(occurrence, coverage);
                 self.push_attach(pkg, region, range, occurrence);
             }
             // The call's own imports aren't later writes. Start the suffix

@@ -77,6 +77,7 @@ use scan::AttachStatus;
 use scan::BindingSites;
 use scan::CallResolution;
 use scan::DeferredBody;
+use scan::FileAttach;
 use scan::FileExit;
 use scan::FlowState;
 use scan::OpenScope;
@@ -179,8 +180,6 @@ struct SemanticIndexBuilder<R: ImportsResolver> {
 /// A record of a written site that the walk or `finish()` consumes belongs in
 /// [`SiteRecords`], not here. Some state here still refers to written sites:
 ///
-/// - `attach_status` and `mask_only_attaches` are keyed by attach range, but
-///   only the scan's own attach lookups read them.
 /// - `bound_anywhere` holds each arena scope's binding sites, which the walk
 ///   also reads.
 /// - `back_edges`, the sites in `attached_so_far` and `deferred_bodies` queue
@@ -273,10 +272,13 @@ struct ScanState {
     // bodies, which may run after the hooks. This misses an `on.exit()`
     // that runs when an eager `local()` returns.
     hook_masks: FxHashSet<AttachSite>,
-    // Attach ranges forwarded by a lazy source, including direct attaches
-    // kept at a join with such a source. Each range identifies one site
-    // throughout the file, so these marks need no restoration on scope exit.
-    mask_only_attaches: FxHashSet<TextRange>,
+    // Attaches forwarded from a file sourced in a lazy scope can mask a
+    // callee but cannot supply its declaration. A direct attach kept at a
+    // join is also mask-only if every attach of that package on the other
+    // arm is mask-only.
+    // Occurrences are unique across the file, so these marks need no
+    // restoration on scope exit.
+    mask_only_attaches: FxHashSet<AttachOccurrence>,
     back_edges: Vec<scan::BackEdge>,
     // The parent's lookup path at the definition. It includes packages
     // attached in a guarding branch, but can also include later attaches
@@ -300,11 +302,11 @@ struct ScanState {
     // File-wide sites, including deferred hooks and unconfirmed source
     // effects. These survive even when the hook's flow is restored. Only
     // a witnessed site can explain a competing effect to the user.
-    attached_anywhere: Vec<(String, EffectSite)>,
-    // What each attach site, by range and package, establishes about the
-    // package. One range can record a package more than once, for example
-    // from an attach and a source in one call, or from a directory source.
-    attach_status: FxHashMap<TextRange, Vec<(String, AttachStatus)>>,
+    attached_anywhere: Vec<FileAttach>,
+    // One call can attach the same package directly and through a sourced
+    // file. The first attach can establish the package's position and the
+    // second can be a no-op, even though both have the same range.
+    attach_status: FxHashMap<AttachOccurrence, AttachStatus>,
     // `Current + Lazy` bodies (e.g. `rlang::on_load()`) queued at their call
     // sites, scanned when their enclosing scan unit finishes.
     deferred_bodies: Vec<DeferredBody>,

@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use aether_syntax::RCall;
 use biome_rowan::AstSeparatedList;
-use biome_rowan::TextRange;
 use oak_core::syntax_ext::strip_parentheses;
 
 use super::bare_declarations;
@@ -11,6 +10,7 @@ use super::bare_head;
 use super::call_head;
 use super::AttachStatus;
 use super::CallHead;
+use super::FileAttach;
 use super::ScanState;
 use super::SemanticIndexBuilder;
 use crate::declaration::Declaration;
@@ -26,6 +26,7 @@ use crate::resolver::AttachLookup;
 use crate::resolver::BinderDeclaration;
 use crate::resolver::ImportedEffects;
 use crate::resolver::ImportsResolver;
+use crate::semantic_index::AttachOccurrence;
 use crate::semantic_index::CalleeContinuation;
 use crate::semantic_index::FrameCoverage;
 use crate::semantic_index::NamespaceAccessKind;
@@ -205,12 +206,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .attached_so_far
             .possible_sites()
             .filter(|site| {
-                !self.scan.is_noop_attach(&site.package, site.range) &&
+                !self.scan.is_noop_attach(site.occurrence) &&
                     !self.scan.attached_on_entry.contains(site)
             })
             .map(|site| {
-                let confirmed = self.scan.attach_status(&site.package, site.range) !=
-                    Some(AttachStatus::Unconfirmed);
+                let confirmed =
+                    self.scan.attach_status(site.occurrence) != Some(AttachStatus::Unconfirmed);
                 (site.package.clone(), confirmed)
             })
             .collect();
@@ -547,14 +548,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         isolated: &[(String, Vec<AttachBinder>)],
     ) -> Vec<DroppedAttach> {
         let mut witnesses = Vec::new();
-        for (package, site) in self.scan.dropped_attaches().rev() {
-            let Some(attach_range) = site.witness() else {
+        for attach in self.scan.dropped_attaches().rev() {
+            let package = &attach.package;
+            let Some(attach_range) = attach.site.witness() else {
                 continue;
             };
-            if self.scan.is_noop_attach(package, attach_range) {
+            if self.scan.is_noop_attach(attach.occurrence) {
                 continue;
             }
-            if self.scan.attached_so_far.is_local_mask(attach_range) {
+            if self.scan.attached_so_far.is_local_mask(attach.occurrence) {
                 // The flow pass already accounts for this site.
                 continue;
             }
@@ -638,10 +640,12 @@ impl ScanState {
     /// File-wide sites absent from the current path, including sites from
     /// deferred hooks whose flow is no longer active. Filtered by name, so
     /// only fit to find witnesses.
-    fn dropped_attaches(&self) -> impl DoubleEndedIterator<Item = &(String, EffectSite)> {
-        self.attached_anywhere.iter().filter(|(package, _)| {
-            !self.attached_inherited.contains(package) &&
-                !self.lookup_packages_since(0).any(|name| name == package)
+    fn dropped_attaches(&self) -> impl DoubleEndedIterator<Item = &FileAttach> {
+        self.attached_anywhere.iter().filter(|attach| {
+            !self.attached_inherited.contains(&attach.package) &&
+                !self
+                    .lookup_packages_since(0)
+                    .any(|name| *name == attach.package)
         })
     }
 
@@ -656,38 +660,38 @@ impl ScanState {
     fn lazy_file_attaches(&self) -> impl Iterator<Item = (&String, EffectSite)> {
         self.attached_anywhere
             .iter()
-            .filter(|(package, site)| {
+            .filter(|attach| {
                 !self
                     .attached_on_entry
                     .iter()
-                    .any(|entry| entry.package == *package) &&
-                    site.witness().is_none_or(|range| {
-                        !self.is_noop_attach(package, range) && !self.file_order_places(package)
-                    })
+                    .any(|entry| entry.package == attach.package) &&
+                    (attach.site.witness().is_none() ||
+                        (!self.is_noop_attach(attach.occurrence) &&
+                            !self.file_order_places(&attach.package)))
             })
-            .map(|(package, site)| (package, *site))
+            .map(|attach| (&attach.package, attach.site))
     }
 
-    /// Whether a file site of `package` is on the current path.
+    /// Does a file attach with a diagnostic witness place `package` on the
+    /// current path? An attach in the lazy body alone doesn't count, since
+    /// a file attach may run first.
     fn file_order_places(&self, package: &str) -> bool {
         self.attached_so_far
             .packages_since(0)
-            .any(|(chosen, range)| {
+            .any(|(chosen, occurrence)| {
                 chosen == package &&
-                    self.attached_anywhere
-                        .iter()
-                        .any(|(file, site)| file == package && site.witness() == Some(range))
+                    self.attached_anywhere.iter().any(|attach| {
+                        attach.occurrence == occurrence && attach.site.witness().is_some()
+                    })
             })
     }
 
-    fn is_noop_attach(&self, package: &str, range: TextRange) -> bool {
-        self.attach_status(package, range) == Some(AttachStatus::Noop)
+    fn is_noop_attach(&self, occurrence: AttachOccurrence) -> bool {
+        self.attach_status(occurrence) == Some(AttachStatus::Noop)
     }
 
-    fn attach_status(&self, package: &str, range: TextRange) -> Option<AttachStatus> {
-        let sites = self.attach_status.get(&range)?;
-        let (_, status) = sites.iter().find(|(site, _)| site == package)?;
-        Some(*status)
+    fn attach_status(&self, occurrence: AttachOccurrence) -> Option<AttachStatus> {
+        self.attach_status.get(&occurrence).copied()
     }
 
     /// Mask-only packages can witness a diagnostic but cannot supply a
@@ -718,20 +722,14 @@ impl ScanState {
         !self.mask_only_attaches.is_empty() &&
             self.attached_so_far
                 .packages_since(0)
-                .any(|(_, range)| self.mask_only_attaches.contains(&range))
+                .any(|(_, occurrence)| self.mask_only_attaches.contains(&occurrence))
     }
 
     pub(super) fn lookup_packages_since(&self, mark: usize) -> impl Iterator<Item = &String> {
-        self.lookup_sites_since(mark).map(|(package, _)| package)
-    }
-
-    pub(super) fn lookup_sites_since(
-        &self,
-        mark: usize,
-    ) -> impl Iterator<Item = (&String, TextRange)> {
         self.attached_so_far
             .packages_since(mark)
-            .filter(|(_, range)| !self.mask_only_attaches.contains(range))
+            .filter(|(_, occurrence)| !self.mask_only_attaches.contains(occurrence))
+            .map(|(package, _)| package)
     }
 }
 
