@@ -24,6 +24,7 @@ mod frame_bindings;
 mod function;
 mod fuzz;
 mod helper_invocation;
+mod helper_nesting;
 mod identifier;
 mod identity;
 mod inputs;

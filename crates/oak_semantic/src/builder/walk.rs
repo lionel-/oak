@@ -60,6 +60,7 @@ use super::scan::CallRecord;
 use super::scan::PublishedLookup;
 use super::scan::SourceDestination;
 use super::scan::SourcedFile;
+use super::scan::WrittenScope;
 use super::CallHead;
 use super::SemanticIndexBuilder;
 use crate::effects::AssignBinding;
@@ -191,8 +192,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     self.walk_call_head(&func, call.syntax().text_trimmed_range());
                 }
 
-                let lookups = self.take_argument_lookups(call);
-                match self.take_argument_effects(call) {
+                let mut record = self.take_call_record(call);
+                let lookups = mem::take(&mut record.lookups);
+                match mem::take(&mut record.arguments) {
                     ArgumentEffects::Ordinary => {
                         if let Ok(args) = call.arguments() {
                             self.walk_call_arguments(&args.items(), &lookups);
@@ -210,7 +212,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     },
                 }
 
-                self.walk_semantic_call(call);
+                self.walk_semantic_call(call, record);
             },
             AnyRExpression::RSubset(subset) => {
                 if let Ok(object) = subset.function() {
@@ -279,6 +281,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             (CallHead::Bare { name, range, kind }, _) => {
                 let id = self.add_use(&name, range, kind);
                 self.records.link_call_head(call, &name, id);
+                if kind == UseKind::Function {
+                    self.publish_skipped_scope(range, id);
+                }
             },
             // An escaped identifier still has a use even when the scan
             // cannot resolve its spelling to a declaration.
@@ -291,6 +296,25 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             },
             _ => self.walk_expression(head),
         }
+    }
+
+    /// Only the call head's own scope and its ancestors can supply the
+    /// binding the scan skipped. Record a skip only if the written scope
+    /// matches one of them.
+    fn publish_skipped_scope(&mut self, range: TextRange, head: ScopedUseId) {
+        let Some(&skipped) = self.scan.skipped_heads.get(&range) else {
+            return;
+        };
+        let scope = self.ancestor_scope_ids(head.scope).find(|&scope| {
+            let scope = &self.scopes[scope];
+            WrittenScope::of(scope.kind, scope.range) == skipped
+        });
+        let Some(scope) = scope else {
+            return;
+        };
+        self.walk
+            .observed_skips
+            .push(((head.scope, head.use_id), scope));
     }
 
     fn walk_branch(
@@ -591,14 +615,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     // Handle effects recognised by the scan and emit semantic calls
-    fn walk_semantic_call(&mut self, call: &aether_syntax::RCall) {
-        let range = call.syntax().text_trimmed_range();
-        let Some(record) = self.records.call_records.get_mut(&range) else {
-            return;
-        };
-        // For a bare call, `link_call_head()` checks `consumes_effects()`
-        // before we take the effects. Keep `Walked` in the map so a second
-        // visit can't mistake a missing entry for ordinary argument evaluation.
+    fn walk_semantic_call(&mut self, call: &aether_syntax::RCall, record: CallRecord) {
         let CallRecord {
             attach,
             source,
@@ -614,10 +631,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             lookups: _,
             frame_reads: _,
             transfers_control: _,
-        } = mem::replace(record, CallRecord {
-            arguments: ArgumentEffects::Walked,
-            ..CallRecord::default()
-        });
+        } = record;
 
         if let Some((attach, coverage)) = attach {
             self.walk_attach_call(call, attach, coverage);
@@ -625,16 +639,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if !source.is_empty() {
             self.walk_source_call(call, source, single_file, destination, operation_input);
         }
-        // Evaluating the helper at a call site can resolve files that the
-        // body's own scan misses. Add their possible imports after the
-        // imports from the body scan so a definite write can't erase them.
-        self.add_observed_imports(call, observed_imports);
         if !assign.is_empty() {
             self.walk_assign_call(call, assign);
         }
         if let Some(invocation) = invocation {
             self.replay_invocation(call, *invocation);
         }
+        // Evaluating the enclosing helper at a call site can resolve files
+        // that the body's own scan misses. Add their possible imports last
+        // so a definite write by this call or a helper it enters can't
+        // erase them.
+        self.add_observed_imports(call, observed_imports);
         // As in the scan, writes by the arguments and the call itself
         // must reach the return target.
         if let Some(transfer) = return_early {
@@ -728,6 +743,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.emit_source_operation(call, files, single_file, owner, input, None);
     }
 
+    /// Files that evaluations of the enclosing helper sourced at `call`, or
+    /// under a helper they entered there, add possible imports after the
+    /// call's own, even when the scan resolved no path (see
+    /// `scan_observed_imports()`).
+    ///
     /// An observation adds possible `Import` definitions to the current
     /// scope or the body's global view, not another `Source` record or
     /// operation rank. Replay at the helper call accounts for the packages
@@ -739,9 +759,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 ObservedFrame::Private(_) => SourceDestination::Current,
             };
             let owner = self.import_owner(Some(destination));
-            for name in names {
+            for name in names.iter() {
                 let write = Write::Immediate(Some(PathCoverage::Partial));
-                self.add_import(call, owner, &file.url, &name, write);
+                self.add_import(call, owner, &file.url, name, write);
             }
         }
     }
@@ -1149,23 +1169,19 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
-    fn take_argument_lookups(&mut self, call: &RCall) -> Vec<PublishedLookup> {
-        self.records
-            .call_records
-            .get_mut(&call.syntax().text_trimmed_range())
-            .map(|record| mem::take(&mut record.lookups))
-            .unwrap_or_default()
-    }
-
-    fn take_argument_effects(&mut self, call: &RCall) -> ArgumentEffects {
-        let Some(record) = self
-            .records
-            .call_records
-            .get_mut(&call.syntax().text_trimmed_range())
-        else {
-            return ArgumentEffects::Ordinary;
+    /// Take the whole record before walking the arguments. For a bare call,
+    /// `link_call_head()` first needs the record to check `consumes_effects()`
+    /// and the argument lookups. Leave [`ArgumentEffects::Walked`] so a second
+    /// visit can't mistake a missing record for ordinary evaluation.
+    fn take_call_record(&mut self, call: &RCall) -> CallRecord {
+        let range = call.syntax().text_trimmed_range();
+        let Some(record) = self.records.call_records.get_mut(&range) else {
+            return CallRecord::default();
         };
-        mem::replace(&mut record.arguments, ArgumentEffects::Walked)
+        mem::replace(record, CallRecord {
+            arguments: ArgumentEffects::Walked,
+            ..CallRecord::default()
+        })
     }
 }
 
@@ -2068,9 +2084,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 impl<R: ImportsResolver> LoopVisitor<Walk> for SemanticIndexBuilder<R> {
     type State = OwnerSnapshot;
     type Mark = WalkLoopEntry;
+    type TargetMark = ();
     fn visit_other(&mut self, expr: &AnyRExpression) {
         self.walk_expression_inner(expr);
     }
+    fn open_return_target(&mut self) {}
+    fn close_return_target(&mut self, (): ()) {}
     fn cursor(&mut self) -> &mut Cursor<Self::State> {
         &mut self.walk.cursor
     }

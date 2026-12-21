@@ -361,6 +361,24 @@ const ROWS: &[Row] = &[
         "main.R:80,main.R:92,set.R:0",
         "main.R:0",
     ),
+    // Whether `h()` is an operand of `+` or the index in `x[h()] <- 2`,
+    // the next read of `p` sees the global binding from `set.R`.
+    (
+        "helper-operand",
+        "h <- function() { source('set.R'); 1 }; z <- 1 + h(); ^p",
+        r#""b.R""#,
+        "set.R:0",
+        "main.R:86,set.R:0",
+        "main.R:0",
+    ),
+    (
+        "helper-replacement",
+        "h <- function() { source('set.R'); 1 }; x <- 1; x[h()] <- 2; ^p",
+        r#""b.R""#,
+        "set.R:0",
+        "main.R:93,set.R:0",
+        "main.R:0",
+    ),
     // On the arm without a local `p`, `h()` can replace the import from
     // `set.R` with the function from `fun.R`. On the other arm, the local
     // `p` hides both the import from `old.R` and any write by `h()`.
@@ -553,6 +571,8 @@ fn answers(tag: &str, body: &str) -> (String, String, String, String) {
         "helper-split-swapped" |
         "helper-separate" |
         "helper-loop" |
+        "helper-operand" |
+        "helper-replacement" |
         "loop-carry" |
         "loop-first" |
         "global-previous" |
@@ -721,12 +741,76 @@ const EXECUTION_ROWS: &[ExecutionRow] = &[
         &[("read", r#""a.R" | "b.R""#, "a,set")],
         &[&["x"], &["a", "read", "set"]],
     ),
+    // So does a `<<-` in an ordinary argument that R forces at its call.
+    (
+        "^p <- 'x.R'; f <- function() { S; return(^p <<- 'a.R') }; f(); ^p",
+        &["x", "a", "read"],
+        &[("read", r#""a.R" | "b.R""#, "a,set")],
+        &[&["x"], &["a", "read", "set"]],
+    ),
+    (
+        "^p <- 'x.R'; f <- function() { S; force(^p <<- 'a.R') }; f(); ^p",
+        &["x", "a", "read"],
+        &[("read", r#""a.R" | "b.R""#, "a,set")],
+        &[&["x"], &["a", "read", "set"]],
+    ),
+    (
+        "^p <- 'x.R'; f <- function() { S; return({ ^p <<- 'a.R'; 1 }) }; f(); ^p",
+        &["x", "a", "read"],
+        &[("read", r#""a.R" | "b.R""#, "a,set")],
+        &[&["x"], &["a", "read", "set"]],
+    ),
+    (
+        "^p <- 'x.R'; f <- function() { S; print({ ^p <<- 'a.R' }) }; f(); ^p",
+        &["x", "a", "read"],
+        &[("read", r#""a.R" | "b.R""#, "a,set")],
+        &[&["x"], &["a", "read", "set"]],
+    ),
     // An import after the `<<-` replaces it at the caller's read.
     (
         "^p <- 'x.R'; f <- function() { ^p <<- 'a.R'; S }; f(); ^p",
         &["x", "a", "read"],
         &[("read", r#""b.R""#, "set")],
         &[&["x"], &["a"], &["read", "set"]],
+    ),
+    (
+        "^p <- 'x.R'; f <- function() { force(^p <<- 'a.R'); S }; f(); ^p",
+        &["x", "a", "read"],
+        &[("read", r#""b.R""#, "set")],
+        &[&["x"], &["a"], &["read", "set"]],
+    ),
+    // A helper called in an ordinary argument runs at the call, with or
+    // without braces around it, and so does one called in an operand.
+    (
+        "^p <- 'a.R'; g <- function() S; print({ g() }); ^p",
+        &["a", "read"],
+        &[("read", r#""b.R""#, "set")],
+        &[&["a"], &["read", "set"]],
+    ),
+    (
+        "^p <- 'a.R'; g <- function() S; h <- function(x) force(x); h({ g() }); ^p",
+        &["a", "read"],
+        &[("read", r#""b.R""#, "set")],
+        &[&["a"], &["read", "set"]],
+    ),
+    (
+        "^p <- 'a.R'; g <- function() S; print((g())); ^p",
+        &["a", "read"],
+        &[("read", r#""b.R""#, "set")],
+        &[&["a"], &["read", "set"]],
+    ),
+    (
+        "^p <- 'a.R'; g <- function() { S; 1 }; h <- function(x) force(x); h(1 + g()); ^p",
+        &["a", "read"],
+        &[("read", r#""b.R""#, "set")],
+        &[&["a"], &["read", "set"]],
+    ),
+    // Quoted code doesn't run.
+    (
+        "^p <- 'a.R'; g <- function() S; print(quote({ g() })); ^p",
+        &["a", "read"],
+        &[("read", r#""a.R""#, "a")],
+        &[&["a", "read"], &["set"]],
     ),
 ];
 

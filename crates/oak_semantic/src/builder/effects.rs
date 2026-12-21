@@ -10,12 +10,14 @@ use oak_core::syntax_ext::strip_parentheses;
 use super::control::LoopVisitor;
 use super::control::Scan;
 use super::frame_writes;
+use super::invocation::evaluated_dependency;
 use super::invocation::CallObservations;
 use super::named_head;
 use super::scan::evaluated_block_arguments;
 use super::scan::BackEdge;
 use super::scan::FlowState;
 use super::scan::ScanBindings;
+use super::scan::WrittenScope;
 use super::CallHead;
 use super::SemanticIndexBuilder;
 use crate::declaration::Declaration;
@@ -33,6 +35,7 @@ use crate::effects::CalleeImport;
 use crate::effects::CalleeOrigin;
 use crate::effects::CalleeResolution;
 use crate::effects::DeclarationTable;
+use crate::effects::DeferredSource;
 use crate::effects::EffectSite;
 use crate::effects::Effects;
 use crate::effects::FrameReads;
@@ -40,6 +43,8 @@ use crate::effects::JoinedUses;
 use crate::effects::LookupFrames;
 use crate::effects::ObservedCallee;
 use crate::effects::ResolvedArgumentEffect;
+use crate::effects::ReturnedOperand;
+use crate::effects::SourcePlan;
 use crate::name_set::NameSet;
 use crate::resolver::ImportsResolver;
 use crate::semantic_index::AmbiguityReason;
@@ -53,7 +58,10 @@ use crate::semantic_index::UseKind;
 pub(super) struct CallEffects {
     pub(super) effects: Effects,
     pub(super) continuation: CalleeContinuation,
-    pub(super) dynamic_source: bool,
+    /// An unresolved path counts as a dynamic source only if the selected
+    /// handler accepts the call and declares `Source`. A possible writer
+    /// alone doesn't count.
+    pub(super) selected_source: bool,
     pub(super) dynamic_attach: bool,
     /// Packages a dynamic attach may attach (see [`AttachTarget::Dynamic`]).
     pub(super) attach_candidates: Vec<String>,
@@ -72,6 +80,24 @@ pub(super) struct CallEffects {
     /// Only a live call with a return target can make control flow depend
     /// on the selected handler's `ReturnEarly()` (see [`transfers_at()`]).
     pub(super) transfers_control: bool,
+    /// When the path is a call, reuse its result from the argument scan
+    /// so resolving the path doesn't repeat the call's effects.
+    pub(super) deferred_source: Option<DeferredSource>,
+    /// What the selected handler's `ReturnEarly()` returns at this call.
+    pub(super) returned: Option<ReturnedOperand>,
+    /// A competing local binding that warrants a warning only if
+    /// `deferred_source` resolves to a path. No other effect of the call
+    /// justifies reporting it (see `resolve_deferred_source()`).
+    pub(super) deferred_competitor: Option<LocalCompetitor>,
+}
+
+/// A local binding that may supply a bare call's callee in place of the
+/// one its lookup chose (see `CalleeResolution::local_competitor`).
+pub(super) struct LocalCompetitor {
+    pub(super) name: String,
+    pub(super) kind: UseKind,
+    pub(super) call_range: TextRange,
+    pub(super) site: EffectSite,
 }
 
 impl CallEffects {
@@ -119,11 +145,13 @@ pub(super) enum EffectSelection {
 
 /// How the scan should treat the syntax returned by a directly nested call.
 pub(super) enum EvaluatedExpr {
-    /// Scan `expr`, the argument `quoted` returns, in place, including its
-    /// scope for the walk, where `argument`, the call's argument that holds
-    /// `quoted`, is written.
+    /// Scan `expr` at `argument` and have the walk index it in the caller's
+    /// scope. In `eval(quote(x))`, `quoted` is `quote(x)` and `expr` is `x`.
+    /// `skipped` is the outermost scope, if any, where lookup of `quote()`
+    /// skipped a non-function.
     InCaller {
         quoted: RCall,
+        skipped: Option<WrittenScope>,
         expr: AnyRExpression,
         argument: TextRange,
     },
@@ -156,13 +184,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         observed: Option<&CallObservations>,
     ) -> (JoinedUses, FrameReads) {
         let is_global = self.scan_scope_is_global();
-        let mut bindings = ScanBindings { builder: self };
+        let mut bindings = ScanBindings::new(self);
         let mut ctx = CallContext::new(&mut bindings);
         let mut frames = LookupFrames::scan(&mut ctx, is_global);
         let callees = observed
             .into_iter()
             .flat_map(|observed| &observed.callees)
-            .map(ObservedCallee::declaration);
+            .flat_map(ObservedCallee::declarations);
         let uses = JoinedUses::new(
             call,
             resolution
@@ -206,18 +234,21 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.record_ambiguity(name, call.syntax().text_trimmed_range(), reason);
             }
         }
-        let (effects, changes_arguments) =
+        let (mut effects, changes_arguments) =
             self.match_call_effects(call, head, resolution, uses, selected, transfers, observed);
         if let (CallHead::Bare { name, kind, .. }, Some(competitor)) =
             (head, resolution.local_competitor)
         {
+            let call_range = call.syntax().text_trimmed_range();
             if changes_arguments || effects.has_identified_target() || effects.transfers_control {
-                self.report_local_competitor(
-                    name,
-                    *kind,
-                    call.syntax().text_trimmed_range(),
-                    competitor,
-                );
+                self.report_local_competitor(name, *kind, call_range, competitor);
+            } else if effects.deferred_source.is_some() {
+                effects.deferred_competitor = Some(LocalCompetitor {
+                    name: name.to_string(),
+                    kind: *kind,
+                    call_range,
+                    site: competitor,
+                });
             }
         }
         effects
@@ -253,7 +284,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let mut arguments = None;
         let mut argument_lookups = false;
         if let Some(matched) = &selected {
-            let mut bindings = ScanBindings { builder: self };
+            let mut bindings = ScanBindings::new(self);
             let mut ctx = CallContext::new(&mut bindings);
             arguments = matched.argument_effects(&mut ctx);
             argument_lookups = ctx.uses_imported_frame();
@@ -271,11 +302,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // An undeclared call with no competing callee must not pay for
         // a join, including the context for the competitors' lookups.
         if selection != EffectSelection::Settled {
-            let mut bindings = ScanBindings { builder: self };
+            let mut bindings = ScanBindings::new(self);
             let mut ctx = CallContext::new(&mut bindings);
             arguments = joined_arguments(
                 call,
-                resolution,
+                resolution.candidates().skip(1),
                 arguments,
                 selected.as_ref().is_some_and(CallMatch::is_rejected),
                 &mut ctx,
@@ -288,7 +319,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // Observations can change how arguments are treated and make the
         // call disputed, but they don't select a different effect handler.
         if let Some(observed) = observed.filter(|observed| !observed.callees.is_empty()) {
-            let mut bindings = ScanBindings { builder: self };
+            let mut bindings = ScanBindings::new(self);
             let mut ctx = CallContext::new(&mut bindings);
             let matched = join_observed_treatments(call, arguments, &observed.callees, &mut ctx);
             argument_lookups |= ctx.uses_imported_frame();
@@ -321,7 +352,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             };
             if let Some(writer) = resolution.possible_writer() {
                 let call_match = CallMatch::new(writer, call);
-                let mut bindings = ScanBindings { builder: self };
+                let mut bindings = ScanBindings::new(self);
                 let mut ctx = CallContext::new(&mut bindings);
                 // The writer isn't selected, so it publishes no binding.
                 effects.effects.assign = call_match.assign(&mut ctx).map(|write| AssignWrite {
@@ -330,14 +361,25 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 });
                 // Disputed coverage lets the scan invalidate the sourced
                 // file's writes without making its exports definite.
-                effects.effects.source = call_match.source(&mut ctx);
-                if effects.effects.source.is_some() {
-                    effects.unknown_write = writer.has_assign() || writer.has_eval();
-                    effects.target_lookups |= ctx.uses_imported_frame();
+                match call_match.source_deferring_calls(&mut ctx) {
+                    SourcePlan::Resolved(source) => effects.effects.source = Some(source),
+                    SourcePlan::Deferred(deferred) => {
+                        effects.deferred_source = Some(deferred);
+                    },
+                    SourcePlan::Unresolved => {},
                 }
+                let has_source =
+                    effects.effects.source.is_some() || effects.deferred_source.is_some();
+                effects.target_lookups |= has_source && ctx.uses_imported_frame();
                 let imports = ctx.into_callee_imports();
                 effects.target_lookups |= !imports.is_empty();
                 self.record_callee_imports(imports);
+                if has_source {
+                    // Even if the path resolves, another candidate may call
+                    // a writer passed as an argument and write other names.
+                    effects.unknown_write =
+                        writer.has_assign() || writer.has_eval() || self.passes_writer(call, uses);
+                }
                 // The scan doesn't read the writer's environment argument,
                 // so the expression may run anywhere.
                 effects.evaluated_expr = call_match
@@ -372,7 +414,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // are dropped and the call counts as an unknown write. The argument
         // effects are kept for the walk's scopes, but every argument counts
         // as evaluated elsewhere, so none reads or establishes values.
-        let mut bindings = ScanBindings { builder: self };
+        let mut bindings = ScanBindings::new(self);
         let mut ctx = CallContext::new(&mut bindings);
         let misplaced = call_match.is_misplaced();
         let eval_env = call_match.eval_env(&mut ctx);
@@ -384,8 +426,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // Resolve the write targets in their own context to tell whether
         // they depend on import lookups.
         let mut ctx = CallContext::new(&mut bindings);
-        let source = call_match.source(&mut ctx);
-        let dynamic_source = declaration.has_source() && source.is_none();
+        let (source, deferred_source) = match call_match.source_deferring_calls(&mut ctx) {
+            SourcePlan::Resolved(source) => (Some(source), None),
+            SourcePlan::Deferred(deferred) => (None, Some(deferred)),
+            SourcePlan::Unresolved => (None, None),
+        };
+        let selected_source = declaration.has_source();
+        let unresolved_source = selected_source && source.is_none() && deferred_source.is_none();
         let assign = call_match.assign(&mut ctx);
         // A named write is reported to sourcing files even without a binding,
         // for example as a `<<-` target.
@@ -426,7 +473,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // (see `scan_call_effects()`).
         let unknown_write = misplaced ||
             (declaration.has_eval() && !in_caller) ||
-            dynamic_source ||
+            unresolved_source ||
             (declaration.has_assign() &&
                 assign.as_ref().is_none_or(|write| write.binding.is_none()));
 
@@ -443,7 +490,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             eval_lookups && matches!(evaluated_expr, Some(EvaluatedExpr::InCaller { .. }));
         let effects = CallEffects {
             continuation: resolution.continuation,
-            dynamic_source,
+            selected_source,
             dynamic_attach,
             attach_candidates,
             evaluated_expr,
@@ -458,6 +505,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             target_lookups: target_lookups || argument_lookups || eval_placement,
             return_early: declaration.has_return_early(),
             transfers_control: transfers,
+            deferred_source,
+            returned: call_match.returned_operand(),
+            deferred_competitor: None,
         };
         (effects, changes_arguments)
     }
@@ -468,7 +518,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         !self.scan.cursor.dead && LoopVisitor::<Scan>::has_return_target(self)
     }
 
-    fn report_local_competitor(
+    pub(super) fn report_local_competitor(
         &mut self,
         name: &str,
         kind: UseKind,
@@ -560,13 +610,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         unplaced: bool,
     ) -> Option<EvaluatedExpr> {
         let range = argument.syntax().text_trimmed_range();
-        let Some((quoted, expr)) = self.directly_returned_expr(argument) else {
+        let Some((quoted, skipped, expr)) = self.directly_returned_expr(argument) else {
             log::trace!("Eval argument at {range:?}: no directly returned expression to scan");
             return None;
         };
         Some(if in_caller {
             EvaluatedExpr::InCaller {
                 quoted,
+                skipped,
                 expr,
                 argument: range,
             }
@@ -581,7 +632,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Follow a direct call that returns an argument as unevaluated syntax,
     /// as `quote(expr = x <- 1)` does. We do not yet track expression values
     /// through variable bindings.
-    fn directly_returned_expr(&mut self, value: AnyRExpression) -> Option<(RCall, AnyRExpression)> {
+    fn directly_returned_expr(
+        &mut self,
+        value: AnyRExpression,
+    ) -> Option<(RCall, Option<WrittenScope>, AnyRExpression)> {
         let AnyRExpression::RCall(call) = strip_parentheses(value) else {
             return None;
         };
@@ -592,7 +646,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
         let expr = CallMatch::new(declaration, &call).returned_expr()?.clone();
         self.consume_effect_skip(&resolution, true);
-        Some((call, expr))
+        Some((call, resolution.skipped_scope, expr))
     }
 
     /// Whether a call without a handler may still reach a function that
@@ -682,7 +736,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///
     /// A helper evaluation writes to scratch records, so it keeps the
     /// lookups for the file's records instead (see
-    /// `consume_in_evaluation()`).
+    /// `consume_in_evaluation()`). If a result carries a lookup out of the
+    /// evaluation, record it at the outer call where the lookup ran, not
+    /// where the result was used. Skip lookups whose attach context can't
+    /// be compared at that call.
     pub(super) fn record_callee_imports(
         &mut self,
         callee_imports: impl IntoIterator<Item = CalleeImport>,
@@ -693,6 +750,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         for import in callee_imports {
             if self.scan.invocation.is_some() {
                 self.consume_in_evaluation(import);
+                continue;
+            }
+            if let Some(evaluation) = import.evaluation {
+                if evaluation.sees_entry_attaches {
+                    self.records
+                        .record_evaluated_dependencies([evaluated_dependency(
+                            import,
+                            evaluation.call,
+                        )]);
+                }
                 continue;
             }
             if !self.records.record_value_lookup(&import) {
@@ -712,39 +779,21 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 }
 
-/// Compare actuals in source order, not by formal name. The indexed
-/// reading supplies the scopes unless it rejects the call, in which case
-/// the first accepting candidate supplies them. If all candidates reject
-/// the call, no argument runs. If only some reject it, the join marks
-/// every argument uncertain, even one the other candidates quote.
-fn joined_arguments(
+/// Compare candidates by argument position in the call, not by formal name.
+/// `arguments` supplies the initial scopes (`None` for ordinary arguments).
+/// If `rejected` is true, use the scopes of the first candidate that accepts
+/// the call instead.
+///
+/// If all candidates reject the call, no argument runs. If only some reject
+/// it, every argument is uncertain, even one the others all quote.
+fn joined_arguments<'a>(
     call: &RCall,
-    resolution: &CalleeResolution,
+    competitors: impl Iterator<Item = CalleeCandidate<'a>>,
     mut arguments: Option<Vec<ArgumentEffect>>,
     mut rejected: bool,
     ctx: &mut CallContext<'_>,
 ) -> Option<Vec<ArgumentEffect>> {
-    for (index, candidate) in resolution.candidates().enumerate() {
-        if matches!(candidate, CalleeCandidate::Unconfirmed) {
-            // Even an ordinary actual may be quoted by the missing handler.
-            // Rejection by the selected handler does not rule out evaluation.
-            let actuals = arguments.get_or_insert_with(|| {
-                vec![
-                    ArgumentEffect::default();
-                    call.arguments().map_or(0, |args| args.items().len())
-                ]
-            });
-            for actual in actuals {
-                if rejected {
-                    *actual = ArgumentEffect::default();
-                }
-                actual.uncertain = true;
-            }
-            return arguments;
-        }
-        if index == 0 {
-            continue;
-        }
+    for candidate in competitors {
         let matched = candidate
             .declaration()
             .filter(|declaration| declaration.is_semantic())
@@ -803,6 +852,9 @@ struct ObservedActual {
     live: Option<ArgumentEffect>,
     captured_whole: bool,
     captured_with_holes: bool,
+    /// A rejection or disagreement among an unconfirmed callee's candidates
+    /// makes this argument uncertain without proving capture or evaluation.
+    unknown: bool,
     /// A callee at this call evaluates the actual. The `eval(quote(y))`
     /// shortcut doesn't count: what decides there is the callee of the
     /// enclosing `eval()`, whose own written lookup reports any ordinary
@@ -868,12 +920,13 @@ impl ObservedActual {
     }
 }
 
-/// Match each observed callee against the written call in the written
-/// context and fold its treatment into each actual. The first callee that
-/// accepts the call supplies the representative treatment. The other
-/// callees and the body's own match join it as alternatives, preserving
-/// any uncertainty in that match. Rejected or unconfirmed callees only add
-/// uncertainty.
+/// Match observed callees in the context of the written call. For each
+/// argument, start with the first observation that establishes a treatment.
+/// Join it with the body's own match and later observations, keeping any
+/// uncertainty in the body's match.
+///
+/// A rejection makes every argument uncertain. An unconfirmed callee adds
+/// uncertainty only where its candidates disagree.
 ///
 /// Neither the body's own match nor a rejection establishes a conflict
 /// between capture and evaluation (see [`ObservedActual::finish()`]).
@@ -897,17 +950,21 @@ fn join_observed_treatments(
     let written = written.unwrap_or_else(|| vec![ArgumentEffect::default(); count]);
     let mut actuals: Vec<ObservedActual> =
         written.iter().map(|_| ObservedActual::default()).collect();
-    let mut has_unknown = false;
     for callee in callees {
-        // A rejected match or unconfirmed callee makes the treatment
-        // uncertain without establishing either capture or evaluation.
         let Some(arguments) = observed_treatment(call, callee, count, ctx) else {
-            has_unknown = true;
+            for actual in &mut actuals {
+                actual.unknown = true;
+            }
             continue;
         };
+        let unconfirmed = matches!(callee, ObservedCallee::Unconfirmed(_));
         let shortcut = matches!(callee, ObservedCallee::EvaluatedBlock { .. });
         for ((actual, written), treatment) in actuals.iter_mut().zip(&written).zip(&arguments) {
-            actual.add(treatment, written, shortcut);
+            if unconfirmed && treatment.uncertain {
+                actual.unknown = true;
+            } else {
+                actual.add(treatment, written, shortcut);
+            }
         }
     }
     let conflicting = actuals.iter().any(ObservedActual::is_conflicting);
@@ -916,10 +973,9 @@ fn join_observed_treatments(
         .into_iter()
         .zip(&written)
         .map(|(actual, written)| {
+            let unknown = actual.unknown;
             let mut actual = actual.finish(written);
-            if has_unknown {
-                actual.uncertain = true;
-            }
+            actual.uncertain |= unknown;
             disputed |= actual.also_captured ||
                 actual.uncertain != written.uncertain ||
                 actual.effect != written.effect;
@@ -943,7 +999,17 @@ fn observed_treatment(
     ctx: &mut CallContext<'_>,
 ) -> Option<Vec<ArgumentEffect>> {
     match callee {
-        ObservedCallee::Unconfirmed => return None,
+        ObservedCallee::Unconfirmed(functions) => {
+            // We can start with ordinary arguments because the candidates
+            // always include a function without a declaration.
+            let functions = functions
+                .iter()
+                .map(|function| CalleeCandidate::Named(function.as_deref()));
+            return Some(
+                joined_arguments(call, functions, None, false, ctx)
+                    .unwrap_or_else(|| vec![ArgumentEffect::default(); count]),
+            );
+        },
         ObservedCallee::EvaluatedBlock { block } => {
             return evaluated_block_arguments(call, *block);
         },

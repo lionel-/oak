@@ -1212,15 +1212,17 @@ fn step_supplier<'db>(
 ) -> Option<Supplier<'db>> {
     let coverage = step.coverage;
     let certain = step.certain;
+    let observed_skip = step.observed_skip;
     let declared_by = match &step.source {
         StepSource::Package(resolution) => resolution.declared_by(db),
         _ => None,
     };
     let evidence = step_evidence(db, name, step, consulted)?;
     // A pattern or dataset can be certain evidence without binding the
-    // name. For binding evidence, pass through the walk's stop unchanged.
+    // name. For a binding, `definite` means the walk stops here. Even a
+    // definite write doesn't end the path if the scan skipped its scope.
     let definite = match &evidence {
-        evidence if evidence.binds_name() => coverage == Some(Coverage::Definite),
+        evidence if evidence.binds_name() => coverage == Some(Coverage::Definite) && !observed_skip,
         SupplierEvidence::PatternExport { .. } | SupplierEvidence::LazyData { .. } => certain,
         _ => false,
     };

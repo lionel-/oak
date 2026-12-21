@@ -26,7 +26,7 @@ use crate::File;
 use crate::FileRevision;
 use crate::Name;
 
-fn scripts(db: &mut TestDb, sources: &[(&str, &str)]) -> Vec<File> {
+pub(super) fn scripts(db: &mut TestDb, sources: &[(&str, &str)]) -> Vec<File> {
     let root = workspace_root(&*db, "w");
     let files: Vec<File> = sources
         .iter()
@@ -85,14 +85,23 @@ fn test_a_call_that_selects_one_helper_in_its_frame_sources_at_the_call() {
     }
 }
 
-/// A call enters a helper only if its lookup selects one function literal
-/// defined in the frame the call runs in. Otherwise the call adds no
-/// operation.
+/// Calling `setup()` from `local()` doesn't change its defining frame.
+/// As in R, it runs under the file frame and sources `a.R`.
+#[test]
+fn test_a_helper_called_in_a_block_sources_at_the_call() {
+    let main = "setup <- function() source('a.R'); local(setup())";
+    assert_eq!(operations_at(main, "setup"), vec!["a.R"]);
+    assert_eq!(sites(main), vec![
+        (String::from("source"), false),
+        (String::from("setup"), true),
+    ]);
+}
+
+/// A call enters a helper only if its lookup selects one function literal.
+/// Otherwise the call adds no operation.
 #[test]
 fn test_a_call_without_one_helper_in_its_frame_sources_nothing_at_the_call() {
     for main in [
-        // The helper is defined in the file frame and called in the block's.
-        "setup <- function() source('a.R'); local(setup())",
         // A competing definition in the block.
         "setup <- function() source('a.R'); local({ if (k) setup <- function() NULL; setup() })",
         "local({ setup <- function() source('a.R'); if (k) setup <- function() NULL; setup() })",
@@ -110,19 +119,20 @@ fn test_a_call_without_one_helper_in_its_frame_sources_nothing_at_the_call() {
     }
 }
 
-/// `g` holds `f`, whose body reads `p` from the file frame, but `g()` runs
-/// in the block's frame, where `p` is `"b.R"`. The call doesn't enter `f`,
-/// so no site names either file.
+/// Calling `f()` through the block's alias `g` doesn't change where it
+/// reads `p`. As in R, `g()` sources the file frame's `a.R`, not the
+/// block's `b.R`.
 #[test]
-fn test_an_alias_called_in_another_frame_sources_nothing_at_the_call() {
+fn test_an_alias_called_in_another_frame_runs_under_the_defining_frame() {
     let main = "p <- 'a.R'; f <- function() source(p); local({ p <- 'b.R'; g <- f; g() })";
-    assert_eq!(sites(main), vec![]);
+    assert_eq!(operations_at(main, "g"), vec!["a.R"]);
 }
 
-/// Helper evaluation doesn't nest. Neither a recursive `f()` nor a call
-/// to `f()` inside `g()` adds another operation at the outer call.
+/// A recursive `f()` isn't entered again, so the body's `source()` adds
+/// one operation. A call to `f()` inside `g()` is entered, and its
+/// operation belongs to the outer call `g()`.
 #[test]
-fn test_a_helper_is_entered_only_from_a_call_outside_any_evaluation() {
+fn test_a_helper_is_entered_once_per_active_evaluation() {
     let written = (String::from("source"), false);
     assert_eq!(sites("f <- function() { source('a.R'); f() }; f()"), vec![
         written.clone(),
@@ -130,7 +140,7 @@ fn test_a_helper_is_entered_only_from_a_call_outside_any_evaluation() {
     ]);
     assert_eq!(
         sites("f <- function() source('a.R'); g <- function() f(); g()"),
-        vec![written]
+        vec![written, (String::from("g"), true)]
     );
 }
 
@@ -179,12 +189,12 @@ fn operations_at(main: &str, head: &str) -> Vec<String> {
         .collect()
 }
 
-/// Skipping the nested `g()` doesn't affect this path. Its global import
-/// of `p` can't hide the local `p` in `f()`.
+/// The nested `g()` sources `set.R`, whose global import of `p` can't hide
+/// the local `p` in `f()`. R sources `set.R`, then `c.R`.
 #[test]
-fn test_a_declined_helper_call_leaves_a_nearer_local_exact() {
+fn test_a_nested_helper_call_leaves_a_nearer_local_exact() {
     let main = "p <- 'a.R'\ng <- function() source('set.R')\nf <- function() { p <- 'c.R'; g(); source(p) }\nf()\n";
-    assert_eq!(operations_at(main, "f"), vec!["c.R"]);
+    assert_eq!(operations_at(main, "f"), vec!["set.R", "c.R"]);
 }
 
 /// In the first row, `f()` sources `old.R`, `set.R` and `b.R`. Only the
@@ -269,11 +279,10 @@ fn test_a_global_import_observed_at_a_call_withholds_a_stale_written_path() {
 }
 
 /// R runs `g()` after any earlier effects in `f()`. It sources `set.R`,
-/// which sets `p` to `b.R` before `source(p)`. Oak skips the nested `g()`
-/// and keeps `a.R` from file scope. Even without resolving `b.R`, Oak
-/// should at least stop treating `a.R` as exact at `f()`.
+/// which sets `p` to `"b.R"`, so `source(p)` reads the new path. Oak
+/// enters `g()` under its defining frame, whether that's the file frame
+/// or the frame of `f()`.
 #[test]
-#[ignore = "known gap: the evaluation of a helper doesn't enter a helper it calls, and keeps a value the inner call may change"]
 fn test_a_nested_helper_call_applies_its_effects_at_the_outer_call() {
     for (main, expected) in [
         (
@@ -284,8 +293,8 @@ fn test_a_nested_helper_call_applies_its_effects_at_the_outer_call() {
             "p <- 'a.R'\ng <- function() source('set.R')\nf <- function() { source('before.R'); g(); source(p) }\nf()\n",
             vec!["before.R", "set.R", "b.R"],
         ),
-        // The written body of `f` enters `g`, which its own scan defines,
-        // and finds `b.R`. Only the evaluation at `f()` keeps `a.R`.
+        // `g` is defined in the body of `f`, so the evaluation at `f()`
+        // enters it under the frame of `f()`.
         (
             "p <- 'a.R'\nf <- function() { g <- function() source('set.R'); g(); source(p) }\nf()\n",
             vec!["set.R", "b.R"],
@@ -389,11 +398,11 @@ fn test_a_helper_that_sources_its_caller_closes_a_cycle() {
 }
 
 /// Maximum trimmed body size in bytes per call.
-const ALLOWANCE: usize = 32 * 1024;
+pub(super) const ALLOWANCE: usize = 32 * 1024;
 
 /// A helper body of `statements` padded with a comment to `length` trimmed
 /// bytes. The comment counts toward the allowance like code.
-fn padded_body(length: usize, statements: &str) -> String {
+pub(super) fn padded_body(length: usize, statements: &str) -> String {
     let open = format!("{{ {statements}\n#");
     let close = "\n}";
     let pad = length - open.len() - close.len();
@@ -467,9 +476,9 @@ fn test_a_refused_call_keeps_only_what_the_file_scan_records() {
     }
 }
 
-/// Each call has its own allowance. Two calls of a helper whose body takes
-/// most of it are both evaluated, and a refused call leaves the next call's
-/// allowance whole.
+/// Each outer call has its own allowance. Two calls of a helper whose body
+/// takes most of it are both evaluated, and a refused call leaves the next
+/// call's allowance whole.
 #[test]
 fn test_each_call_has_its_own_allowance() {
     let written = (String::from("source"), false);
@@ -562,7 +571,7 @@ fn test_unresolved_sources_of_a_called_helper_stay_unresolved_at_the_call() {
 /// For each load-time operation of `main`, its path and the definitions of
 /// `x` recorded at it, then the definitions the last `x` of `main` reads.
 /// `h.R` reads `x` and `a.R` writes it.
-fn loop_answers(main: &str) -> (Vec<(String, Vec<String>)>, Vec<String>) {
+pub(super) fn loop_answers(main: &str) -> (Vec<(String, Vec<String>)>, Vec<String>) {
     let sources = [
         ("w/main.R", main),
         ("w/h.R", "y <- x\n"),
@@ -608,7 +617,7 @@ fn operation_answers(
     (at_operations, read)
 }
 
-fn expected_answers(
+pub(super) fn expected_answers(
     at_operations: &[(&str, &[&str])],
     outside: &[&str],
 ) -> (Vec<(String, Vec<String>)>, Vec<String>) {
@@ -626,8 +635,8 @@ fn expected_answers(
     )
 }
 
-const ONE: &str = "main.R: x <- 1";
-const TWO: &str = "a.R: x <- 2";
+pub(super) const ONE: &str = "main.R: x <- 1";
+pub(super) const TWO: &str = "a.R: x <- 2";
 
 /// A loop body, the definitions of `x` at each load-time operation, and the
 /// definitions a later read of `x` reaches.
@@ -1341,13 +1350,84 @@ fn test_a_qualified_source_in_a_loop_replaces_earlier_writes() {
 fn test_a_helper_call_publishes_its_super_assignments_at_the_call() {
     let in_loop =
         "repeat {\nsource('a.R')\np <<- 'super'\nsource('h.R')\nif (c) break\nsource('b.R')\n}";
+    let super_after_a: Answers = (
+        &[("a.R", &[P_ENTRY, P_SUPER]), ("h.R", &[P_SUPER, P_A])],
+        &[P_SUPER, P_A],
+    );
+    // Indexing the body records its `<<-` in the file frame, where the
+    // helper's `source('a.R')` at the call may still see it.
+    let only_a: Answers = (&[("a.R", &[P_ENTRY, P_SUPER]), ("h.R", &[P_A])], &[P_A]);
     let rows: &[(String, Answers)] = &[
         (
             String::from("p <- 0\nh <- function() {\nsource('a.R')\np <<- 'super'\n}\nh()\nsource('h.R')\nz <- p\n"),
-            (
-                &[("a.R", &[P_ENTRY, P_SUPER]), ("h.R", &[P_SUPER, P_A])],
-                &[P_SUPER, P_A],
-            ),
+            super_after_a,
+        ),
+        // An ordinary argument that R forces at its call runs its `<<-`
+        // there, like the direct form above.
+        (
+            String::from("p <- 0\nh <- function() {\nsource('a.R')\nreturn(\np <<- 'super'\n)\n}\nh()\nsource('h.R')\nz <- p\n"),
+            super_after_a,
+        ),
+        (
+            String::from("p <- 0\nh <- function() {\nsource('a.R')\nforce(\np <<- 'super'\n)\n}\nh()\nsource('h.R')\nz <- p\n"),
+            super_after_a,
+        ),
+        (
+            String::from("p <- 0\nh <- function() {\nsource('a.R')\nreturn({\np <<- 'super'\n1\n})\n}\nh()\nsource('h.R')\nz <- p\n"),
+            super_after_a,
+        ),
+        (
+            String::from("p <- 0\nh <- function() {\nsource('a.R')\nprint({\np <<- 'super'\n})\n}\nh()\nsource('h.R')\nz <- p\n"),
+            super_after_a,
+        ),
+        // A `source()` after the `<<-` replaces it, written directly or in
+        // an argument.
+        (
+            String::from("p <- 0\nh <- function() {\np <<- 'super'\nsource('a.R')\n}\nh()\nsource('h.R')\nz <- p\n"),
+            only_a,
+        ),
+        (
+            String::from("p <- 0\nh <- function() {\nforce(\np <<- 'super'\n)\nsource('a.R')\n}\nh()\nsource('h.R')\nz <- p\n"),
+            only_a,
+        ),
+        // A `<<-` that doesn't run at the call: in a delayed value that is
+        // never forced, in a function literal, after `return()` or quoted.
+        // R leaves `a.R`'s `p`.
+        (
+            String::from("p <- 0\nh <- function() {\nsource('a.R')\ndelayedAssign('z', force(\np <<- 'super'\n))\n}\nh()\nsource('h.R')\nz <- p\n"),
+            only_a,
+        ),
+        (
+            String::from("p <- 0\nh <- function() {\nsource('a.R')\nk <- function() force(\np <<- 'super'\n)\n}\nh()\nsource('h.R')\nz <- p\n"),
+            only_a,
+        ),
+        (
+            String::from("p <- 0\nh <- function() {\nsource('a.R')\nreturn(1)\nforce(\np <<- 'super'\n)\n}\nh()\nsource('h.R')\nz <- p\n"),
+            (&[("a.R", &[P_ENTRY]), ("h.R", &[P_A])], &[P_A]),
+        ),
+        (
+            String::from("p <- 0\nh <- function() {\nsource('a.R')\nprint(quote(force(\np <<- 'super'\n)))\n}\nh()\nsource('h.R')\nz <- p\n"),
+            (&[("a.R", &[P_ENTRY]), ("h.R", &[P_A])], &[P_A]),
+        ),
+        // Oak indexes the call as base `quote()` (see "Report a choice
+        // between interpretations" in `AGENTS.md`). With `k` true, R
+        // evaluates the `<<-` and `h.R` reads `"super"`.
+        (
+            String::from("p <- 0\nh <- function() {\nsource('a.R')\nif (k) quote <- identity\nquote(\np <<- 'super'\n)\n}\nh()\nsource('h.R')\nz <- p\n"),
+            (&[("a.R", &[P_ENTRY]), ("h.R", &[P_A])], &[P_A]),
+        ),
+        // Known gap: the exit hook runs its `<<-` when `h()` returns, so
+        // R's `h.R` reads `"super"`. Oak scans hooks as lazy code.
+        (
+            String::from("p <- 0\nh <- function() {\nsource('a.R')\non.exit(force(\np <<- 'super'\n))\n}\nh()\nsource('h.R')\nz <- p\n"),
+            only_a,
+        ),
+        // Known gap: a default rules out entry, so the call replays
+        // neither the `source()` nor the `<<-`. R never forces `x` and
+        // `h.R` reads `"a"`.
+        (
+            String::from("p <- 0\nh <- function(x = (\np <<- 'super'\n)) {\nsource('a.R')\n1\n}\nh()\nsource('h.R')\nz <- p\n"),
+            (&[("h.R", &[P_ENTRY, P_SUPER])], &[P_ENTRY, P_SUPER]),
         ),
         (
             String::from("p <- 0\nlocal({\nsource('a.R')\np <<- 'super'\n})\nsource('h.R')\nz <- p\n"),
@@ -1389,12 +1469,14 @@ fn test_a_helper_call_publishes_its_super_assignments_at_the_call() {
             ),
         ),
     ];
+    let mut mismatches = Vec::new();
     for (main, (at_operations, read)) in rows {
-        assert_eq!(
-            (main.as_str(), write_answers(main)),
-            (main.as_str(), expected_answers(at_operations, read))
-        );
+        let actual = write_answers(main);
+        if actual != expected_answers(at_operations, read) {
+            mismatches.push((main.as_str(), actual));
+        }
     }
+    assert_eq!(mismatches, Vec::new());
 }
 
 /// A call inside a loop of the caller, or in a function body whose frame
@@ -1615,6 +1697,28 @@ fn test_a_new_choice_reports_the_conflict_at_the_call() {
             false,
             vec![],
         ),
+        // A formal named `quote` holds a scalar in one call, which the bare
+        // call skips to capture `y` with base `quote()`, and a function in
+        // the other, which evaluates `y`. In either order.
+        (
+            "y <- 1L; h <- function(quote) quote(y); h(1); h(function(x) x)",
+            vec![(true, 1)],
+            true,
+            vec![conflict],
+        ),
+        (
+            "y <- 1L; h <- function(quote) quote(y); h(function(x) x); h(1)",
+            vec![(true, 1)],
+            true,
+            vec![conflict],
+        ),
+        // Both calls skip the scalar formal and capture `y`.
+        (
+            "y <- 1L; h <- function(quote) quote(y); h(1); h(2)",
+            vec![],
+            false,
+            vec![],
+        ),
         // Neither a later attach nor a later rebinding is a second call.
         (
             "y <- 1L; f <- function() quote(y); f(); library(mask)",
@@ -1690,7 +1794,7 @@ fn test_a_captured_source_is_possible_after_an_evaluation() {
     }
 }
 
-fn offset(main: &str, needle: &str) -> usize {
+pub(super) fn offset(main: &str, needle: &str) -> usize {
     let Some(start) = main.find(needle) else {
         panic!("Missing {needle}")
     };
@@ -1897,7 +2001,7 @@ fn test_observed_private_imports_keep_the_order_first_sourced() {
 /// exports an ordinary `c()`, `msrc` an ordinary `source()`, `other` only
 /// `x`, and `samec` a `c()` declared as `base::c()` is. `attach.R`
 /// attaches `mask` and `attach_src.R` attaches `msrc`.
-fn shadow_lints(outer: &str, main: &str) -> Vec<String> {
+pub(super) fn shadow_lints(outer: &str, main: &str) -> Vec<String> {
     let mut db = TestDb::new();
     add_stub(
         &mut db,
@@ -1939,7 +2043,7 @@ fn shadow_lints(outer: &str, main: &str) -> Vec<String> {
 
 /// `(outer.R, main.R with the helper, main.R with the same code written
 /// directly, lints of both)`.
-type LintRow = (
+pub(super) type LintRow = (
     &'static str,
     &'static str,
     &'static str,
@@ -1947,7 +2051,7 @@ type LintRow = (
 );
 
 /// Check that each helper row lints exactly what its direct row lints.
-fn assert_lints_match_direct(rows: &[LintRow]) {
+pub(super) fn assert_lints_match_direct(rows: &[LintRow]) {
     let mut mismatches = Vec::new();
     for &(outer, helper, direct, expected) in rows {
         let actual = (shadow_lints(outer, helper), shadow_lints(outer, direct));
@@ -1958,9 +2062,9 @@ fn assert_lints_match_direct(rows: &[LintRow]) {
     assert_eq!(mismatches, Vec::new());
 }
 
-const OUTER_C: &str = "c <- function(...) 'b.R'\nbase::source('main.R')\n";
+pub(super) const OUTER_C: &str = "c <- function(...) 'b.R'\nbase::source('main.R')\n";
 const OUTER_SOURCE: &str = "source <- identity\nbase::source('main.R')\n";
-const OUTER_MASK: &str = "library(mask)\nbase::source('main.R')\n";
+pub(super) const OUTER_MASK: &str = "library(mask)\nbase::source('main.R')\n";
 const OUTER_MASK_AFTER: &str = "base::source('main.R')\nlibrary(mask)\n";
 const OUTER_MSRC: &str = "library(msrc)\nbase::source('main.R')\n";
 const OUTER_MSRC_AFTER: &str = "base::source('main.R')\nlibrary(msrc)\n";

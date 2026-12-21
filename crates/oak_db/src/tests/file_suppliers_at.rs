@@ -175,6 +175,26 @@ fn call_suppliers(db: &TestDb, report: &SupplierReport, file: File) -> Vec<Vec<S
         .collect()
 }
 
+/// The report lists both bindings because `p <- 1` definitely binds `p`
+/// but `p()` skips it and reaches the outer function.
+#[test]
+fn test_a_write_the_scan_skipped_does_not_end_the_path() {
+    let mut db = TestDb::new();
+    let (file, offset) = script(
+        &mut db,
+        "p <- function() 1\nh <- function() { p <- 1; |p() }\n",
+    );
+    let report = file.suppliers_at(&db, offset).unwrap();
+    assert_eq!(report.paths.len(), 1);
+    let suppliers = &report.paths[0].suppliers;
+    assert_eq!(own_alternative(&db, &report), vec![
+        "definitions main.R?",
+        "definitions main.R"
+    ]);
+    let ends: Vec<bool> = suppliers.iter().map(Supplier::ends_path).collect();
+    assert_eq!(ends, vec![false, true]);
+}
+
 const FILTER_SOURCE: &str = "filter <- function(x) x\n";
 
 #[test]
@@ -1356,11 +1376,18 @@ fn expression_at(db: &TestDb, file: File, offset: TextSize) -> Option<(ScopeId, 
     Some((occurrence.scope(), occurrence.expression()?))
 }
 
+/// The body of `f()` below attaches `mask` and `other` in one order before
+/// `return()` and in the other when it falls through.
+const RETURN_JOIN_BODY: &str =
+    "base::evalq({ if (k) { library(mask); library(other); base::return() } \
+    else { library(other); library(mask) } })\n\
+    base::evalq({ |return(1); source('a.R') })\n";
+
 /// A lazy body attaches `mask` and `other` in one order before `return()`
 /// and in the other when it falls through. When the body runs, neither
 /// order is certain, even if the enclosing scope attaches `mask` after
-/// the call: the body's scan comes after the enclosing scan, but that
-/// attach isn't in place yet (as in
+/// the definition: the body's scan comes after the enclosing scan, but
+/// that attach need not be in place when the body runs (as in
 /// `test_attach_order_ambiguity_ignores_enclosing_attaches_after_the_call()`).
 /// Then all four sites stay conditional. An attach before the definition
 /// is in place and keeps its position, so only `other` can move and the
@@ -1371,6 +1398,8 @@ fn expression_at(db: &TestDb, file: File, offset: TextSize) -> Option<(ScopeId, 
 /// attaches as preceding every body. That attach doesn't reach the
 /// nested body, which only an earlier attach could supply.
 ///
+/// The file programs don't call `f()`, so no evaluation adds attaches
+/// (see `test_return_join_in_an_entered_helper_keeps_each_first_position()`).
 /// The written `library()` sites keep their coverage, identified by scope
 /// and position. The call `h()` replays the helper's four attaches at the
 /// call, where no interval can describe them, so these entries are unknown.
@@ -1380,10 +1409,8 @@ fn expression_at(db: &TestDb, file: File, offset: TextSize) -> Option<(ScopeId, 
 /// `test_a_helper_attach_keeps_a_later_independent_attach_certain()`).
 #[test]
 fn test_return_join_in_a_function_compares_orders_after_entry() {
-    let evalq = "base::evalq({ if (k) { library(mask); library(other); base::return() } \
-        else { library(other); library(mask) } })\n\
-        base::evalq({ |return(1); source('a.R') })\n";
-    let function = format!("f <- function(k) {{\n{evalq}}}\nf(k)\n");
+    let evalq = RETURN_JOIN_BODY;
+    let function = format!("f <- function(k) {{\n{evalq}}}\n");
     let nested = format!(
         "g <- function(k) {{\nh <- function() {{\n{evalq}}}\nresult <- h()\nlibrary(mask)\nresult\n}}\n"
     );
@@ -1457,21 +1484,161 @@ fn test_return_join_in_a_function_compares_orders_after_entry() {
     }
 }
 
+/// The programs of
+/// `test_return_join_in_a_function_compares_orders_after_entry()` with the
+/// call `f(k)`, which Oak evaluates. The call replays the body's four
+/// attaches at file scope. These replays are unknown, except that an
+/// attach before the definition is in place when the replay runs, which
+/// makes the fallthrough replays unconditional.
+///
+/// Without a `DESCRIPTION`, a replayed attach of `mask` or `other` may
+/// bring in a package that binds `library`, so the bare `library()` calls
+/// that follow, in the body and at file scope, may call another function
+/// (see `test_a_helper_attach_keeps_a_later_independent_attach_certain()`).
+/// Their sites are unknown, while `base::library(mask)` stays
+/// unconditional.
+///
+/// With a `DESCRIPTION`, the written sites keep the coverage they have
+/// without the call. The suppliers at `return(1)` list each possible first
+/// position of a package. In `[other?, mask?, mask]`, `mask?` is the
+/// position from the replay at `f(k)`. On the arm that attaches `other`
+/// and then `mask`, `mask` goes in front of `other` there, and the later
+/// `library(mask)` doesn't move it. The definite `mask` is the later
+/// file-level attach. With `mask` attached first, both arms put `other`
+/// in front of `mask`, so `definitions other` is the precise answer, with
+/// or without the call.
+#[test]
+fn test_return_join_in_an_entered_helper_keeps_each_first_position() {
+    let function = format!("f <- function(k) {{\n{RETURN_JOIN_BODY}}}\nf(k)\n");
+    let branches = ["mask branch", "other branch", "other branch", "mask branch"];
+    let unknown = [
+        "mask unknown",
+        "other unknown",
+        "other unknown",
+        "mask unknown",
+    ];
+    let after_mask = ["mask unknown", "other unknown", "other full", "mask full"];
+    #[rustfmt::skip]
+    let rows: Vec<EnteredRow> = vec![
+        // (program, packages have a `DESCRIPTION`, written sites, replays, suppliers)
+        (
+            format!("{function}library(mask)\n"),
+            false,
+            [unknown.map(|label| (1, label)).to_vec(), vec![(0, "mask unknown")]].concat(),
+            unknown.to_vec(),
+            vec!["definitions mask?", "definitions other?", "unknown base"],
+        ),
+        (
+            format!("{function}base::library(mask)\n"),
+            false,
+            [unknown.map(|label| (1, label)).to_vec(), vec![(0, "mask full")]].concat(),
+            unknown.to_vec(),
+            vec!["definitions other?", "definitions mask?", "unknown base"],
+        ),
+        (
+            function.clone(),
+            false,
+            unknown.map(|label| (1, label)).to_vec(),
+            unknown.to_vec(),
+            vec!["definitions mask?", "definitions other?", "unknown base"],
+        ),
+        (
+            format!("library(mask)\n{function}"),
+            false,
+            [vec![(0, "mask full")], unknown.map(|label| (1, label)).to_vec()].concat(),
+            after_mask.to_vec(),
+            vec!["definitions other?", "definitions mask"],
+        ),
+        (
+            format!("{function}library(mask)\n"),
+            true,
+            [branches.map(|label| (1, label)).to_vec(), vec![(0, "mask full")]].concat(),
+            unknown.to_vec(),
+            vec!["definitions other?", "definitions mask?", "definitions mask"],
+        ),
+        (
+            format!("{function}base::library(mask)\n"),
+            true,
+            [branches.map(|label| (1, label)).to_vec(), vec![(0, "mask full")]].concat(),
+            unknown.to_vec(),
+            vec!["definitions other?", "definitions mask?", "definitions mask"],
+        ),
+        (
+            function.clone(),
+            true,
+            branches.map(|label| (1, label)).to_vec(),
+            unknown.to_vec(),
+            vec!["definitions mask?", "definitions other?", "unknown base"],
+        ),
+        (
+            format!("library(mask)\n{function}"),
+            true,
+            vec![
+                (0, "mask full"),
+                (1, "mask branch"),
+                (1, "other branch"),
+                (1, "other full"),
+                (1, "mask full"),
+            ],
+            after_mask.to_vec(),
+            vec!["definitions other"],
+        ),
+    ];
+    let labels =
+        |labels: Vec<&str>| -> Vec<String> { labels.into_iter().map(String::from).collect() };
+    for (program, described, written, replays, suppliers) in rows {
+        let mut db = TestDb::new();
+        install_return_maskers(&mut db, described);
+        let (file, offset) = script(&mut db, &program);
+        let (actual_written, actual_replays) = attach_coverage(&db, file);
+        let written: Vec<(usize, String)> = written
+            .into_iter()
+            .map(|(scope, label)| (scope, label.to_string()))
+            .collect();
+        assert_eq!(
+            (&program, described, actual_written),
+            (&program, described, written)
+        );
+        assert_eq!(
+            (&program, described, actual_replays),
+            (&program, described, labels(replays))
+        );
+        let Some(report) = file.suppliers_at(&db, offset) else {
+            panic!("Missing report")
+        };
+        assert_eq!(
+            (&program, described, own_alternative(&db, &report)),
+            (&program, described, labels(suppliers))
+        );
+    }
+}
+
+/// A program, whether its packages have a `DESCRIPTION`, and its written
+/// sites, replayed attaches and suppliers at the cursor.
+type EnteredRow = (
+    String,
+    bool,
+    WrittenSites,
+    Vec<&'static str>,
+    Vec<&'static str>,
+);
+
 /// A helper that attaches `other` on one branch runs before an
 /// unconditional `library(mask)`, called directly or from a function. The
 /// helper's written site keeps its branch coverage and `library(mask)`
-/// stays unconditional. The replay at a call without arguments has no
-/// interval the index can represent, so it is unknown. A call with
-/// arguments, such as `f(k)`, adds no replay.
+/// stays unconditional. The replay at the call, with or without arguments,
+/// has no interval the index can represent, so it is unknown.
 ///
 /// This holds when the packages' `Depends` are known. Without a
 /// `DESCRIPTION`, Oak can't rule out that attaching `other` brings in a
 /// package that binds `library`. Every later bare `library()` call may then
 /// call another function, so the scan can't confirm its attach, while
 /// `base::library()` stays unconditional. This happens with a plain
-/// conditional attach too. A function body inherits every possible attach
-/// of the scope that defines it, including the replay of its own attach at
-/// its call, so the helper's own site is unknown as well.
+/// conditional attach too, and after a top-level call such as `f(k)`, whose
+/// replay is a possible attach of `other` at file scope. A function body
+/// inherits every possible attach of the scope that defines it, including
+/// the replay of its own attach at its call, so the helper's own site is
+/// unknown as well.
 #[test]
 fn test_a_helper_attach_keeps_a_later_independent_attach_certain() {
     #[rustfmt::skip]
@@ -1481,7 +1648,7 @@ fn test_a_helper_attach_keeps_a_later_independent_attach_certain() {
             "f <- function(k) { if (k) library(other); 1 }; f(k); library(mask)\n",
             true,
             vec![(1, "other branch"), (0, "mask full")],
-            vec![],
+            vec!["other unknown"],
         ),
         (
             "h <- function() { if (k) library(other); 1 }; h(); library(mask)\n",
@@ -1506,6 +1673,18 @@ fn test_a_helper_attach_keeps_a_later_independent_attach_certain() {
             false,
             vec![(0, "other branch"), (0, "mask full")],
             vec![],
+        ),
+        (
+            "f <- function(k) { if (k) library(other); 1 }; f(k); library(mask)\n",
+            false,
+            vec![(1, "other unknown"), (0, "mask unknown")],
+            vec!["other unknown"],
+        ),
+        (
+            "f <- function(k) { if (k) library(other); 1 }; f(k); base::library(mask)\n",
+            false,
+            vec![(1, "other unknown"), (0, "mask full")],
+            vec!["other unknown"],
         ),
         (
             "g <- function(k) { h <- function() { if (k) library(other); 1 }; h(); library(mask) }\n",

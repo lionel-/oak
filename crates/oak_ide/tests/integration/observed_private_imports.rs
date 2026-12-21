@@ -6,8 +6,9 @@
 //! frame, and a global `source()` into the body's view of the global frame.
 //!
 //! `a.R` binds `y <- 7L` and `w <- 1L`, `b.R` binds `y <- 9L`, `set.R`
-//! binds `p <- 'new.R'`, `old.R` binds `z <- 1L` and `new.R` binds
-//! `z <- 2L`. Sites are named after the `^` marks they fall on in `main.R`,
+//! binds `p <- 'new.R'`, `old.R` binds `z <- 1L`, `new.R` binds
+//! `z <- 2L`, `c.R` binds `w <- 19L` and `d.R` binds `y <- 3L` and
+//! `w <- 4L`. Sites are named after the `^` marks they fall on in `main.R`,
 //! and after the file for offset 0 of another file.
 
 use biome_rowan::TextSize;
@@ -29,6 +30,8 @@ const FILES: &[(&str, &str)] = &[
     ("old_p.R", "p <- 'old.R'"),
     ("old.R", "z <- 1L"),
     ("new.R", "z <- 2L"),
+    ("c.R", "w <- 19L"),
+    ("d.R", "y <- 3L; w <- 4L"),
 ];
 
 /// `(main.R with marks, mark names, expected answers)`. A mark named
@@ -385,6 +388,131 @@ const GLOBAL_ROWS: &[Row] = &[
             "refs set: main.R:95,read_p,read_run,set",
         ],
     ),
+    // A nested helper sources `set.R` for `f('set.R')`. The written `g(x)`
+    // in `f` keeps it as a possible import, as the written `source(path)`
+    // above does, so `p` has no exact value at the written `source(p)`.
+    (
+        "g <- function(x) source(x); f <- function(x) { source('old_p.R'); g(x); source(p); ^p; ^z }; f('set.R')",
+        &["read_p", "read_z"],
+        &[
+            "read_p: \"new.R\" | \"old.R\" goto old_p,set",
+            "read_z: 2L goto new",
+            "rename read_p: main.R:79,old_p,read_p,set",
+            "rename read_z: new,read_z",
+            "rename old_p: main.R:79,old_p,read_p,set",
+            "refs old_p: main.R:79,old_p,read_p",
+            "rename set: main.R:79,old_p,read_p,set",
+            "refs set: main.R:79,read_p,set",
+        ],
+    ),
+    // The same with `g` defined in `f`.
+    (
+        "f <- function(x) { g <- function(y) source(y); source('old_p.R'); g(x); source(p); ^p; ^z }; f('set.R')",
+        &["read_p", "read_z"],
+        &[
+            "read_p: \"new.R\" | \"old.R\" goto old_p,set",
+            "read_z: 2L goto new",
+            "rename read_p: main.R:79,old_p,read_p,set",
+            "rename read_z: new,read_z",
+            "rename old_p: main.R:79,old_p,read_p,set",
+            "refs old_p: main.R:79,old_p,read_p",
+            "rename set: main.R:79,old_p,read_p,set",
+            "refs set: main.R:79,read_p,set",
+        ],
+    ),
+    // Two intervening calls, `g(x)` in `f` and `k(x)` in `g`.
+    (
+        "k <- function(x) source(x); g <- function(x) k(x); f <- function(x) { source('old_p.R'); g(x); source(p); ^p; ^z }; f('set.R')",
+        &["read_p", "read_z"],
+        &[
+            "read_p: \"new.R\" | \"old.R\" goto old_p,set",
+            "read_z: 2L goto new",
+            "rename read_p: main.R:102,old_p,read_p,set",
+            "rename read_z: new,read_z",
+            "rename old_p: main.R:102,old_p,read_p,set",
+            "refs old_p: main.R:102,old_p,read_p",
+            "rename set: main.R:102,old_p,read_p,set",
+            "refs set: main.R:102,read_p,set",
+        ],
+    ),
+    // A repeated call adds nothing more.
+    (
+        "g <- function(x) source(x); f <- function(x) { source('old_p.R'); g(x); source(p); ^p; ^z }; f('set.R'); f('set.R')",
+        &["read_p", "read_z"],
+        &[
+            "read_p: \"new.R\" | \"old.R\" goto old_p,set",
+            "read_z: 2L goto new",
+            "rename read_p: main.R:79,old_p,read_p,set",
+            "rename read_z: new,read_z",
+            "rename old_p: main.R:79,old_p,read_p,set",
+            "refs old_p: main.R:79,old_p,read_p",
+            "rename set: main.R:79,old_p,read_p,set",
+            "refs set: main.R:79,read_p,set",
+        ],
+    ),
+    // A second call with another actual sources `old_p.R` through `g(x)`,
+    // so `source(p)` also reads `old.R`.
+    (
+        "g <- function(x) source(x); f <- function(x) { source('old_p.R'); g(x); source(p); ^p; ^z }; f('set.R'); f('old_p.R')",
+        &["read_p", "read_z"],
+        &[
+            "read_p: \"new.R\" | \"old.R\" goto old_p,set",
+            "read_z: 1L | 2L goto new,old",
+            "rename read_p: main.R:79,old_p,read_p,set",
+            "rename read_z: new,old,read_z",
+            "rename old_p: main.R:79,old_p,read_p,set",
+            "refs old_p: main.R:79,old_p,read_p",
+            "rename set: main.R:79,old_p,read_p,set",
+            "refs set: main.R:79,read_p,set",
+        ],
+    ),
+    // A local `p` in `f` hides the global import of the nested helper.
+    (
+        "g <- function(x) source(x); f <- function(x) { ^p <- 'old.R'; g(x); source(p); ^p; ^z }; f('set.R')",
+        &["local", "read_p", "read_z"],
+        &[
+            "read_p: \"old.R\" goto local",
+            "read_z: 1L goto old",
+            "rename local: local,main.R:74,read_p",
+            "rename read_p: local,main.R:74,read_p",
+            "rename read_z: old,read_z",
+            "rename set: set",
+            "refs set: set",
+        ],
+    ),
+    // The written body doesn't enter a helper defined outside it, even
+    // with a literal path, so the observation from `f()` supplies `set.R`.
+    (
+        "g <- function(x) source(x); f <- function() { source('old_p.R'); g('set.R'); source(p); ^p; ^z }; f()",
+        &["read_p", "read_z"],
+        &[
+            "read_p: \"new.R\" | \"old.R\" goto old_p,set",
+            "read_z: 2L goto new",
+            "rename read_p: main.R:84,old_p,read_p,set",
+            "rename read_z: new,read_z",
+            "rename old_p: main.R:84,old_p,read_p,set",
+            "refs old_p: main.R:84,old_p,read_p",
+            "rename set: main.R:84,old_p,read_p,set",
+            "refs set: main.R:84,read_p,set",
+        ],
+    ),
+    // The written body enters its own `g('set.R')`, so `set.R` is a
+    // definite import there. The observation from `f()` at the same call
+    // adds no second, possible import of `set.R`.
+    (
+        "f <- function() { g <- function(x) source(x); source('old_p.R'); g('set.R'); source(p); ^p; ^z }; f()",
+        &["read_p", "read_z"],
+        &[
+            "read_p: \"new.R\" goto set",
+            "read_z: 2L goto new",
+            "rename read_p: main.R:84,read_p,set",
+            "rename read_z: new,read_z",
+            "rename old_p: old_p",
+            "refs old_p: old_p",
+            "rename set: main.R:84,read_p,set",
+            "refs set: main.R:84,read_p,set",
+        ],
+    ),
 ];
 
 #[test]
@@ -392,6 +520,126 @@ fn test_a_global_import_observed_at_a_call_is_possible_at_the_written_source() {
     let mut mismatches = Vec::new();
     for &(marked, names, expected) in GLOBAL_ROWS {
         let actual = answers_from(marked, names, &["set", "old_p"]);
+        let mut expected: Vec<String> = expected.iter().map(|line| line.to_string()).collect();
+        expected.sort();
+        if actual != expected {
+            mismatches.push((marked, actual));
+        }
+    }
+    assert_eq!(mismatches, Vec::<(&str, Vec<String>)>::new());
+}
+
+/// Rows where a nested helper sources the same file more than once. Each
+/// row reports the renames and references from `a.R`, `b.R`, `c.R` and
+/// `d.R`.
+const REPEATED_ROWS: &[Row] = &[
+    // R sources `a.R` again after `b.R` and reads `7L`. The body's own scan
+    // enters `g(x)` without knowing `x`, so there `b.R` replaces `a.R`'s
+    // `y`. The observation from `f('a.R')` keeps `a.R`'s `y` possible.
+    (
+        "f <- function(x) { g <- function(x) { source('a.R'); source('b.R'); source(x) }; g(x); ^y }; f('a.R')",
+        &["read"],
+        &[
+            "read: 7L | 9L goto a,b",
+            "rename read: a,b,read",
+            "rename a: a,b,read",
+            "refs a: a,read",
+            "rename b: a,b,read",
+            "refs b: b,read",
+        ],
+    ),
+    // R reads `7L` when `k` is true and `9L` otherwise.
+    (
+        "f <- function(x) { g <- function(x) { source('a.R'); source('b.R'); if (k) source(x) }; g(x); ^y }; f('a.R')",
+        &["read"],
+        &[
+            "read: 7L | 9L goto a,b",
+            "rename read: a,b,read",
+            "rename a: a,b,read",
+            "refs a: a,read",
+            "rename b: a,b,read",
+            "refs b: b,read",
+        ],
+    ),
+    // `b.R` replaces only `y`. The body's own scan already imports `a.R`'s
+    // `w` at the end of `g()`, so the observation adds only `a.R`'s `y`.
+    (
+        "f <- function(x) { g <- function(x) { source('a.R'); source('b.R'); source(x) }; g(x); ^y; ^w }; f('a.R')",
+        &["read_y", "read_w"],
+        &[
+            "read_y: 7L | 9L goto a,b",
+            "read_w: 1L goto a.R:9",
+            "rename read_y: a,b,read_y",
+            "rename read_w: a.R:9,read_w",
+            "rename a: a,b,read_y",
+            "refs a: a,read_y",
+            "rename b: a,b,read_y",
+            "refs b: b,read_y",
+        ],
+    ),
+    // Every run ends `g()` with `b.R`'s `y`, so `a.R`'s `y` doesn't come
+    // back.
+    (
+        "f <- function() { g <- function() { source('a.R'); source('b.R') }; g(); ^y; ^w }; f()",
+        &["read_y", "read_w"],
+        &[
+            "read_y: 9L goto b",
+            "read_w: 1L goto a.R:9",
+            "rename read_y: b,read_y",
+            "rename read_w: a.R:9,read_w",
+            "rename a: a",
+            "refs a: a",
+            "rename b: b,read_y",
+            "refs b: b,read_y",
+        ],
+    ),
+    // `f('b.R')` reads `9L` and `1L`, and `f('c.R')` reads `7L` and `19L`.
+    // The body of `f` doesn't enter `g()`, defined outside it, so only the
+    // observations supply `a.R`, `b.R` and `c.R` at the written `g(x)`.
+    // Each run contributes a different name of `a.R`, in either order.
+    (
+        "g <- function(x) { source('a.R'); source(x) }; f <- function(x) { source('d.R'); g(x); ^y; ^w }; f('b.R'); f('c.R')",
+        &["read_y", "read_w"],
+        &[
+            "read_y: 3L | 7L | 9L goto a,b,d",
+            "read_w: 19L | 1L | 4L goto a.R:9,c,d.R:9",
+            "rename read_y: a,b,d,read_y",
+            "rename read_w: a.R:9,c,d.R:9,read_w",
+            "rename a: a,b,d,read_y",
+            "refs a: a,read_y",
+            "rename b: a,b,d,read_y",
+            "refs b: b,read_y",
+            "rename c: a.R:9,c,d.R:9,read_w",
+            "refs c: c,read_w",
+            "rename d: a,b,d,read_y",
+            "refs d: d,read_y",
+        ],
+    ),
+    (
+        "g <- function(x) { source('a.R'); source(x) }; f <- function(x) { source('d.R'); g(x); ^y; ^w }; f('c.R'); f('b.R')",
+        &["read_y", "read_w"],
+        &[
+            "read_y: 3L | 7L | 9L goto a,b,d",
+            "read_w: 19L | 1L | 4L goto a.R:9,c,d.R:9",
+            "rename read_y: a,b,d,read_y",
+            "rename read_w: a.R:9,c,d.R:9,read_w",
+            "rename a: a,b,d,read_y",
+            "refs a: a,read_y",
+            "rename b: a,b,d,read_y",
+            "refs b: b,read_y",
+            "rename c: a.R:9,c,d.R:9,read_w",
+            "refs c: c,read_w",
+            "rename d: a,b,d,read_y",
+            "refs d: d,read_y",
+        ],
+    ),
+];
+
+#[test]
+fn test_an_observed_import_that_reaches_the_exit_survives_a_repeated_source() {
+    let mut mismatches = Vec::new();
+    for &(marked, names, expected) in REPEATED_ROWS {
+        let actual = answers_from(marked, names, &["a", "b", "c", "d"]);
         let mut expected: Vec<String> = expected.iter().map(|line| line.to_string()).collect();
         expected.sort();
         if actual != expected {

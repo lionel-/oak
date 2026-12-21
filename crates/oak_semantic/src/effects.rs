@@ -16,6 +16,8 @@ use oak_core::string::decode_string;
 use oak_core::syntax_ext::RIdentifierExt;
 use rustc_hash::FxHashMap;
 
+use crate::builder::KnownFunction;
+use crate::builder::WrittenScope;
 use crate::declaration::Declaration;
 use crate::resolver::ImportedEffects;
 use crate::semantic_index::AmbiguityReason;
@@ -25,7 +27,6 @@ use crate::semantic_index::EvalTiming;
 use crate::semantic_index::PathCoverage;
 use crate::stubs;
 use crate::stubs::ParsedStub;
-#[cfg(feature = "testing")]
 use crate::value::Value;
 
 mod call_match;
@@ -53,6 +54,7 @@ pub use operations::CombineArgument;
 pub use operations::CombineOperands;
 
 pub use crate::value_eval::CallContext;
+pub(crate) use crate::value_eval::CallEvidence;
 pub use crate::value_eval::CalleeImport;
 pub use crate::value_eval::Lookups;
 pub use crate::value_eval::StaticValue;
@@ -159,6 +161,16 @@ impl DeclarationTable {
             .iter()
             .map(|entry| &entry.declaration)
             .filter(|declaration| shapes_lookup(declaration))
+    }
+
+    /// When lookup can't identify the callee, consider every declaration
+    /// [`Self::lookup_all()`] finds for the name and one ordinary function
+    /// (`None`).
+    pub(crate) fn unidentified_suppliers(&self, function: &str) -> Vec<Option<Arc<Declaration>>> {
+        self.lookup_all(function)
+            .map(|declaration| Some(Arc::clone(declaration)))
+            .chain([None])
+            .collect()
     }
 
     /// Return declarations that add argument lookups, such as
@@ -319,6 +331,10 @@ pub enum CalleeOrigin {
 pub struct CalleeResolution {
     pub origin: CalleeOrigin,
     effects: ImportedEffects,
+    /// All candidates for an inconclusive package lookup, including the
+    /// one in `effects`. None has a site to cite in a diagnostic. A `None`
+    /// entry represents a function with no handler or argument lookups.
+    alternatives: Vec<Option<Arc<Declaration>>>,
     pub(crate) local_competitor: Option<EffectSite>,
     pub(crate) continuation: CalleeContinuation,
     pub(crate) skip_producers: Lookups,
@@ -331,13 +347,29 @@ pub struct CalleeResolution {
     /// that vetoes this name, or a file-wide `<<-` target. Each adds an
     /// ordinary candidate without a diagnostic site.
     ordinary_rebinding: bool,
-    /// The range of the function literal a local lookup selects, when the
-    /// lookup establishes that one literal (see `LocalLookup::function`)
-    /// and the scan is in the literal's defining frame.
-    pub(crate) local_function: Option<TextRange>,
-    /// Whether the attaches at the helper call can stand in for those at
-    /// this import lookup in the body. `false` outside a helper evaluation
-    /// or when lookup doesn't reach imports.
+    /// The function literal a local lookup selects, when the lookup
+    /// establishes that one literal (see `LocalLookup::function`), whether
+    /// or not its defining frame is still reachable.
+    pub(crate) local_function: Option<KnownFunction>,
+    /// The outermost scope where local lookup skipped a non-function,
+    /// even when the callee comes from imports.
+    pub(crate) skipped_scope: Option<WrittenScope>,
+    /// The helper evaluation this import lookup ran in, if any. `None`
+    /// outside an evaluation or when lookup doesn't reach imports.
+    pub(crate) evaluation: Option<EvaluatedLookup>,
+}
+
+/// The evaluation point of an import lookup stays with the value it
+/// produced, even if the helper passes, returns or stores that value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct EvaluatedLookup {
+    /// The outer call that started this evaluation, at any nesting depth
+    /// (see [`CalleeDependency::evaluated_at()`]).
+    ///
+    /// [`CalleeDependency::evaluated_at()`]: crate::semantic_index::CalleeDependency::evaluated_at
+    pub(crate) call: TextRange,
+    /// Whether the attaches at `call` can stand in for those at the lookup,
+    /// so the inherited-shadow check can compare the lookup at `call`.
     pub(crate) sees_entry_attaches: bool,
 }
 
@@ -405,16 +437,13 @@ pub(crate) enum CalleeCandidate<'a> {
     /// No handler applies to this candidate. The scan treats its arguments
     /// as ordinary expressions in the caller's frame.
     Rebinding,
-    /// A possible package supplier whose declaration the scan cannot
-    /// establish. Unlike a local rebinding, it may capture arguments.
-    Unconfirmed,
 }
 
 impl<'a> CalleeCandidate<'a> {
     pub(crate) fn declaration(self) -> Option<&'a Declaration> {
         match self {
             Self::Named(declaration) => declaration,
-            Self::Rebinding | Self::Unconfirmed => None,
+            Self::Rebinding => None,
         }
     }
 }
@@ -429,9 +458,10 @@ pub(crate) enum ObservedCallee {
     /// lookup-only declaration, arguments are ordinary expressions, even
     /// if the lookup-only declaration rejects the call.
     Named(Option<Arc<Declaration>>),
-    /// A function whose declaration the evaluation could not establish,
-    /// such as a possible writer. It may capture any argument.
-    Unconfirmed,
+    /// All candidates for an inconclusive package lookup, including the
+    /// selected function, if any. This observation establishes how to treat
+    /// an argument only if all candidates agree on that argument.
+    Unconfirmed(Vec<Option<Arc<Declaration>>>),
     /// A call such as `quote(y)` in `eval(quote(y))`, whose argument
     /// `block` the enclosing `eval()` ran in the caller's frame instead of
     /// receiving it as syntax. The evaluation resolved the call's head only
@@ -443,7 +473,7 @@ pub(crate) enum ObservedCallee {
 impl ObservedCallee {
     pub(crate) fn is_same_choice(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Unconfirmed, Self::Unconfirmed) => true,
+            (Self::Unconfirmed(left), Self::Unconfirmed(right)) => left == right,
             (Self::Named(None), Self::Named(None)) => true,
             (Self::Named(Some(left)), Self::Named(Some(right))) => {
                 Arc::ptr_eq(left, right) || left == right
@@ -455,38 +485,51 @@ impl ObservedCallee {
         }
     }
 
-    /// The declaration whose lookups this choice adds at the arguments.
-    pub(crate) fn declaration(&self) -> Option<&Declaration> {
-        match self {
-            Self::Named(declaration) => declaration.as_deref(),
-            Self::Unconfirmed | Self::EvaluatedBlock { .. } => None,
-        }
+    /// Include every candidate when joining argument lookups. A `None`
+    /// entry counts as a candidate that adds no lookups.
+    pub(crate) fn declarations(&self) -> impl Iterator<Item = Option<&Declaration>> {
+        let functions = match self {
+            Self::Named(declaration) => std::slice::from_ref(declaration),
+            Self::Unconfirmed(functions) => functions,
+            Self::EvaluatedBlock { .. } => &[None],
+        };
+        functions.iter().map(Option::as_deref)
     }
 
     /// The handler that decides how this choice treats the arguments.
     pub(crate) fn handler(&self) -> Option<&Declaration> {
-        self.declaration()
+        let Self::Named(declaration) = self else {
+            return None;
+        };
+        declaration
+            .as_deref()
             .filter(|declaration| declaration.is_semantic())
     }
 }
 
 impl CalleeResolution {
-    pub(crate) fn new(
+    /// The declaration in `effects` may not be the only candidate. For
+    /// example, if Oak hasn't read a package's dataset names, a dataset may
+    /// mask the package's function. A bare call would then skip the dataset
+    /// and look farther down the search path.
+    pub(crate) fn imported(
         origin: CalleeOrigin,
+        name: &str,
         effects: ImportedEffects,
+        declarations: &DeclarationTable,
         uncertainty: Option<AttachUncertainty>,
     ) -> Self {
+        let alternatives = match &effects {
+            ImportedEffects::Settled(_) => Vec::new(),
+            ImportedEffects::Disputed(_) | ImportedEffects::PossibleWriter(_) => {
+                declarations.unidentified_suppliers(name)
+            },
+        };
         Self {
-            origin,
             effects,
-            local_competitor: None,
-            continuation: CalleeContinuation::default(),
-            skip_producers: Lookups::default(),
+            alternatives,
             uncertainty,
-            lazy_shadow: None,
-            ordinary_rebinding: false,
-            local_function: None,
-            sees_entry_attaches: false,
+            ..Self::settled(origin, None)
         }
     }
 
@@ -497,9 +540,9 @@ impl CalleeResolution {
         self.effects.handler()
     }
 
-    /// The declaration the package gate admitted for the selected
-    /// candidate: a handler or argument lookups. A possible writer selects
-    /// an unconfirmed candidate, so it has none.
+    /// The selected candidate's declaration, which can supply a handler or
+    /// argument lookups. A possible writer isn't selected, so this returns
+    /// `None` even though the writer has a declaration.
     pub(crate) fn selected_declaration(&self) -> Option<&Declaration> {
         self.selected().declaration()
     }
@@ -508,19 +551,11 @@ impl CalleeResolution {
     /// the indexed reading but is not itself the selected handler.
     pub(crate) fn candidates(&self) -> impl Iterator<Item = CalleeCandidate<'_>> {
         let selected = self.selected();
-        let imported = match &self.effects {
-            ImportedEffects::Settled(_) => None,
-            // The competing function is treated as one with ordinary
-            // arguments: `effect_in_layers()` stops at a mask unless the
-            // deeper function writes, so a deeper quoting handler is never
-            // the competitor here (a known gap). `Unconfirmed` would make
-            // even ordinary arguments uncertain.
-            ImportedEffects::Disputed(declaration) if declaration.has_argument_lookups() => {
-                Some(CalleeCandidate::Rebinding)
-            },
-            ImportedEffects::Disputed(_) => Some(CalleeCandidate::Unconfirmed),
-            ImportedEffects::PossibleWriter(writer) => Some(CalleeCandidate::Named(Some(writer))),
-        };
+        let imported = self
+            .alternatives
+            .iter()
+            .map(|declaration| CalleeCandidate::Named(declaration.as_deref()))
+            .filter(move |candidate| *candidate != selected);
         let local = self.local_competitor.map(|site| match site {
             EffectSite::Witness(_) => CalleeCandidate::Named(None),
             EffectSite::Unconfirmed => CalleeCandidate::Rebinding,
@@ -542,21 +577,28 @@ impl CalleeResolution {
             )
     }
 
-    /// The candidate this lookup selects ([`Self::selected()`]), owned so
-    /// that it outlives the lookup. A rebinding has ordinary arguments, as
-    /// a function without a declaration does. A named candidate keeps the
-    /// declaration the package gate admits ([`shapes_lookup()`]).
-    pub(crate) fn observed_callee(&self) -> ObservedCallee {
-        match self.selected() {
-            CalleeCandidate::Unconfirmed => ObservedCallee::Unconfirmed,
-            CalleeCandidate::Rebinding => ObservedCallee::Named(None),
-            CalleeCandidate::Named(_) => ObservedCallee::Named(
+    /// A helper evaluation keeps the selected function for the body's own
+    /// scan. If package lookup is inconclusive, it also keeps the full list
+    /// of candidates. A possible writer isn't selected, so only the list
+    /// is recorded in that case.
+    ///
+    /// The list tells the scan which arguments the candidates disagree on.
+    /// The separate selection lets Oak refuse a rename when the selected
+    /// function captures an argument that another evaluation reads.
+    pub(crate) fn observed_callees(&self) -> impl Iterator<Item = ObservedCallee> {
+        let selected = match self.selected() {
+            _ if self.possible_writer().is_some() => None,
+            CalleeCandidate::Rebinding => Some(ObservedCallee::Named(None)),
+            CalleeCandidate::Named(_) => Some(ObservedCallee::Named(
                 self.effects
                     .candidate_arc()
                     .filter(|declaration| shapes_lookup(declaration))
                     .map(Arc::clone),
-            ),
-        }
+            )),
+        };
+        let unconfirmed = (!self.alternatives.is_empty())
+            .then(|| ObservedCallee::Unconfirmed(self.alternatives.clone()));
+        selected.into_iter().chain(unconfirmed)
     }
 
     /// The dropped attaches that explain this lookup's dispute and were
@@ -604,7 +646,7 @@ impl CalleeResolution {
 
     fn selected(&self) -> CalleeCandidate<'_> {
         if self.possible_writer().is_some() {
-            CalleeCandidate::Unconfirmed
+            CalleeCandidate::Named(None)
         } else if self.origin == CalleeOrigin::Dynamic {
             CalleeCandidate::Rebinding
         } else {
@@ -653,7 +695,20 @@ impl CalleeResolution {
     /// [`ScopeContext`] implementations outside the scan return a resolution
     /// without access to the scanner's uncertainty tracking.
     pub fn settled(origin: CalleeOrigin, declaration: Option<Arc<Declaration>>) -> Self {
-        Self::new(origin, ImportedEffects::Settled(declaration), None)
+        Self {
+            origin,
+            effects: ImportedEffects::Settled(declaration),
+            alternatives: Vec::new(),
+            local_competitor: None,
+            continuation: CalleeContinuation::default(),
+            skip_producers: Lookups::default(),
+            uncertainty: None,
+            lazy_shadow: None,
+            ordinary_rebinding: false,
+            local_function: None,
+            skipped_scope: None,
+            evaluation: None,
+        }
     }
 
     /// Only a single named candidate settles the call head. Which facts
@@ -803,6 +858,24 @@ pub trait ScopeContext {
     /// region forbids reading values.
     fn static_value(&self, name: &str) -> Option<Result<Cow<'_, StaticValue>, Cow<'_, Lookups>>>;
 
+    /// What the visit of `operand` computed, for a call whose declared
+    /// result is folded. `operand` is an argument of that call without
+    /// its parentheses. The scan visits each call or identifier argument
+    /// once, in written order, so the fold reads what it computed where it
+    /// ran. Looking it up again after the call's later arguments, or after
+    /// the effects of a helper entered in it, could find another binding.
+    ///
+    /// `Err` carries the visit's lookups when it computed no single value,
+    /// and no lookups when the scan didn't visit the argument as an operand.
+    /// `None` lets the fold evaluate the operand in place, as for a literal
+    /// or a reader that doesn't visit arguments.
+    fn visited_operand(
+        &self,
+        _operand: &AnyRExpression,
+    ) -> Option<Result<Cow<'_, StaticValue>, Cow<'_, Lookups>>> {
+        None
+    }
+
     /// Records a successful identifier read through [`Self::static_value()`].
     /// The scan records these values so that tests outside it can check that
     /// inferred types contain them. The scan itself checks nothing.
@@ -854,6 +927,63 @@ pub struct SourceEffect {
     /// resolves to one.
     pub paths: Vec<SourcePath>,
     pub env: SelectedEnv,
+}
+
+impl SourceEffect {
+    pub(crate) fn new(paths: Vec<String>, target: SourceTarget, env: SelectedEnv) -> Self {
+        let paths = paths
+            .into_iter()
+            .map(|path| SourcePath { path, target })
+            .collect();
+        Self { paths, env }
+    }
+}
+
+/// What the scan knows about a `Source` operation at the call head.
+pub(crate) enum SourcePlan {
+    Resolved(SourceEffect),
+    /// The path is a call that static evaluation can't fold.
+    Deferred(DeferredSource),
+    Unresolved,
+}
+
+/// A `Source` operation that uses the result of the path argument's
+/// call rather than evaluating it twice. A file target still requires
+/// exactly one path.
+pub(crate) struct DeferredSource {
+    /// The path argument without its parentheses.
+    pub(crate) operand: RCall,
+    pub(crate) target: SourceTarget,
+    pub(crate) env: SelectedEnv,
+    /// Evidence from reading the destination at the start of the call.
+    /// Commit it only if at least one path resolves. The visit to
+    /// `operand` supplies the path's own evidence.
+    pub(crate) destination: CallEvidence,
+}
+
+impl DeferredSource {
+    /// The operation's effect for the value the operand's visit produced.
+    pub(crate) fn resolve(
+        target: SourceTarget,
+        env: SelectedEnv,
+        value: Value,
+    ) -> Option<SourceEffect> {
+        let paths = value.into_character()?;
+        if target == SourceTarget::File && paths.len() != 1 {
+            return None;
+        }
+        Some(SourceEffect::new(paths, target, env))
+    }
+}
+
+/// The source of the enclosing body's return value at a `ReturnEarly()`
+/// call.
+pub(crate) enum ReturnedOperand {
+    /// The supplied argument, to read in the caller.
+    Supplied(AnyRExpression),
+    /// The formal's default.
+    Value(Value),
+    Unknown,
 }
 
 /// The environment selected by a call, relative to its caller.
@@ -927,14 +1057,14 @@ mod tests {
     use super::CalleeResolution;
     use super::DroppedAttach;
     use super::EffectSite;
+    use super::ObservedCallee;
     use crate::resolver::ImportedEffects;
     use crate::stubs::bundled_declarations;
 
     #[test]
     fn candidate_disputes() {
-        // A dispute can lose its caution only where candidates agree. Two
-        // undeclared functions agree, but a package dispute with no supplier
-        // to compare must leave every argument uncertain.
+        // A disputed declaration comes first, but a possible writer comes
+        // after the ordinary function. Both contribute to the argument join.
         let check = |resolution: CalleeResolution, expected: &[CalleeCandidate<'_>]| {
             let candidates: Vec<_> = resolution.candidates().collect();
             assert_eq!(candidates, expected);
@@ -946,7 +1076,6 @@ mod tests {
         let ordinary = CalleeResolution::settled(CalleeOrigin::Import, None);
         let named = CalleeCandidate::Named(None);
         let rebinding = CalleeCandidate::Rebinding;
-        let unconfirmed = CalleeCandidate::Unconfirmed;
         check(ordinary.clone(), &[named]);
         check(CalleeResolution::settled(CalleeOrigin::Dynamic, None), &[
             rebinding,
@@ -960,20 +1089,24 @@ mod tests {
             &[declared],
         );
         check(
-            CalleeResolution::new(
+            CalleeResolution::imported(
                 CalleeOrigin::Import,
+                "source",
                 ImportedEffects::Disputed(Arc::clone(&writer)),
+                bundled_declarations(),
                 None,
             ),
-            &[declared, unconfirmed],
+            &[declared, named],
         );
         check(
-            CalleeResolution::new(
+            CalleeResolution::imported(
                 CalleeOrigin::Import,
+                "source",
                 ImportedEffects::PossibleWriter(Arc::clone(&writer)),
+                bundled_declarations(),
                 None,
             ),
-            &[unconfirmed, declared],
+            &[named, declared],
         );
         let site = TextRange::default();
         check(
@@ -1027,25 +1160,36 @@ mod tests {
     }
 
     #[test]
-    fn a_dispute_over_the_same_declaration_is_the_same_choice() {
-        // `observe_call()` keeps each distinct callee once, so an
-        // evaluation that finds the same declaration disputed rather than
-        // settled must not add a second one.
+    fn a_dispute_keeps_the_selected_choice_and_adds_the_alternatives() {
+        // `add_callee()` must count the same selection only once, even if
+        // one evaluation disputes it and another doesn't.
         for (package, name) in [("base", "source"), ("base", "lapply")] {
             let Some(declaration) = bundled_declarations().lookup(package, name) else {
                 panic!("Missing {name}")
             };
-            let settled =
-                CalleeResolution::settled(CalleeOrigin::Import, Some(Arc::clone(&declaration)))
-                    .observed_callee();
-            let disputed = CalleeResolution::new(
-                CalleeOrigin::Import,
-                ImportedEffects::Disputed(Arc::clone(&declaration)),
-                None,
-            )
-            .observed_callee();
-            assert!(settled.is_same_choice(&disputed));
-            assert!(disputed.is_same_choice(&settled));
+            let observe = |effects: ImportedEffects| -> Vec<_> {
+                CalleeResolution::imported(
+                    CalleeOrigin::Import,
+                    name,
+                    effects,
+                    bundled_declarations(),
+                    None,
+                )
+                .observed_callees()
+                .collect()
+            };
+            let settled = observe(ImportedEffects::Settled(Some(Arc::clone(&declaration))));
+            let disputed = observe(ImportedEffects::Disputed(Arc::clone(&declaration)));
+            let possible = observe(ImportedEffects::PossibleWriter(Arc::clone(&declaration)));
+            let [selected] = &settled[..] else {
+                panic!("Expected one choice")
+            };
+            let [first, alternatives] = &disputed[..] else {
+                panic!("Expected two choices")
+            };
+            assert!(first.is_same_choice(selected));
+            assert!(matches!(alternatives, ObservedCallee::Unconfirmed(_)));
+            assert!(matches!(&possible[..], [only] if only.is_same_choice(alternatives)));
         }
     }
 }

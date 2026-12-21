@@ -53,12 +53,15 @@ impl Snapshot for () {
 impl LoopVisitor<()> for Collector<'_> {
     type State = ();
     type Mark = ();
+    type TargetMark = ();
 
     fn cursor(&mut self) -> &mut Cursor<()> {
         &mut self.cursor
     }
     fn snapshot(&self) {}
     fn resume(&mut self, (): (), _: TextSize) {}
+    fn open_return_target(&mut self) {}
+    fn close_return_target(&mut self, (): ()) {}
     fn enter_loop(&mut self, _: &AnyRExpression) {}
     fn leave_loop(&mut self, (): (), _: Option<()>, _: Option<&mut ()>, _: Option<&mut ()>) {}
     fn repeated(&mut self, expr: &AnyRExpression) {

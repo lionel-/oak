@@ -11,6 +11,7 @@ use oak_db::NameSpelling;
 use oak_db::NoSite;
 use oak_db::Resolution;
 use oak_db::RootKind;
+use oak_semantic::semantic_index::DefinitionKind;
 use oak_types::ResolvedCursor;
 use oak_types::Resolver;
 
@@ -47,10 +48,17 @@ pub fn prepare_rename(
 /// symbol resolves to a definition in an installed package (which we can't
 /// edit) or shares a workspace use with one, when `new_name` isn't a valid R
 /// name, when nothing in the database binds the cursor's symbol, or when a
-/// site isn't a name we can rewrite in place (a computed name or a raw
-/// string).
+/// site isn't a name we can rewrite in place (a computed name, a raw
+/// string, or a replacement call head such as `p` in `p(x) <- v`).
 /// Also refuse if a linked use can read a supplier without a site or
 /// skip a write that can hide one of the functions being renamed.
+///
+/// If typed lookup would stop at a binding but the scan saw a bare call
+/// skip it, rename covers both that binding and any outer candidates.
+///
+/// Rename can't update argument names such as `p` in `h(p = 0)`. It refuses
+/// if a parameter is linked to a binding in another scope. Within one scope
+/// it renames the parameter, which can break calls that pass it by name.
 pub fn rename(
     db: &dyn Db,
     file: File,
@@ -90,7 +98,7 @@ pub fn rename(
     sites
         .into_iter()
         .map(|site| {
-            let delimiter = editable_delimiter(db, site.file, site.range)?;
+            let delimiter = editable_delimiter(db, name, site.file, site.range)?;
             Ok(RenameEdit {
                 file: site.file,
                 range: site.range,
@@ -111,10 +119,22 @@ fn render(delimiter: Option<char>, new_name: &RName) -> String {
 
 /// The quote to keep for a string site, or `None` for an identifier.
 /// Errors when the site isn't a name that `render()` can rewrite in place.
-fn editable_delimiter(db: &dyn Db, file: File, range: TextRange) -> anyhow::Result<Option<char>> {
+fn editable_delimiter(
+    db: &dyn Db,
+    name: Name,
+    file: File,
+    range: TextRange,
+) -> anyhow::Result<Option<char>> {
     let source = file.source_text(db);
     let text = &source[usize::from(range.start())..usize::from(range.end())];
     match file.name_spelling_at(db, range) {
+        Some(NameSpelling::ReplacementCall) => {
+            let name = name.text(db);
+            let location = site_location(db, file, Some(range));
+            Err(anyhow!(
+                "Can't rename: `{name}` at {location} is the function of a replacement call, which R evaluates by calling `{name}<-` rather than `{name}`."
+            ))
+        },
         Some(NameSpelling::Identifier) => Ok(None),
         Some(NameSpelling::Quoted(delimiter)) => Ok(Some(delimiter)),
         // A new name could need different dashes or brackets to delimit it,
@@ -162,7 +182,7 @@ fn renamable_at<'db>(
         let Some(name_range) = def.name_range(db) else {
             continue;
         };
-        editable_delimiter(db, def.file(db), name_range)?;
+        editable_delimiter(db, variable.name, def.file(db), name_range)?;
     }
 
     let mut definitions = trace.replacements;
@@ -203,6 +223,33 @@ pub(crate) fn ensure_editable_use(
         return Err(anyhow!("Can't rename: `{name}` is reassigned to a non-function at {location}, so renaming would change which function `{name}()` calls."));
     }
     Ok(())
+}
+
+/// Check all linked definitions together. A use can link two scopes and
+/// a different use can link one of those bindings to a parameter. Neither
+/// use alone would reveal that the rename crosses the parameter's scope.
+pub(crate) fn ensure_parameters_stay_local(
+    db: &dyn Db,
+    name: Name,
+    defs: &[Definition],
+) -> anyhow::Result<()> {
+    let Some(&parameter) = defs
+        .iter()
+        .find(|def| matches!(def.kind(db), DefinitionKind::Parameter(_)))
+    else {
+        return Ok(());
+    };
+    let owner = (parameter.file(db), parameter.scope(db));
+    let Some(&other) = defs
+        .iter()
+        .find(|def| (def.file(db), def.scope(db)) != owner)
+    else {
+        return Ok(());
+    };
+    let name = name.text(db);
+    let location = write_location(db, parameter);
+    let other_location = write_location(db, other);
+    Err(anyhow!("Can't rename: the parameter `{name}` at {location} is linked to a definition of `{name}` in another scope at {other_location}, and a call can name the parameter as an argument, which rename doesn't edit."))
 }
 
 fn write_location(db: &dyn Db, write: Definition) -> String {

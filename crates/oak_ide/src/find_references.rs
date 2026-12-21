@@ -22,6 +22,7 @@ use oak_types::Resolver;
 
 use crate::rename::ensure_editable_definitions;
 use crate::rename::ensure_editable_use;
+use crate::rename::ensure_parameters_stay_local;
 use crate::rename::Renamable;
 use crate::FileRange;
 
@@ -302,6 +303,7 @@ fn linked_uses<'db>(
         }
     }
 
+    ensure_parameters_stay_local(db, name, target_defs)?;
     Ok(matched)
 }
 

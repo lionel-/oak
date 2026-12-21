@@ -13,6 +13,7 @@ use aether_syntax::AnyRExpression;
 use aether_syntax::RBinaryExpression;
 use biome_rowan::AstNode;
 use biome_rowan::AstPtr;
+use oak_core::syntax_ext::strip_parentheses;
 use oak_core::syntax_ext::RIdentifierExt;
 
 use crate::builder::call_head;
@@ -43,13 +44,15 @@ use crate::effects::AttachTarget;
 use crate::effects::CallContext;
 use crate::effects::DeclarationTable;
 use crate::effects::DeclaredResult;
+use crate::effects::DeferredSource;
 use crate::effects::Domain;
 use crate::effects::EnclosingWrite;
 use crate::effects::RangedAstPtr;
 use crate::effects::ResolvedArgumentEffect;
+use crate::effects::ReturnedOperand;
 use crate::effects::SelectedEnv;
 use crate::effects::SourceEffect;
-use crate::effects::SourcePath;
+use crate::effects::SourcePlan;
 use crate::effects::SourceTarget;
 use crate::effects::TargetAccess;
 use crate::resolver::ImportsResolver;
@@ -483,13 +486,29 @@ impl CallMatch<'_> {
     /// when the declaration has no `Source`, R rejects the call, or Oak can't
     /// tell either.
     pub fn source(&self, ctx: &mut CallContext<'_>) -> Option<SourceEffect> {
-        let (path, envir, target) = self.declaration.source_operands()?;
+        match self.source_resolution(ctx, false) {
+            SourcePlan::Resolved(effect) => Some(effect),
+            SourcePlan::Deferred(_) | SourcePlan::Unresolved => None,
+        }
+    }
+
+    /// Like [`Self::source()`], but if the path is a call that static
+    /// evaluation can't fold, let the scan use that call's result. Only
+    /// the path is deferred. Read the environment at the call head.
+    pub(crate) fn source_deferring_calls(&self, ctx: &mut CallContext<'_>) -> SourcePlan {
+        self.source_resolution(ctx, true)
+    }
+
+    fn source_resolution(&self, ctx: &mut CallContext<'_>, defer_calls: bool) -> SourcePlan {
+        let Some((path, envir, target)) = self.declaration.source_operands() else {
+            return SourcePlan::Unresolved;
+        };
         let unresolved = |reason: &str| {
             log::trace!(
                 "Source call at {:?} unresolved: {reason}",
                 self.call.syntax().text_trimmed_range()
             );
-            None
+            SourcePlan::Unresolved
         };
         match self.placement() {
             Placement::Rejected => {
@@ -506,22 +525,36 @@ impl CallMatch<'_> {
         let Operand::Hole(Hole::Force(formal)) = path else {
             return unresolved("the path is not a formal's value");
         };
+        // If we defer the path, its dependencies come from the argument
+        // visit instead of the failed probe.
+        let (probed, mut probe) =
+            ctx.isolated_evidence(|ctx| match operands.formal_value(*formal) {
+                FormalValue::Supplied(value) => Some(ctx.resolve_static_character(value)),
+                FormalValue::Default(_) | FormalValue::Missing => None,
+            });
         let paths = match operands.formal_value(*formal) {
-            FormalValue::Supplied(value) => {
-                let Some(paths) = ctx.resolve_static_character(value) else {
-                    let range = value.syntax().text_trimmed_range();
-                    if let AnyRExpression::RIdentifier(ident) = value {
-                        log::trace!("Source path at {range:?} unresolved: no static character value for `{}`", ident.name_text());
-                    } else {
-                        log::trace!("Source path at {range:?} unresolved: expression has no static character value");
-                    }
-                    return None;
-                };
-                paths
+            FormalValue::Supplied(value) => match probed.flatten() {
+                Some(paths) => {
+                    ctx.add_evidence(std::mem::take(&mut probe));
+                    Ok(paths)
+                },
+                None => match strip_parentheses(value.clone()) {
+                    AnyRExpression::RCall(operand) if defer_calls => Err(operand),
+                    _ => {
+                        ctx.add_evidence(probe);
+                        let range = value.syntax().text_trimmed_range();
+                        if let AnyRExpression::RIdentifier(ident) = value {
+                            log::trace!("Source path at {range:?} unresolved: no static character value for `{}`", ident.name_text());
+                        } else {
+                            log::trace!("Source path at {range:?} unresolved: expression has no static character value");
+                        }
+                        return SourcePlan::Unresolved;
+                    },
+                },
             },
             FormalValue::Default(FormalDefault::Value(value)) => {
                 match value.clone().into_character() {
-                    Some(paths) => paths,
+                    Some(paths) => Ok(paths),
                     None => return unresolved("the default path is not a character vector"),
                 }
             },
@@ -530,30 +563,73 @@ impl CallMatch<'_> {
             },
         };
 
-        if target == SourceTarget::File && paths.len() != 1 {
+        if target == SourceTarget::File && paths.as_ref().is_ok_and(|paths| paths.len() != 1) {
             return unresolved("expected exactly one file path");
         }
 
         // Only a known path needs a destination. In particular, a frame
         // lookup cannot explain a source whose path was already unknown.
-        let Some(envir) = operands.select(envir, ctx) else {
-            return unresolved("the environment condition is unknown");
+        // A deferred path isn't known yet, so the destination's evidence
+        // stays apart from the context's until the path resolves.
+        let resolve_env = |ctx: &mut CallContext<'_>| {
+            let Some(envir) = operands.select(envir, ctx) else {
+                return Err("the environment condition is unknown");
+            };
+            if self.environment_may_change(envir, ctx) {
+                return Err("an argument may change the supplied environment");
+            }
+            match operands.raw_environment(Some(envir), ctx) {
+                CallEnv::Caller => Ok(SelectedEnv::Caller),
+                CallEnv::Global => Ok(SelectedEnv::Global),
+                CallEnv::NewUnderCaller | CallEnv::Unknown => {
+                    Err("explicit environment is not tracked")
+                },
+            }
         };
-        if self.environment_may_change(envir, ctx) {
-            return unresolved("an argument may change the supplied environment");
-        }
-        let env = match operands.raw_environment(Some(envir), ctx) {
-            CallEnv::Caller => SelectedEnv::Caller,
-            CallEnv::Global => SelectedEnv::Global,
-            CallEnv::NewUnderCaller | CallEnv::Unknown => {
-                return unresolved("explicit environment is not tracked");
+        let (env, destination) = if paths.is_err() {
+            let (env, destination) = ctx.isolated_evidence(resolve_env);
+            (env, Some(destination))
+        } else {
+            (resolve_env(ctx), None)
+        };
+        let env = match env {
+            Ok(env) => env,
+            Err(reason) => {
+                // Without a known environment we can't defer the path, so
+                // the failed probe is our only record of its dependencies.
+                if paths.is_err() {
+                    ctx.add_evidence(probe);
+                }
+                return unresolved(reason);
             },
         };
-        let paths = paths
-            .into_iter()
-            .map(|path| SourcePath { path, target })
-            .collect();
-        Some(SourceEffect { paths, env })
+        match paths {
+            Ok(paths) => SourcePlan::Resolved(SourceEffect::new(paths, target, env)),
+            Err(operand) => SourcePlan::Deferred(DeferredSource {
+                operand,
+                target,
+                env,
+                destination: destination.unwrap_or_default(),
+            }),
+        }
+    }
+
+    /// `None` unless `ReturnEarly()` reads a formal. If the match doesn't
+    /// identify which argument supplies it, the return value is unknown.
+    pub(crate) fn returned_operand(&self) -> Option<ReturnedOperand> {
+        let Some(Operand::Hole(Hole::Force(formal))) = self.declaration.return_early() else {
+            return None;
+        };
+        if self.placement() != Placement::Certain {
+            return Some(ReturnedOperand::Unknown);
+        }
+        Some(match self.operands().formal_value(*formal) {
+            FormalValue::Supplied(value) => ReturnedOperand::Supplied(value.clone()),
+            FormalValue::Default(FormalDefault::Value(value)) => {
+                ReturnedOperand::Value(value.clone())
+            },
+            FormalValue::Default(_) | FormalValue::Missing => ReturnedOperand::Unknown,
+        })
     }
 
     /// What `Assign` writes, or `None` when the declaration has no `Assign`
@@ -803,8 +879,15 @@ impl CallMatch<'_> {
             return None;
         };
         let elements = operands.arguments().filter_map(|argument| match argument {
-            CombineArgument::Element(value) => Some(ctx.resolve_static_value(value)),
-            CombineArgument::Flag(value) if ctx.resolve_static_bool(value).is_some() => None,
+            CombineArgument::Element(value) => Some(ctx.resolve_operand_value(value)),
+            CombineArgument::Flag(value)
+                if ctx
+                    .resolve_operand_value(value)
+                    .and_then(|flag| flag.as_scalar_logical())
+                    .is_some() =>
+            {
+                None
+            },
             CombineArgument::Flag(_) | CombineArgument::Unsupported => Some(None),
         });
         combine_values(elements)

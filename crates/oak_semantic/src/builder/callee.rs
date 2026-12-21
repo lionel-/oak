@@ -70,7 +70,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // resolves to.
                 match effects::source_dir_idiom(name) {
                     Some(declaration) => {
-                        CalleeResolution::settled(resolution.origin, Some(declaration))
+                        let mut idiom =
+                            CalleeResolution::settled(resolution.origin, Some(declaration));
+                        idiom.skipped_scope = resolution.skipped_scope;
+                        idiom
                     },
                     None => resolution,
                 }
@@ -80,14 +83,20 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 package,
                 function,
                 access,
-            } => CalleeResolution::new(
-                CalleeOrigin::Qualified,
-                self.resolve_package(function, call, |this| {
-                    qualified_effects(&this.resolver, package, function, *access)
-                })
-                .unwrap_or(ImportedEffects::Settled(None)),
-                None,
-            ),
+            } => {
+                let effects = self
+                    .resolve_package(function, call, |this| {
+                        qualified_effects(&this.resolver, package, function, *access)
+                    })
+                    .unwrap_or(ImportedEffects::Settled(None));
+                CalleeResolution::imported(
+                    CalleeOrigin::Qualified,
+                    function,
+                    effects,
+                    self.resolver.declarations(),
+                    None,
+                )
+            },
 
             CallHead::Undecodable | CallHead::Dynamic => {
                 CalleeResolution::settled(CalleeOrigin::Dynamic, None)
@@ -112,9 +121,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             //
             // TODO(nse, annotations): Resolve effects declare()'d on local functions.
             let mut resolution = CalleeResolution::settled(CalleeOrigin::Local, None);
-            resolution.local_function = local
-                .function
-                .and_then(|function| self.literal_in_current_frame(function));
+            // Reaching a known helper past a skipped non-function relies on
+            // the lookups that produced that non-function. An entry
+            // consumes them (see `consume_entry_skip()`).
+            if local.function.is_some() {
+                resolution.skip_producers = local.producers;
+            }
+            resolution.local_function = local.function;
+            resolution.skipped_scope = local.skipped;
             return resolution;
         }
 
@@ -136,8 +150,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         resolution.lazy_shadow = shadow.and_then(EffectSite::witness);
         resolution.continuation = CalleeContinuation(local.coverage);
         resolution.skip_producers = local.producers;
+        resolution.skipped_scope = local.skipped;
         resolution.local_competitor = local.competitor;
-        resolution.sees_entry_attaches = self.sees_entry_attaches(&resolution);
+        resolution.evaluation = self.evaluated_lookup(&resolution);
         resolution.with_ordinary_rebinding(
             matches!(shadow, Some(EffectSite::Unconfirmed)) || self.has_ordinary_rebinding(sym),
         )
@@ -152,15 +167,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         call: Option<&RCall>,
     ) -> CalleeResolution {
         let Some(effects) = self.resolve_after_local(sym, kind, coverage, call) else {
-            return CalleeResolution::new(
-                CalleeOrigin::Import,
-                ImportedEffects::Settled(None),
-                None,
-            );
+            return CalleeResolution::settled(CalleeOrigin::Import, None);
         };
         let lazy_without_handler = lazy && effects.handler().is_none();
         let uncertainty = self.attach_uncertainty(sym, kind, lazy, lazy_without_handler);
-        CalleeResolution::new(CalleeOrigin::Import, effects, uncertainty)
+        CalleeResolution::imported(
+            CalleeOrigin::Import,
+            sym,
+            effects,
+            self.resolver.declarations(),
+            uncertainty,
+        )
     }
 
     /// Return a dispute whenever a possible attach can change lookup, even
@@ -250,7 +267,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 .attach_binders(sym, kind, named)
                 .is_some_and(|binders| binders.is_empty())
             {
-                return Some(self.unidentified_suppliers(sym));
+                return Some(self.resolver.declarations().unidentified_suppliers(sym));
             }
         }
         if packages.is_empty() {
@@ -258,7 +275,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
         match self.known_suppliers(sym, kind, packages, isolated) {
             Some(suppliers) => (!suppliers.is_empty()).then_some(suppliers),
-            None => Some(self.unidentified_suppliers(sym)),
+            None => Some(self.resolver.declarations().unidentified_suppliers(sym)),
         }
     }
 
@@ -317,17 +334,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             }
         }
         Some(suppliers)
-    }
-
-    /// Without a lookup, the supplier is one of the table's declarations
-    /// for the name or a function the table does not describe.
-    fn unidentified_suppliers(&self, sym: &str) -> Vec<Option<Arc<Declaration>>> {
-        self.resolver
-            .declarations()
-            .lookup_all(sym)
-            .map(|declaration| Some(Arc::clone(declaration)))
-            .chain([None])
-            .collect()
     }
 
     /// The alternatives describe direct predecessors only. A loop or an

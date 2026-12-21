@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
 use aether_syntax::RExtractExpression;
 use aether_syntax::RNamespaceExpression;
@@ -11,10 +12,12 @@ use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use biome_rowan::TokenAtOffset;
 use oak_core::syntax_ext::AnyRSelectorExt;
+use oak_core::syntax_ext::RBinaryExpressionExt;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::Occurrence;
 use oak_semantic::semantic_index::ScopedUseId;
 
+use crate::definition::assignment_target;
 use crate::Db;
 use crate::Definition;
 use crate::File;
@@ -149,6 +152,9 @@ impl<'db> File {
         let token = root.token_at_offset(range.start()).right_biased()?;
         if !is_name_token(&token) || token.text_trimmed_range() != range {
             return None;
+        }
+        if is_replacement_function(&token) {
+            return Some(NameSpelling::ReplacementCall);
         }
         // A string call head names a function directly. Unlike a string
         // binding in `assign()` or a string argument a callee looks up, it
@@ -351,6 +357,10 @@ pub enum NameSpelling {
     Quoted(char),
     /// A raw string literal such as `r"(x)"`.
     RawString,
+    /// The call head `p` in an assignment target such as `p(x) <- v`.
+    /// Changing it to `q` would make R call `` `q<-`() `` instead of
+    /// `` `p<-`() ``, even though only `p` is being renamed.
+    ReplacementCall,
 }
 
 /// Check whether `token` is the RHS name of an `RExtractExpression`.
@@ -463,13 +473,27 @@ fn snap_to_name_token(root: &RSyntaxNode, offset: TextSize) -> Option<RSyntaxTok
 /// Whether `token` is the whole function node of a call, as `"f"` is in
 /// `"f"()`.
 fn is_call_function(token: &RSyntaxToken) -> bool {
-    let Some(node) = token.parent() else {
+    function_call(token).is_some()
+}
+
+/// Whether `token` is the whole function node of a call that is itself the
+/// target of an assignment, as `p` is in `p(x) <- v` or `v -> p(x)`.
+fn is_replacement_function(token: &RSyntaxToken) -> bool {
+    let Some(call) = function_call(token) else {
         return false;
     };
-    node.parent()
-        .and_then(RCall::cast)
-        .and_then(|call| call.function().ok())
-        .is_some_and(|function| function.syntax() == &node)
+    call.syntax()
+        .parent()
+        .and_then(RBinaryExpression::cast)
+        .filter(|assignment| assignment.is_assignment())
+        .and_then(|assignment| assignment_target(&assignment))
+        .is_some_and(|target| target.syntax() == call.syntax())
+}
+
+fn function_call(token: &RSyntaxToken) -> Option<RCall> {
+    let node = token.parent()?;
+    let call = RCall::cast(node.parent()?)?;
+    (call.function().ok()?.syntax() == &node).then_some(call)
 }
 
 fn is_name_token(token: &RSyntaxToken) -> bool {

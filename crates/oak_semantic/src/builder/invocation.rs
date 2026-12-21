@@ -8,6 +8,9 @@
 //! then sets the caller's flow from the writes the scan tracked for each
 //! name (see [`WriteOrigins`]).
 
+use std::rc::Rc;
+
+use aether_syntax::AnyRExpression;
 use aether_syntax::RCall;
 use aether_syntax::RFunctionDefinition;
 use biome_rowan::AstNode;
@@ -22,35 +25,45 @@ use url::Url;
 
 use super::attaches::OperationInput;
 use super::scan::frame_identity;
+use super::scan::ActualValue;
 use super::scan::AttachedPackage;
+use super::scan::BoundFormal;
+use super::scan::FlowValue;
+use super::scan::ResultUse;
 use super::scan::SourceDestination;
 use super::scan::SourcedFile;
+use super::scan::VisitedOperands;
 use super::walk::EmittedExports;
 use super::walk::EmittedFile;
 use super::walk::ImportOwner;
 use super::CallHead;
+use super::KnownFunction;
 use super::SemanticIndexBuilder;
 use crate::effects::CalleeResolution;
 use crate::effects::DroppedAttach;
+use crate::effects::EvaluatedLookup;
 use crate::effects::FrameReads;
+use crate::effects::Lookups;
 use crate::effects::ObservedCallee;
 use crate::resolver::ImportsResolver;
 use crate::semantic_index::AttachOccurrence;
 use crate::semantic_index::AttachRegion;
-use crate::semantic_index::CalleeContinuation;
 use crate::semantic_index::CalleeDependency;
 use crate::semantic_index::CalleeSite;
 use crate::semantic_index::CalleeUsage;
 use crate::semantic_index::DefinitionId;
-use crate::semantic_index::EvalTiming;
 use crate::semantic_index::PathCoverage;
 use crate::semantic_index::ScopeId;
 use crate::semantic_index::SourceRank;
 use crate::semantic_index::UseKind;
+use crate::signature::map_formals;
+use crate::signature::match_arguments;
+use crate::signature::Signature;
 use crate::use_def_map::HelperWriteId;
 use crate::use_def_map::HelperWrites;
 use crate::use_def_map::WriteFlow;
 use crate::use_def_map::WriteOrigins;
+use crate::use_def_map::WritePosition;
 use crate::use_def_map::WriteRank;
 use crate::value_eval::CalleeImport;
 
@@ -62,13 +75,17 @@ type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
 pub(super) struct ActiveInvocation {
     ops: Vec<EffectOpKind>,
     writes: HelperWrites,
-    body: TextRange,
+    /// The helpers being evaluated, outermost first.
+    active: Vec<ActiveEntry>,
     /// The lookups the evaluation consumed, for the file's records.
     consumed: ConsumedLookups,
 }
 
 /// The operations of one invocation in the order the scan made them, and
 /// the writes that reach the helper's exit and its ranked `source()` calls.
+///
+/// A helper and all helpers entered while scanning its body share one
+/// record. The walk replays their operations at the outer call.
 pub(super) struct InvocationRecord {
     ops: Vec<EffectOpKind>,
     origins: WriteOrigins,
@@ -83,34 +100,41 @@ pub(super) struct InvocationRecord {
     chosen_at_exit: FxHashSet<AttachOccurrence>,
 }
 
+impl InvocationRecord {
+    /// The imports into the frame the call imports into, the file frame of
+    /// a script or the calling body's global view, that may supply their
+    /// name at the helper's exit, as `(file, name)`. An import that a later
+    /// one replaced on every path is left out.
+    pub(super) fn exit_imports(&self) -> FxHashSet<(&Url, &str)> {
+        self.origins.exit_imports().collect()
+    }
+}
+
+/// A helper body being evaluated.
+struct ActiveEntry {
+    /// The range of the function literal, to refuse entering it again.
+    literal: TextRange,
+    body: TextRange,
+}
+
 /// The import lookups an evaluation consumed, as owned evidence that
 /// outlives the scratch records (see [`CalleeDependency::evaluated_at()`]).
-/// A lookup in the body is kept only if it saw the attaches the call
-/// entered the helper with (see `sees_entry_attaches()`).
+/// A lookup made by an evaluation is kept only if it saw the attaches its
+/// outer call entered the helper with (see `sees_entry_attaches()`).
 #[derive(Default)]
 struct ConsumedLookups {
     /// The outer call, not the call whose head the body looked up.
     call: TextRange,
-    /// The attaches reaching the call.
+    /// The attaches at the start of the outer call, excluding any made
+    /// by its arguments.
     entry_attaches: OperationInput,
-    /// The lookups the body made, with the call as their evaluation point.
+    /// Each lookup retains the outer call where it ran, even if a
+    /// different evaluation consumed its result.
     in_body: Vec<CalleeDependency>,
-    /// Deduplicate `in_body` within this invocation. Only argument lookups
-    /// need frame reads in the key, and the evaluation publishes none.
-    seen: FxHashSet<(TextRange, CalleeUsage, CalleeContinuation)>,
-    /// Lookups that produced values outside the body. Consuming those
-    /// values in the helper records the lookups at their original sites,
-    /// just as a direct use would.
+    /// Lookups made outside any evaluation that produced values the helper
+    /// consumes. They're recorded at their original sites, just as a direct
+    /// use would record them.
     produced_outside: Vec<CalleeImport>,
-}
-
-impl ConsumedLookups {
-    fn record(&mut self, dependency: CalleeDependency) {
-        let key = (dependency.range, dependency.usage, dependency.continuation);
-        if self.seen.insert(key) {
-            self.in_body.push(dependency);
-        }
-    }
 }
 
 /// Callees and imports observed across evaluations of one call in a
@@ -129,9 +153,12 @@ pub(super) struct CallObservations {
     pub(super) witnesses: Vec<DroppedAttach>,
     /// The files that evaluations sourced at this call into the global
     /// frame or into a frame with a written identity, each once per frame,
-    /// in the order first sourced. The body's own scan adds them as
-    /// possible imports (see `scan_observed_imports()`).
-    pub(super) imports: FxIndexMap<ObservedFile, FxIndexSet<String>>,
+    /// in the order first sourced. At a call that entered a helper, the
+    /// files whose global imports reach that helper's exit, in the order
+    /// first seen there, with the names that reach it in some evaluation.
+    /// The body's own scan adds them as possible imports (see
+    /// `scan_observed_imports()`).
+    pub(super) imports: FxIndexMap<ObservedFile, Rc<FxIndexSet<String>>>,
 }
 
 impl CallObservations {
@@ -149,10 +176,42 @@ pub(super) struct ObservedFile {
     pub(super) url: Url,
 }
 
-/// The names imported from one file, in the order first observed.
+/// The names imported from one file, in the order first observed. At a
+/// helper call, a name counts only if it reaches the helper's exit in at
+/// least one evaluation.
 pub(super) struct ObservedImport {
     pub(super) file: ObservedFile,
-    pub(super) names: FxIndexSet<String>,
+    pub(super) names: Rc<FxIndexSet<String>>,
+}
+
+impl ObservedImport {
+    /// Omit names the body's own scan already imports from this file into
+    /// the global frame. Keep private imports even if the same name also
+    /// reaches the global frame. Return `None` if no names remain.
+    pub(super) fn without_global(
+        file: &ObservedFile,
+        names: &Rc<FxIndexSet<String>>,
+        imported: &FxHashSet<(&Url, &str)>,
+    ) -> Option<Self> {
+        let replaced = |name: &String| {
+            file.frame == ObservedFrame::Global && imported.contains(&(&file.url, name.as_str()))
+        };
+        let names = if names.iter().any(replaced) {
+            Rc::new(
+                names
+                    .iter()
+                    .filter(|name| !replaced(name))
+                    .cloned()
+                    .collect(),
+            )
+        } else {
+            Rc::clone(names)
+        };
+        (!names.is_empty()).then(|| Self {
+            file: file.clone(),
+            names,
+        })
+    }
 }
 
 /// The frame an evaluation sourced an observed file into, as the body's
@@ -213,12 +272,76 @@ pub(super) struct SourceReplay<'a> {
     pub(super) writes: &'a mut WriteOrigins,
 }
 
-/// Maximum size in bytes of the trimmed body at each call outside a helper
-/// evaluation. Comments and strings inside the body count. The scan checks
-/// the size after resolving the head and finding the literal but before
-/// entering the body. This limit is independent of the static value limits
-/// and does not bound evaluation time.
+/// Maximum total bytes of trimmed helper bodies for one outer call,
+/// including helpers called from its arguments and its body. Each entry
+/// counts the full body, including comments and strings.
+///
+/// The scan charges the outer body at planning time so its arguments
+/// share only the remaining bytes. It charges nested calls when they enter
+/// their bodies, after their own arguments run. This limit is independent
+/// of the static value limits and doesn't bound evaluation time.
 pub(super) const HELPER_ALLOWANCE: u32 = 32 * 1024;
+
+/// Maximum number of helper bodies being evaluated at once, the outermost
+/// included.
+const HELPER_DEPTH: usize = 8;
+
+/// The scan selects the callee at the call head. A write in an argument
+/// can't change which helper this call enters.
+pub(super) enum HelperPlan {
+    /// No helper evaluation. The usual call rules apply, including any
+    /// effects declared for the callee.
+    Ordinary,
+    /// The scan knows the literal but can't enter it here. It treats the
+    /// call as unannotated. Missing the body's effects also makes the
+    /// results of enclosing evaluations and pending entries unknown.
+    Refused,
+    Enter(HelperEntry),
+}
+
+pub(super) struct HelperEntry {
+    function: KnownFunction,
+    definition: RFunctionDefinition,
+    formals: Vec<EntryFormal>,
+    /// Only the call that opened the allowance has already reserved its
+    /// body's bytes. It must close the allowance even if it never runs.
+    opened_bytes: bool,
+    /// Save `ScanState::helper_refusals` before the arguments run so a
+    /// refusal there counts even though the body isn't active yet.
+    refusals: u32,
+    /// For a call that starts an evaluation, the packages attached at the
+    /// call head. Arguments can change what the body sees (see
+    /// [`SemanticIndexBuilder::sees_entry_attaches()`]). `None` if the call
+    /// shares an enclosing evaluation's record.
+    entry_attaches: Option<OperationInput>,
+    /// The lookups that let bare lookup skip a non-function to reach the
+    /// helper (see `CalleeResolution::skip_producers`).
+    skip: Lookups,
+}
+
+struct EntryFormal {
+    name: String,
+    site: TextRange,
+    actual: ActualValue,
+}
+
+impl HelperPlan {
+    pub(super) fn enters(&self) -> bool {
+        matches!(self, Self::Enter(_))
+    }
+
+    /// The actuals whose results the entry reads from their visit.
+    pub(super) fn visited_actuals(&self) -> FxHashSet<TextRange> {
+        match self {
+            Self::Enter(entry) => entry
+                .formals
+                .iter()
+                .filter_map(|formal| formal.actual.visited())
+                .collect(),
+            Self::Ordinary | Self::Refused => FxHashSet::default(),
+        }
+    }
+}
 
 impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Evaluate a known helper in the caller's flow so later code sees its
@@ -232,68 +355,173 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// the evaluation consumed and the observations for the body's own scan
     /// (`observed_calls`).
     ///
-    /// If the body exceeds the per-call limit (default [`HELPER_ALLOWANCE`]),
-    /// the call adds no operation, as for an unannotated function. Oak misses
-    /// writes that only evaluation would reveal, such as imports from a file
-    /// sourced by the helper. Writes the file's own scan records for the
-    /// helper, such as `<<-`, still count.
+    /// Each entry gets fresh scratch records, so a body entered twice in one
+    /// evaluation doesn't add to the sites of its first entry.
+    ///
+    /// Return the helper's result, or an unknown value for a refusal.
+    /// Return `None` for an ordinary call or when the arguments make a
+    /// planned entry unreachable.
+    ///
+    /// If the bodies entered for one outer call exceed the allowance
+    /// (default [`HELPER_ALLOWANCE`]), the entry that would exceed it adds
+    /// no operation, as for an unannotated function. Oak misses writes that
+    /// only evaluation would reveal, such as imports from a file sourced by
+    /// the helper. Writes the file's own scan records for the helper, such
+    /// as `<<-`, still count.
     pub(super) fn evaluate_helper(
         &mut self,
         call: &RCall,
-        head: &CallHead,
-        resolution: &CalleeResolution,
-    ) {
-        let Some(function) = self.helper_at_call(call, head, resolution) else {
-            return;
+        plan: HelperPlan,
+        operands: &mut VisitedOperands,
+    ) -> Option<FlowValue> {
+        let entry = match plan {
+            HelperPlan::Ordinary => return None,
+            HelperPlan::Refused => {
+                self.refuse_helper(call, "the call doesn't fit an entry");
+                return Some(FlowValue::unknown());
+            },
+            HelperPlan::Enter(entry) => entry,
         };
-        let Ok(body) = function.body() else {
-            return;
-        };
-        let cost = u32::from(body.syntax().text_trimmed_range().len());
-        if cost > self.scan.helper_allowance {
-            log::trace!(
-                "Not evaluating the helper called at {:?}: its body has {cost} bytes, more than the allowance of {}",
-                call.syntax().text_trimmed_range(),
-                self.scan.helper_allowance
-            );
-            return;
+        let opened_bytes = entry.opened_bytes;
+        let result = self.enter_helper(call, entry, operands);
+        if opened_bytes {
+            self.scan.helper_bytes = None;
         }
-        let outer_records = std::mem::take(&mut self.records);
+        result
+    }
+
+    fn enter_helper(
+        &mut self,
+        call: &RCall,
+        entry: HelperEntry,
+        operands: &mut VisitedOperands,
+    ) -> Option<FlowValue> {
+        let HelperEntry {
+            function,
+            definition,
+            formals,
+            opened_bytes,
+            refusals,
+            entry_attaches,
+            skip,
+        } = entry;
+        if self.scan.cursor.dead {
+            return None;
+        }
+        let Ok(body) = definition.body() else {
+            self.refuse_helper(call, "the definition has no body");
+            return Some(FlowValue::unknown());
+        };
+        let formals = formals
+            .into_iter()
+            .map(|formal| BoundFormal {
+                name: formal.name,
+                site: formal.site,
+                value: self.take_actual(formal.actual, operands),
+            })
+            .collect();
+        if !self.charge_body(&body, opened_bytes) {
+            self.refuse_helper(call, "its body exceeds what remains of the allowance");
+            return Some(FlowValue::unknown());
+        }
+        let entered = EnteredHelper {
+            call: call.syntax().text_trimmed_range(),
+            function,
+            body,
+            frame: frame_identity(&definition),
+            formals,
+        };
+        let effects_before = self.scan.escaping_effects;
+        let result = match entry_attaches {
+            Some(attaches) => self.enter_outer_helper(call, entered, refusals, attaches),
+            None => self.run_entered_helper(entered, refusals),
+        };
+        Some(self.consume_entry_skip(skip, effects_before, result))
+    }
+
+    /// Bare lookup reached this helper by skipping a non-function. If a
+    /// sourcing file masks a lookup in `skip`, that value could instead
+    /// be the callee. Record the lookups for the inherited-shadow lint
+    /// and carry them with the result.
+    ///
+    /// If an effect may escape the helper's frame, the skip also controls
+    /// writes. As for a declared writer, `scan_file()` then withholds even
+    /// unrelated constants from sourcing files (see `consume_effect_skip()`).
+    fn consume_entry_skip(
+        &mut self,
+        skip: Lookups,
+        effects_before: u32,
+        result: FlowValue,
+    ) -> FlowValue {
+        if skip.is_empty() {
+            return result;
+        }
+        if self.scan.escaping_effects != effects_before {
+            self.scan.import_dependent_write = true;
+        }
+        self.record_callee_imports(skip.imports().cloned().collect::<Vec<_>>());
+        result.with_lookups(skip)
+    }
+
+    /// Return whether the allowance covers the body. The outer call reserved
+    /// its body's bytes before scanning its arguments. If no allowance is
+    /// open, the body alone exceeded the limit.
+    fn charge_body(&mut self, body: &AnyRExpression, opened_bytes: bool) -> bool {
+        let Some(bytes) = self.scan.helper_bytes else {
+            return false;
+        };
+        if opened_bytes {
+            return true;
+        }
+        let Some(remaining) = bytes.checked_sub(body_cost(body)) else {
+            return false;
+        };
+        self.scan.helper_bytes = Some(remaining);
+        true
+    }
+
+    /// Evaluate a helper at a call outside any evaluation, with a record of
+    /// its operations for the walk to replay at `call`. The helpers its
+    /// evaluation enters join that record (see `run_entered_helper()`).
+    fn enter_outer_helper(
+        &mut self,
+        call: &RCall,
+        entered: EnteredHelper,
+        refusals: u32,
+        entry_attaches: OperationInput,
+    ) -> FlowValue {
         let outer_writes = std::mem::take(&mut self.scan.bound_so_far.writes);
         let entry_chain = self.scan.attached_so_far.chain_end();
         self.scan.invocation = Some(ActiveInvocation {
             ops: Vec::new(),
             writes: HelperWrites::new(),
-            body: body.syntax().text_trimmed_range(),
+            active: Vec::new(),
             consumed: ConsumedLookups {
                 call: call.syntax().text_trimmed_range(),
-                entry_attaches: self.scan.attached_so_far.operation_input(),
+                entry_attaches,
                 ..ConsumedLookups::default()
             },
         });
 
-        self.scan_fresh_block(&body, frame_identity(&function));
+        let result = self.run_entered_helper(entered, refusals);
 
         let invocation = self.scan.invocation.take();
         let exit = std::mem::replace(&mut self.scan.bound_so_far.writes, outer_writes);
-        let inner_records = std::mem::replace(&mut self.records, outer_records);
-        self.records.has_dynamic_source |= inner_records.has_dynamic_source;
-        self.records.has_dynamic_attach |= inner_records.has_dynamic_attach;
         let Some(ActiveInvocation {
             ops,
             writes,
+            active,
             consumed,
-            ..
         }) = invocation
         else {
-            return;
+            return result;
         };
+        stdext::soft_assert!(active.is_empty());
         self.record_callee_imports(consumed.produced_outside);
         self.records.record_evaluated_dependencies(consumed.in_body);
         if ops.is_empty() {
-            return;
+            return result;
         }
-
         // Every path through the body extends the chosen order at entry,
         // so the helper's own attaches are the suffix after it.
         let attaches = &self.scan.attached_so_far;
@@ -315,17 +543,142 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             origins: writes.finish(exit),
             chosen_at_exit,
         }));
+        result
     }
 
-    /// Can the inherited-shadow check use the attaches at the helper call
-    /// to compare this import lookup in the body?
+    /// Push this body onto the active stack for recursion and depth checks.
+    /// Its operations share the outer call's replay order, but its sites
+    /// go into fresh scratch records. Only the dynamic source and attach
+    /// flags pass from those records to the caller's records.
+    ///
+    /// Even if a refusal in an argument rules out an exact result, scan the
+    /// body for effects. `refusals` is the count before the arguments ran.
+    fn run_entered_helper(&mut self, entered: EnteredHelper, refusals: u32) -> FlowValue {
+        let active = entered.active_entry();
+        // The helpers share one write log. Mark it after the arguments run
+        // so only writes by this body and the helpers it calls count here.
+        let mut body_start = None;
+        if let Some(invocation) = self.scan.invocation.as_mut() {
+            // `can_enter_here()` refuses entry in a loop, so no loop of the
+            // evaluation's `HelperWrites` is open when a body starts.
+            stdext::soft_assert!(!invocation.writes.in_loop());
+            body_start = Some(invocation.writes.position());
+            invocation.active.push(active);
+        }
+        let EnteredHelper {
+            call,
+            function,
+            body,
+            frame,
+            formals,
+        } = entered;
+        let outer_records = std::mem::take(&mut self.records);
+        let result = self
+            .scan_helper_body(function, &body, frame, formals)
+            .unwrap_or_else(FlowValue::unknown);
+        let inner_records = std::mem::replace(&mut self.records, outer_records);
+        self.records.has_dynamic_source |= inner_records.has_dynamic_source;
+        self.records.has_dynamic_attach |= inner_records.has_dynamic_attach;
+        let entry = self
+            .scan
+            .invocation
+            .as_mut()
+            .and_then(|record| record.active.pop());
+        if let (Some(_), Some(body_start)) = (&entry, body_start) {
+            self.observe_exit_imports(call, body_start);
+        }
+        let interrupted = entry.is_none() || self.scan.helper_refusals != refusals;
+        result.into_helper_result(interrupted)
+    }
+
+    /// A global import reaches every enclosing body being evaluated. In
+    /// `f <- function(x) { g(x); source(p) }`, the written `g(x)` hides what
+    /// `g()` sourced from `f`'s own scan. So keep, at `call`, the global
+    /// imports of the body that may supply their name where the body
+    /// returns, for the enclosing body's own scan of that call (see
+    /// `scan_observed_imports()`). The outermost call needs none, since the
+    /// walk replays its record. Imports made before `body_start` can still
+    /// reach the exit, but they don't belong to `call`.
+    ///
+    /// Keep only the names that reach the exit. In `source('a.R');
+    /// source('b.R')`, `b.R` replaces `a.R`'s `y`, which must not come back
+    /// at the written call. Different evaluations of one call may end with
+    /// different names of the same file, so a site keeps the union.
+    fn observe_exit_imports(&mut self, call: TextRange, body_start: WritePosition) {
+        if self.scan.cursor.dead {
+            return;
+        }
+        let Some(invocation) = &self.scan.invocation else {
+            return;
+        };
+        if invocation.active.is_empty() {
+            return;
+        }
+        let imports = invocation
+            .writes
+            .imports_reaching(&self.scan.bound_so_far.writes, body_start);
+        let mut by_file: FxIndexMap<&Url, FxIndexSet<&str>> = FxIndexMap::default();
+        for (url, name) in imports {
+            by_file.entry(url).or_default().insert(name);
+        }
+        if by_file.is_empty() {
+            return;
+        }
+        let observations = self.scan.observed_calls.entry(call).or_default();
+        for (url, names) in by_file {
+            let file = ObservedFile {
+                frame: ObservedFrame::Global,
+                url: url.clone(),
+            };
+            let kept = observations.imports.entry(file).or_default();
+            if names.iter().any(|name| !kept.contains(*name)) {
+                Rc::make_mut(kept).extend(names.into_iter().map(String::from));
+            }
+        }
+    }
+
+    /// A refusal makes every enclosing helper's result unknown, whether
+    /// its body is active or its arguments are still running (see
+    /// `ScanState::helper_refusals`). Keep earlier effects, the refused
+    /// call's argument effects and unrelated facts.
+    fn refuse_helper(&mut self, call: &RCall, reason: &str) {
+        if self.scan.cursor.dead {
+            return;
+        }
+        let range = call.syntax().text_trimmed_range();
+        if self.scan.helper_bytes.is_none() {
+            log::trace!("Not entering the helper called at {range:?}: {reason}");
+            return;
+        }
+        log::trace!(
+            "Not entering the helper called at {range:?}: {reason}. The helpers being evaluated have unknown results"
+        );
+        self.scan.helper_refusals += 1;
+    }
+
+    /// Tag an import lookup with the outer call of the active evaluation,
+    /// if any, so a later consumer can compare it where it ran.
+    pub(super) fn evaluated_lookup(
+        &self,
+        resolution: &CalleeResolution,
+    ) -> Option<EvaluatedLookup> {
+        let invocation = self.scan.invocation.as_ref()?;
+        Some(EvaluatedLookup {
+            call: invocation.consumed.call,
+            sees_entry_attaches: self.sees_entry_attaches(resolution),
+        })
+    }
+
+    /// Can the inherited-shadow check use the attaches at the helper call's
+    /// start to compare this import lookup in the body? Changes made by
+    /// the arguments count just like changes made by the body.
     ///
     /// Compare identities only. Any change to the chosen chain rules out
     /// the comparison, even if the package doesn't supply this name. A change
     /// to the possible set matters only if a possible attach can affect the
     /// lookup. Check for competition, not a witness. An attach in a loop or
     /// of an unconfirmed package can compete without a witness.
-    pub(super) fn sees_entry_attaches(&self, resolution: &CalleeResolution) -> bool {
+    fn sees_entry_attaches(&self, resolution: &CalleeResolution) -> bool {
         let Some(invocation) = &self.scan.invocation else {
             return false;
         };
@@ -337,34 +690,25 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     /// Keep the import lookups the helper being evaluated consumes, which
-    /// the scratch records would drop. A value produced outside the body
-    /// had its lookup there, so the file's records take it as they would
-    /// from a direct consumer. A lookup in the body is kept with the call
-    /// as its evaluation point, if it read the call's attaches.
+    /// the scratch records would drop. Record lookups made outside any
+    /// evaluation at their original sites. For a lookup made inside an
+    /// evaluation, use its outer call only if the attaches there can stand
+    /// in for those at the lookup. Passing the value as an operand or a
+    /// formal, or returning it, doesn't change where the lookup ran.
     pub(super) fn consume_in_evaluation(&mut self, import: CalleeImport) {
         let Some(invocation) = &mut self.scan.invocation else {
             return;
         };
-        if !invocation.body.contains_range(import.call_range) {
+        let Some(evaluation) = import.evaluation else {
             invocation.consumed.produced_outside.push(import);
             return;
+        };
+        if evaluation.sees_entry_attaches {
+            invocation
+                .consumed
+                .in_body
+                .push(evaluated_dependency(import, evaluation.call));
         }
-        if !import.sees_entry_attaches {
-            return;
-        }
-        let call = invocation.consumed.call;
-        invocation.consumed.record(CalleeDependency {
-            name: import.name,
-            range: import.call_range,
-            frame_reads: FrameReads::default(),
-            usage: CalleeUsage::Value,
-            site: CalleeSite::ScanOnly {
-                head: import.head,
-                kind: import.kind,
-            },
-            continuation: import.continuation,
-            evaluated_at: Some(call),
-        });
     }
 
     /// Keep the head lookup of `call`, a call in the body of the helper
@@ -376,9 +720,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         head: &CallHead,
         resolution: &CalleeResolution,
     ) {
-        if !resolution.sees_entry_attaches {
+        let Some(evaluation) = resolution
+            .evaluation
+            .filter(|evaluation| evaluation.sees_entry_attaches)
+        else {
             return;
-        }
+        };
         let CallHead::Bare { name, range, kind } = head else {
             return;
         };
@@ -394,8 +741,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let Some(invocation) = &mut self.scan.invocation else {
             return;
         };
-        let evaluated_at = invocation.consumed.call;
-        invocation.consumed.record(CalleeDependency {
+        invocation.consumed.in_body.push(CalleeDependency {
             name: name.to_string(),
             range: call_range,
             frame_reads: FrameReads::default(),
@@ -405,7 +751,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 kind: *kind,
             },
             continuation: resolution.continuation,
-            evaluated_at: Some(evaluated_at),
+            evaluated_at: Some(evaluation.call),
         });
     }
 
@@ -414,22 +760,27 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// selected the same one. A call without arguments has no treatment to
     /// compare and no argument lookups, so only its attach witnesses count.
     pub(super) fn observe_call(&mut self, call: &RCall, resolution: &CalleeResolution) {
-        let Some(invocation) = &self.scan.invocation else {
+        let Some(body) = self
+            .scan
+            .invocation
+            .as_ref()
+            .and_then(|invocation| invocation.active.last())
+            .map(|entry| entry.body)
+        else {
             return;
         };
         if self.scan.cursor.dead {
             return;
         }
-        let body = invocation.body;
         let has_arguments = call
             .arguments()
             .is_ok_and(|arguments| arguments.items().len() != 0);
-        let callee = has_arguments.then(|| resolution.observed_callee());
+        let callees = has_arguments.then(|| resolution.observed_callees());
         let mut witnesses = resolution
             .attach_witnesses_within(body)
             .filter(|attach| attach.declaration.is_some())
             .peekable();
-        if callee.is_none() && witnesses.peek().is_none() {
+        if callees.is_none() && witnesses.peek().is_none() {
             return;
         }
         let observations = self
@@ -437,7 +788,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .observed_calls
             .entry(call.syntax().text_trimmed_range())
             .or_default();
-        if let Some(callee) = callee {
+        for callee in callees.into_iter().flatten() {
             observations.add_callee(callee);
         }
         for attach in witnesses {
@@ -466,35 +817,40 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .add_callee(ObservedCallee::EvaluatedBlock { block });
     }
 
-    /// Only evaluate a bare call that selects one literal defined in the
-    /// caller's frame (file scope, a function body or an eager block). Even
-    /// a local alias of an outer function would resolve free names in the
-    /// defining frame, not the caller's.
+    /// Only a live bare call that selects one function literal can enter
+    /// a helper. Its defining frame must be reachable so free names resolve
+    /// there even when the caller uses an alias in another frame.
     ///
-    /// Both argument and parameter lists must be empty. Within the current
-    /// scan unit, skip nested helper evaluations, dead code, lazy regions
-    /// and delayed values. `has_ordinary_rebinding()` also rules out calls
-    /// in unordered code such as loops, where a later iteration can follow
-    /// a rebinding.
-    fn helper_at_call(
-        &self,
+    /// Refuse entry while the scan has a lazy scope open, such as an
+    /// `on.exit()` hook. A function body's own scan has none open, so it can
+    /// enter helpers. Also refuse entry in delayed values. Delayed writes
+    /// rule out entry unless the call is in a live argument or operand. For
+    /// example, Oak can enter `g()` in both `h({ g() })` and `1 + g()` (see
+    /// [`Self::runs_at_scan_point()`]).
+    ///
+    /// Refuse entry in unordered code, which includes loop conditions, loop
+    /// bodies and argument defaults. In a loop, for example, a later
+    /// iteration can follow a rebinding (see
+    /// [`Self::has_ordinary_rebinding()`]).
+    ///
+    /// `f(x) <- v` calls `` `f<-`() ``, not `f()`. Treating the skipped
+    /// `f()` as a refusal would make an enclosing helper's result unknown
+    /// (see [`ResultUse::Replaced`]).
+    ///
+    /// Refuse an active literal, since the effects of a recursive call
+    /// need a fixed point. Also refuse an entry past [`HELPER_DEPTH`] or a
+    /// match without exactly one value per formal. Defaults and `...` also rule
+    /// out entry. A call or identifier supplies its value when the scan
+    /// visits that argument (see [`Self::read_actual()`]).
+    pub(super) fn plan_helper_entry(
+        &mut self,
         call: &RCall,
         head: &CallHead,
         resolution: &CalleeResolution,
-    ) -> Option<RFunctionDefinition> {
-        if self.scan.invocation.is_some() || self.scan.cursor.dead {
-            return None;
-        }
-        if self
-            .scan
-            .open_scopes
-            .iter()
-            .any(|scope| scope.kind.is_lazy())
-        {
-            return None;
-        }
-        if self.scan.write_timing != EvalTiming::Eager || self.scan.in_delayed_value {
-            return None;
+        target: ResultUse,
+    ) -> HelperPlan {
+        if matches!(target, ResultUse::Replaced) {
+            return HelperPlan::Ordinary;
         }
         let CallHead::Bare {
             name,
@@ -502,29 +858,72 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             ..
         } = head
         else {
-            return None;
+            return HelperPlan::Ordinary;
         };
-        let range = resolution.local_function?;
-        if self.has_ordinary_rebinding(name) {
-            return None;
+        let Some(function) = resolution.local_function else {
+            return HelperPlan::Ordinary;
+        };
+        if self.scan.cursor.dead {
+            return HelperPlan::Ordinary;
         }
-        if call.arguments().ok()?.items().len() != 0 {
-            return None;
+        if self.live_literal(function).is_none() || !self.can_enter_here(name) {
+            return HelperPlan::Refused;
         }
+        if let Some(invocation) = &self.scan.invocation {
+            let active = invocation
+                .active
+                .iter()
+                .any(|entry| entry.literal == function.range());
+            if active || invocation.active.len() >= HELPER_DEPTH {
+                return HelperPlan::Refused;
+            }
+        }
+        let Some(definition) = function_definition(call, function.range()) else {
+            return HelperPlan::Refused;
+        };
+        let Some(formals) = supplied_formals(&definition, call) else {
+            return HelperPlan::Refused;
+        };
+        let formals = formals
+            .into_iter()
+            .map(|(name, site, value)| EntryFormal {
+                name,
+                site,
+                actual: self.read_actual(&value),
+            })
+            .collect();
+        let entry_attaches = self
+            .scan
+            .invocation
+            .is_none()
+            .then(|| self.scan.attached_so_far.operation_input());
+        HelperPlan::Enter(HelperEntry {
+            function,
+            opened_bytes: self.open_bytes(&definition),
+            definition,
+            formals,
+            refusals: self.scan.helper_refusals,
+            entry_attaches,
+            skip: resolution.skip_producers.clone(),
+        })
+    }
 
-        let root = call.syntax().ancestors().last()?;
-        if !root.text_range_with_trivia().contains_range(range) {
-            return None;
+    /// Return whether this call opened a byte allowance. Nested calls share
+    /// the allowance and reserve no bytes until they enter their bodies.
+    /// If the outer body alone exceeds the limit, leave the allowance closed
+    /// so helpers in its arguments can open their own. [`Self::charge_body()`]
+    /// then refuses the outer call.
+    fn open_bytes(&mut self, definition: &RFunctionDefinition) -> bool {
+        if self.scan.helper_bytes.is_some() {
+            return false;
         }
-        let function = root
-            .covering_element(range)
-            .ancestors()
-            .filter_map(RFunctionDefinition::cast)
-            .find(|function| function.syntax().text_trimmed_range() == range)?;
-        if function.parameters().ok()?.items().len() != 0 {
-            return None;
-        }
-        Some(function)
+        let cost = definition.body().map_or(0, |body| body_cost(&body));
+        self.scan.helper_bytes = self.scan.helper_allowance.checked_sub(cost);
+        self.scan.helper_bytes.is_some()
+    }
+
+    fn can_enter_here(&self, name: &str) -> bool {
+        self.runs_at_scan_point() && !self.has_ordinary_rebinding(name)
     }
 
     /// Open a loop in the active invocation, if any.
@@ -557,11 +956,18 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let Some(invocation) = self.scan.invocation.as_mut() else {
             return;
         };
+        // Both operations recorded here can affect lookup outside the
+        // helper. A package attach changes the search path and a global
+        // `source()` can write to the global frame.
+        self.scan.escaping_effects += 1;
         invocation.ops.push(kind());
     }
 
     /// A `<<-` adds a possible write on this path without replacing earlier
     /// writes. Replay uses `name` and `range` to find its deferred definition.
+    ///
+    /// Bypass [`Self::record_invocation_op()`] to avoid counting the write
+    /// twice. `scan_assignment()` counts it when it invalidates the target.
     pub(super) fn record_invocation_deferred_write(&mut self, name: &str, range: TextRange) {
         let Some(invocation) = self.scan.invocation.as_mut() else {
             return;
@@ -631,12 +1037,22 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 if let (SourceDestination::Current, Some(frame)) = (destination, frame) {
                     self.observe_imports(range, ObservedFrame::Private(frame), &files);
                 }
+                // `record_source_resolution()` counts writes that may
+                // escape the frame. If the destination is untracked or a
+                // file is unresolved, we can't rule out other such writes.
+                // Count that possibility here only if there's no package
+                // attach for `record_invocation_op()` to count.
+                let may_escape = destination == SourceDestination::Untracked ||
+                    files.iter().any(|file| file.target.is_none());
                 let mut attaches: SmallVec<[AttachedPackage; 1]> = files
                     .into_iter()
                     .filter_map(|file| file.target)
                     .flat_map(|target| target.attaches)
                     .collect();
                 if attaches.is_empty() {
+                    if may_escape {
+                        self.scan.escaping_effects += 1;
+                    }
                     return;
                 }
                 // The record keeps the list until the walk replays the call,
@@ -650,8 +1066,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
     /// Keep the files that a `source()` at `range` in the helper's body
     /// sourced into `frame`, for the body's own scan of that call. Each
-    /// file is kept once per frame, even when this call sources it twice,
-    /// as `c("a.R", "a.R")` does.
+    /// file is kept once per call and frame, even when this call sources
+    /// it twice, as `c("a.R", "a.R")` does. A global import also reaches
+    /// the enclosing bodies being evaluated, which keep it at their calls
+    /// when the helper returns (see `observe_exit_imports()`).
     fn observe_imports(&mut self, range: TextRange, frame: ObservedFrame, files: &[SourcedFile]) {
         let observations = self.scan.observed_calls.entry(range).or_default();
         for target in files.iter().filter_map(|file| file.target.as_ref()) {
@@ -660,11 +1078,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 url: target.url.clone(),
             };
             observations.imports.entry(file).or_insert_with(|| {
-                target
-                    .exports
-                    .iter()
-                    .map(|(name, _)| name.clone())
-                    .collect()
+                let names = target.exports.iter().map(|(name, _)| name.clone());
+                Rc::new(names.collect())
             });
         }
     }
@@ -818,5 +1233,96 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             return AttachRegion::Unknown;
         }
         self.attach_region(occurrence, Some(PathCoverage::Full))
+    }
+}
+
+/// A helper the scan enters, once the call's arguments have run.
+struct EnteredHelper {
+    call: TextRange,
+    function: KnownFunction,
+    body: AnyRExpression,
+    frame: TextRange,
+    formals: Vec<BoundFormal>,
+}
+
+impl EnteredHelper {
+    fn active_entry(&self) -> ActiveEntry {
+        ActiveEntry {
+            literal: self.function.range(),
+            body: self.body.syntax().text_trimmed_range(),
+        }
+    }
+}
+
+fn body_cost(body: &AnyRExpression) -> u32 {
+    u32::from(body.syntax().text_trimmed_range().len())
+}
+
+/// The function literal at `range` in the tree that holds `call`.
+fn function_definition(call: &RCall, range: TextRange) -> Option<RFunctionDefinition> {
+    let root = call.syntax().ancestors().last()?;
+    if !root.text_range_with_trivia().contains_range(range) {
+        return None;
+    }
+    root.covering_element(range)
+        .ancestors()
+        .filter_map(RFunctionDefinition::cast)
+        .find(|function| function.syntax().text_trimmed_range() == range)
+}
+
+/// Each formal of `definition` with the site of its parameter and the
+/// actual `call` supplies for it, in the formals' order. `None` unless
+/// the parameter list is complete, has no default and no `...`, and the
+/// call supplies one value for each formal and nothing else.
+fn supplied_formals(
+    definition: &RFunctionDefinition,
+    call: &RCall,
+) -> Option<Vec<(String, TextRange, AnyRExpression)>> {
+    let parameters = definition.parameters().ok()?;
+    let (sites, complete) = map_formals(&parameters, |formal, parameter| {
+        let plain = !formal.is_dots() && parameter.default().is_none();
+        plain.then(|| parameter.syntax().text_trimmed_range())
+    });
+    if !complete {
+        return None;
+    }
+    let signature = Signature::from_function(definition);
+    let matched = match_arguments(&signature, call);
+    let all_placed = matched
+        .arguments()
+        .all(|argument| argument.formal.is_some() && argument.value.is_some());
+    if matched.is_rejected() ||
+        matched.forwards_dots() ||
+        matched.missing().next().is_some() ||
+        !all_placed
+    {
+        return None;
+    }
+    signature
+        .formals()
+        .iter()
+        .zip(sites)
+        .enumerate()
+        .map(|(index, (formal, site))| {
+            let value = matched.get_at(index)?;
+            Some((formal.name().to_string(), site?, value.clone()))
+        })
+        .collect()
+}
+
+/// The dependency an import lookup made by an evaluation records, with
+/// the outer call it ran under as its evaluation point.
+pub(super) fn evaluated_dependency(import: CalleeImport, call: TextRange) -> CalleeDependency {
+    CalleeDependency {
+        name: import.name,
+        range: import.call_range,
+        frame_reads: FrameReads::default(),
+        usage: CalleeUsage::Value,
+        site: CalleeSite::ScanOnly {
+            head: import.head,
+            kind: import.kind,
+        },
+        continuation: import.continuation,
+        evaluated_at: Some(call),
     }
 }

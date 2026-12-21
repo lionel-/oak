@@ -17,6 +17,7 @@ use crate::effects::FrameReads;
 use crate::semantic_index::AmbiguityReason;
 use crate::semantic_index::AttachCandidates;
 use crate::semantic_index::AttachOccurrence;
+use crate::semantic_index::CalleeContinuation;
 use crate::semantic_index::CalleeDependency;
 use crate::semantic_index::CalleeKind;
 use crate::semantic_index::CalleeSite;
@@ -144,13 +145,19 @@ impl SiteRecords {
     /// (see [`CalleeDependency::evaluated_at()`]). The walk would link them
     /// to heads indexed by the body's own scan, which may have selected
     /// different callees.
+    ///
+    /// Keep one dependency per call range, usage, continuation and
+    /// evaluation point. Several consumers can read one evaluated value, and
+    /// one evaluation can make a lookup at the same site more than once.
+    /// Only argument lookups need frame reads in the key, and evaluations
+    /// publish none.
     pub(super) fn record_evaluated_dependencies(
         &mut self,
         dependencies: impl IntoIterator<Item = CalleeDependency>,
     ) {
         for dependency in dependencies {
             stdext::soft_assert!(dependency.evaluated_at.is_some());
-            self.dependencies.push(dependency);
+            self.dependencies.push_evaluated(dependency);
         }
     }
 
@@ -184,7 +191,17 @@ struct CalleeDependencies {
     /// most one per continuation. Slots stay listed after linking, so a later
     /// scan of the same call still deduplicates against them.
     value_slots: FxHashMap<TextRange, SmallVec<[usize; 1]>>,
+    /// The keys of the dependencies recorded with an evaluation point (see
+    /// [`SiteRecords::record_evaluated_dependencies()`]).
+    evaluated: FxHashSet<EvaluatedKey>,
 }
+
+type EvaluatedKey = (
+    TextRange,
+    CalleeUsage,
+    CalleeContinuation,
+    Option<TextRange>,
+);
 
 impl CalleeDependencies {
     /// Record a `Value` dependency at a scan-only site, for the walk to link
@@ -238,6 +255,18 @@ impl CalleeDependencies {
     fn push(&mut self, dependency: CalleeDependency) {
         self.entries.push(dependency);
     }
+
+    fn push_evaluated(&mut self, dependency: CalleeDependency) {
+        let key = (
+            dependency.range,
+            dependency.usage,
+            dependency.continuation,
+            dependency.evaluated_at,
+        );
+        if self.evaluated.insert(key) {
+            self.entries.push(dependency);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -279,7 +308,7 @@ mod tests {
             continuation,
             ambiguity: None,
             local_competitor: None,
-            sees_entry_attaches: false,
+            evaluation: None,
         }
     }
 

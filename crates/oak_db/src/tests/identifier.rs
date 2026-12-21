@@ -14,6 +14,7 @@ use crate::FileRevision;
 use crate::Identifier;
 use crate::MemberKind;
 use crate::Name;
+use crate::NameSpelling;
 use crate::NamespaceVisibility;
 
 fn make_file(db: &mut TestDb, contents: &str) -> File {
@@ -297,6 +298,45 @@ fn test_classify_nested_dollar_by_cursor_position() {
         },
         other => panic!("expected Member for `baz`, got {other:?}"),
     }
+}
+
+// --- name_spelling_at ---
+
+#[test]
+fn test_name_spelling_at_refuses_only_the_function_of_a_replacement_target() {
+    // Braces mark the token passed to `name_spelling_at()`.
+    let rows = [
+        ("{p}(x) <- v", Some(NameSpelling::ReplacementCall)),
+        ("{p}(x) = v", Some(NameSpelling::ReplacementCall)),
+        ("{p}(x) <<- v", Some(NameSpelling::ReplacementCall)),
+        ("v -> {p}(x)", Some(NameSpelling::ReplacementCall)),
+        ("v ->> {p}(x)", Some(NameSpelling::ReplacementCall)),
+        ("{\"p\"}(x) <- v", Some(NameSpelling::ReplacementCall)),
+        ("x <- {p}(x)", Some(NameSpelling::Identifier)),
+        ("{p}(x) -> x", Some(NameSpelling::Identifier)),
+        ("x[{p}(i)] <- v", Some(NameSpelling::Identifier)),
+        ("{\"p\"}(x)", Some(NameSpelling::Identifier)),
+        ("{x} <- p(x)", Some(NameSpelling::Identifier)),
+        ("p(x) -> {x}", Some(NameSpelling::Identifier)),
+        ("{x}[p(i)] <- v", Some(NameSpelling::Identifier)),
+        ("p({x}) <- v", Some(NameSpelling::Identifier)),
+        ("v -> p({x})", Some(NameSpelling::Identifier)),
+        ("{\"p\"} <- v", Some(NameSpelling::Quoted('"'))),
+    ];
+    let mut db = TestDb::new();
+    let actual: Vec<_> = rows
+        .iter()
+        .map(|&(marked, _)| {
+            let start = marked.find('{').unwrap();
+            let end = marked.find('}').unwrap() - 1;
+            let source = marked.replacen('{', "", 1).replacen('}', "", 1);
+            let file = make_file(&mut db, &source);
+            let spelling = file.name_spelling_at(&db, text_range(start as u32, end as u32));
+            (marked, spelling)
+        })
+        .collect();
+    let expected: Vec<_> = rows.to_vec();
+    assert_eq!(actual, expected);
 }
 
 // --- uses_of ---

@@ -36,6 +36,7 @@ use super::SemanticCallKind;
 use super::TestDb;
 use crate::tests::finding_kind;
 use crate::DbInputs;
+use crate::File;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Warning<'a> {
@@ -714,13 +715,6 @@ fn test_conditional_attach_parity() {
             &[Branch("mask"), Unknown("mask"), Full("mask"), Full("shiny")],
         )
         .followed_by(later),
-        row(
-            "reactive",
-            &format!("g <- function() {{ {repeat} }}; g()"),
-            [bound_y; 3],
-            &[Branch("mask"), Unknown("mask"), Full("mask"), Full("shiny")],
-        )
-        .followed_by("; outer(); library(mask); library(shiny)"),
         row(
             "reactive",
             &format!("if (k) {{ library(rlang); g <- function() {{ {producer} }} }}"),
@@ -1501,6 +1495,139 @@ fn test_conditional_attach_parity() {
     }
 }
 
+/// Unlike the cases in `test_conditional_attach_parity()`, these programs
+/// differ in whether `outer()` runs `g()`. Only the single wrapper does.
+/// At file scope Oak finds no binding for `outer`, and in the nested
+/// program `outer()` only defines `inner()`.
+#[test]
+fn test_a_wrapper_call_records_the_attaches_of_the_helper_it_runs() {
+    let repeat = "if (m) library(mask); y <- 'a.R'; reactive({ y <- 'b.R' }); base::source(y)";
+    let body = format!("g <- function() {{ {repeat} }}; g()");
+    let after = "; outer(); library(mask); library(shiny)";
+    let programs = [
+        format!("{body}{after}"),
+        format!("outer <- function() {{ {body} }}{after}"),
+        format!("outer <- function() {{ inner <- function() {{ {body} }} }}{after}"),
+    ];
+    // The branch in `g()` has no corresponding range at the call site,
+    // so the replayed attach has unknown coverage. All three programs
+    // record it at `g()`, but only the single wrapper also records it
+    // at `outer()`.
+    let attaches = |outer: bool| {
+        let mut attaches = vec![
+            "Branch(mask) at library(mask) #0",
+            "Unknown(mask) at g() #0",
+        ];
+        if outer {
+            attaches.push("Unknown(mask) at outer() #0");
+        }
+        attaches.extend([
+            "Full(mask) at library(mask) #1",
+            "Full(shiny) at library(shiny) #0",
+        ]);
+        attaches.into_iter().map(str::to_string).collect()
+    };
+    let reads = |outer| {
+        [
+            ("m", Unbound),
+            ("library", Unbound),
+            ("mask", Unbound),
+            ("reactive", Unbound),
+            ("y", Bound),
+            ("g", Bound),
+            ("outer", outer),
+            ("library", Unbound),
+            ("mask", Unbound),
+            ("library", Unbound),
+            ("shiny", Unbound),
+        ]
+        .into_iter()
+        .map(|(name, binding)| (name.to_string(), binding))
+        .collect()
+    };
+    let expected = [(false, Unbound), (true, Bound), (false, Bound)].map(|(runs_g, outer)| {
+        WrapperObservation {
+            attaches: attaches(runs_g),
+            reads: reads(outer),
+            warnings: Vec::new(),
+            paths: Vec::new(),
+        }
+    });
+    let actual = programs
+        .each_ref()
+        .map(|code| wrapper_observation(code, None));
+    assert_eq!(actual, expected);
+
+    // As in `test_conditional_attach_parity()`, a loader that binds only
+    // unrelated names changes no answer of the file-scope program.
+    let loader = "oak_before_source <- 1; source('main.R'); oak_after_source <- 2";
+    let [top, ..] = &expected;
+    assert_eq!(&wrapper_observation(&programs[0], Some(loader)), top);
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct WrapperObservation {
+    attaches: Vec<String>,
+    reads: Vec<(String, Boundness)>,
+    warnings: Vec<String>,
+    paths: Vec<String>,
+}
+
+fn wrapper_observation(code: &str, loader: Option<&str>) -> WrapperObservation {
+    let (db, file) = parity_workspace(TestDb::new(), code, loader, "reactive", false);
+    let index = file.semantic_index(&db);
+    let attaches = index
+        .semantic_calls()
+        .iter()
+        .filter_map(|call| {
+            let SemanticCallKind::Attach { package, region } = call.kind() else {
+                return None;
+            };
+            let region = match region {
+                AttachRegion::Unconditional => "Full",
+                AttachRegion::Conditional { .. } => "Branch",
+                AttachRegion::Unknown => "Unknown",
+            };
+            let Witness(text, occurrence) = witness(code, call.range());
+            Some(format!("{region}({package}) at {text} #{occurrence}"))
+        })
+        .collect();
+    let mut reads = Vec::new();
+    for scope in index.scope_ids() {
+        for (site, read) in index.uses(scope).iter() {
+            let name = index.symbols(scope).symbol(read.symbol()).name();
+            let binding = if index.use_is_bound(scope, site) {
+                Bound
+            } else if index
+                .reaching_bindings(scope, site)
+                .any(|(_, bindings)| bindings.definition_count() > 0)
+            {
+                Possible
+            } else {
+                Unbound
+            };
+            reads.push((read.range().start(), name.to_string(), binding));
+        }
+    }
+    reads.sort_by_key(|(start, ..)| *start);
+    WrapperObservation {
+        attaches,
+        reads: reads
+            .into_iter()
+            .map(|(_, name, binding)| (name, binding))
+            .collect(),
+        warnings: index
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| format!("{diagnostic:?}"))
+            .collect(),
+        paths: source_paths(&db, file)
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+    }
+}
+
 struct Case<'a> {
     exports: &'a str,
     same_evalq: bool,
@@ -1592,47 +1719,7 @@ impl<'a> Case<'a> {
         let mut file_reads = None;
         for (code, expected, loader) in programs {
             let context = (code, loader);
-            let setup = |mut db: TestDb| {
-                if same_evalq {
-                    // The package exports evalq with base's treatment of expr.
-                    let stubs = db.stub_files();
-                    let mut files = stubs.files(&db).clone();
-                    let Some((_, base)) = files.iter().find(|(name, _)| name == "base") else {
-                        panic!("Missing base stub")
-                    };
-                    files.push(("same".into(), *base));
-                    stubs.set_files(&mut db).to(files);
-                }
-                install_library(&mut db, &[
-                    ("mask", &format!("export({exports})"), None, ""),
-                    ("same", "export(evalq)", None, ""),
-                    ("other", "export(c, reactive)", None, ""),
-                    ("rlang", "export(current_env, on_load)", None, ""),
-                    ("shiny", "export(reactive)", None, ""),
-                    ("magrittr", "export('%<>%')", None, ""),
-                    ("front", "export(reactive)", None, "shiny"),
-                    ("relay", "", None, "shiny, other"),
-                    ("pattern", "exportPattern('^reactive$')", None, ""),
-                ]);
-                let mut scripts = vec![
-                    ("main.R", code.as_str()),
-                    ("a.R", "helper <- 'b.R'"),
-                    ("b.R", "v <- 1"),
-                    ("attach.R", "library(other)"),
-                    ("rlang.R", "library(rlang)"),
-                    ("shiny.R", "library(shiny)"),
-                    ("mask.R", "library(mask)"),
-                    ("set.R", "p <- 'b.R'"),
-                ];
-                let loader_index = scripts.len();
-                if let Some(loader) = loader {
-                    scripts.push(("loader.R", loader));
-                }
-                let (_, files) = setup_workspace(&mut db, &scripts);
-                let file = files[0];
-                assert_eq!(file.sourced_by(&db), &files[loader_index..]);
-                (db, file)
-            };
+            let setup = |db: TestDb| parity_workspace(db, code, loader, exports, same_evalq);
             let (db, file) = setup(TestDb::new());
             let index = file.semantic_index(&db);
             let mut uses = Vec::new();
@@ -1789,6 +1876,56 @@ impl<'a> Case<'a> {
             assert_eq!((&self.body, *lazy), (&self.body, permitted));
         }
     }
+}
+
+/// The workspace each parity program runs in, with `code` as `main.R` and,
+/// if given, a `loader.R` that sources it.
+fn parity_workspace(
+    mut db: TestDb,
+    code: &str,
+    loader: Option<&str>,
+    exports: &str,
+    same_evalq: bool,
+) -> (TestDb, File) {
+    if same_evalq {
+        // The package exports `evalq()` with base's treatment of `expr`.
+        let stubs = db.stub_files();
+        let mut files = stubs.files(&db).clone();
+        let Some((_, base)) = files.iter().find(|(name, _)| name == "base") else {
+            panic!("Missing base stub")
+        };
+        files.push(("same".into(), *base));
+        stubs.set_files(&mut db).to(files);
+    }
+    install_library(&mut db, &[
+        ("mask", &format!("export({exports})"), None, ""),
+        ("same", "export(evalq)", None, ""),
+        ("other", "export(c, reactive)", None, ""),
+        ("rlang", "export(current_env, on_load)", None, ""),
+        ("shiny", "export(reactive)", None, ""),
+        ("magrittr", "export('%<>%')", None, ""),
+        ("front", "export(reactive)", None, "shiny"),
+        ("relay", "", None, "shiny, other"),
+        ("pattern", "exportPattern('^reactive$')", None, ""),
+    ]);
+    let mut scripts = vec![
+        ("main.R", code),
+        ("a.R", "helper <- 'b.R'"),
+        ("b.R", "v <- 1"),
+        ("attach.R", "library(other)"),
+        ("rlang.R", "library(rlang)"),
+        ("shiny.R", "library(shiny)"),
+        ("mask.R", "library(mask)"),
+        ("set.R", "p <- 'b.R'"),
+    ];
+    let loader_index = scripts.len();
+    if let Some(loader) = loader {
+        scripts.push(("loader.R", loader));
+    }
+    let (_, files) = setup_workspace(&mut db, &scripts);
+    let file = files[0];
+    assert_eq!(file.sourced_by(&db), &files[loader_index..]);
+    (db, file)
 }
 
 fn witness(code: &str, range: TextRange) -> Witness<'_> {

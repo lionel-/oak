@@ -152,6 +152,10 @@ pub struct SemanticIndex {
     // body that owns it, sorted by definition.
     body_global_imports: Box<[(DefinitionId, ScopeId)]>,
 
+    // Sorted by call head for binary search in `observed_skip()`.
+    // Storing skips separately keeps `Use` at 16 bytes.
+    observed_skips: Box<[((ScopeId, UseId), ScopeId)]>,
+
     // See `SemanticIndex::static_reads()`.
     #[cfg(feature = "testing")]
     static_reads: Vec<(TextRange, Value)>,
@@ -233,6 +237,7 @@ impl SemanticIndex {
             source_operations,
             also_captured: Box::default(),
             body_global_imports: Box::default(),
+            observed_skips: Box::default(),
             #[cfg(feature = "testing")]
             static_reads: Vec::new(),
             #[cfg(feature = "testing")]
@@ -254,6 +259,33 @@ impl SemanticIndex {
         imports.sort_unstable();
         self.body_global_imports = imports.into();
         self
+    }
+
+    pub(crate) fn with_observed_skips(
+        mut self,
+        mut skips: Vec<((ScopeId, UseId), ScopeId)>,
+    ) -> Self {
+        skips.sort_unstable();
+        self.observed_skips = skips.into();
+        self
+    }
+
+    /// The outermost scope where the scan skipped a non-function at this
+    /// call head, or `None` if the index records no skip for this use.
+    /// Lookup continues past that scope and all intervening scopes.
+    ///
+    /// In `h <- function(p) p(); h(1)`, `p()` skips the parameter and
+    /// looks for an outer function. Another call to `h()` can pass a
+    /// function, so the parameter remains a candidate for `p()`.
+    pub fn observed_skip(&self, scope: ScopeId, use_id: UseId) -> Option<ScopeId> {
+        if self.observed_skips.is_empty() {
+            return None;
+        }
+        let position = self
+            .observed_skips
+            .binary_search_by_key(&(scope, use_id), |(head, _)| *head)
+            .ok()?;
+        Some(self.observed_skips[position].1)
     }
 
     /// For a file-scope definition, return the function body whose global

@@ -231,6 +231,38 @@ const FILES: &[(&str, &str)] = &[
     ),
     ("w/leaf_d.R", "if (k) d <- 1 else d <- 2\n"),
     ("w/mid_c.R", "local(source(\"leaf_d.R\"))\nc <- d\n"),
+    (
+        "w/mid_skip.R",
+        "p <- function() \"inner.R\"\nsource(\"leaf.R\")\nk <- \"a.R\"\ng <- function() \"x.R\"\nh <- function(g) g()\nq <- h(p)\n",
+    ),
+    (
+        "w/mid_skip_effect.R",
+        "p <- function() source(\"inner.R\")\nsource(\"leaf.R\")\nk <- \"a.R\"\ng <- function() source(\"x.R\")\nh <- function(g) g()\nh(p)\n",
+    ),
+    (
+        "w/mid_return.R",
+        "return <- function(x) x\nsource(\"leaf_return.R\")\nk <- \"a.R\"\nf <- function() {\n  return(\"x.R\")\n  \"inner.R\"\n}\nq <- f()\n",
+    ),
+    (
+        "w/mid_return_formal.R",
+        "return <- function(x) x\nsource(\"leaf_return.R\")\nk <- \"a.R\"\nf <- function(return) {\n  return(\"x.R\")\n  \"inner.R\"\n}\nq <- f(1)\n",
+    ),
+    (
+        "w/mid_return_local.R",
+        "return <- function(x) x\nsource(\"leaf_return.R\")\nk <- \"a.R\"\nf <- function() {\n  return <- 1\n  return(\"x.R\")\n  \"inner.R\"\n}\nq <- f()\n",
+    ),
+    (
+        "w/mid_return_base.R",
+        "return <- function(x) x\nsource(\"leaf_return.R\")\nk <- \"a.R\"\nf <- function() {\n  base::return(\"x.R\")\n  \"inner.R\"\n}\nq <- f()\n",
+    ),
+    (
+        "w/mid_return_own_formal.R",
+        "k <- \"a.R\"\nf <- function(return) {\n  return(\"x.R\")\n  \"inner.R\"\n}\nq <- f(1)\n",
+    ),
+    (
+        "w/mid_return_own_local.R",
+        "k <- \"a.R\"\nf <- function() {\n  return <- 1\n  return(\"x.R\")\n  \"inner.R\"\n}\nq <- f()\n",
+    ),
 ];
 
 /// Register `main.R` with `main` beside [`FILES`] and return it.
@@ -1356,6 +1388,29 @@ fn test_a_return_reached_by_a_frame_dependent_skip_keeps_unrelated_constants() {
             &["x.R", "a.R"],
             &["x.R", "a.R"],
         ),
+        // A qualified call, a formal or a local scalar in the body of the
+        // helper `f()`, whose result `q` takes, without the script's frame.
+        (
+            "mid_return_base.R",
+            Some(path_constant("x.R", false)),
+            Some(path_constant("a.R", false)),
+            &["x.R", "a.R"],
+            &["x.R", "a.R"],
+        ),
+        (
+            "mid_return_own_formal.R",
+            Some(path_constant("x.R", false)),
+            Some(path_constant("a.R", false)),
+            &["x.R", "a.R"],
+            &["x.R", "a.R"],
+        ),
+        (
+            "mid_return_own_local.R",
+            Some(path_constant("x.R", false)),
+            Some(path_constant("a.R", false)),
+            &["x.R", "a.R"],
+            &["x.R", "a.R"],
+        ),
     ];
     let mut mismatches = Vec::new();
     for (mid, q, k, global, private) in rows {
@@ -1384,7 +1439,15 @@ fn test_a_return_reached_by_a_frame_dependent_skip_keeps_unrelated_constants() {
     }
     assert_eq!(mismatches, Vec::new());
 
-    let frame_rows = ["mid_return_block.R"];
+    // The same choice in the body of the helper `f()`, whose result `q`
+    // takes: `"x.R"` globally, `"inner.R"` privately. Skipping a formal or
+    // a local scalar first still reaches the script's frame.
+    let frame_rows = [
+        "mid_return_block.R",
+        "mid_return.R",
+        "mid_return_formal.R",
+        "mid_return_local.R",
+    ];
     let mut frame_mismatches = Vec::new();
     for mid in frame_rows {
         let actual = (
@@ -1414,7 +1477,12 @@ fn test_a_return_reached_by_a_frame_dependent_skip_keeps_unrelated_constants() {
 #[test]
 #[ignore = "known gap (D63): a private importer gets the global frame's `q` after a frame-dependent `return()` skip"]
 fn test_a_private_importer_after_a_frame_dependent_return_skip() {
-    let mids = ["mid_return_block.R"];
+    let mids = [
+        "mid_return_block.R",
+        "mid_return.R",
+        "mid_return_formal.R",
+        "mid_return_local.R",
+    ];
     let mut mismatches = Vec::new();
     for mid in mids {
         let actual = sourced_paths(&format!(
@@ -1454,6 +1522,74 @@ fn test_private_importer_withholds_a_callee_kind_requiring_a_global_frame() {
         sourced_paths("local({ source(\"mid_c.R\", local = TRUE); source(c(\"a.R\")) })"),
         ["mid_c.R"]
     );
+}
+
+// When `mid_skip.R` runs globally, `source("leaf.R")` makes `p` a string,
+// so the bare call `g()` in `h()` skips the formal bound to it and calls
+// the outer `g()`, giving `"x.R"`. In a private frame `p` stays the
+// function, and `h(p)` gives `"inner.R"`. The skip writes nothing, so the
+// unrelated `k` stays exact for every importer. A private importer of `q`
+// is a known gap (see `test_a_private_importer_after_skipping_a_formal()`).
+#[test]
+fn test_skipping_a_formal_keeps_unrelated_constants() {
+    assert_eq!(
+        export_constant("w/mid_skip.R", "k"),
+        Some(path_constant("a.R", false))
+    );
+    assert_eq!(
+        sourced_paths("source(\"mid_skip.R\"); source(q); source(k)"),
+        ["mid_skip.R", "x.R", "a.R"]
+    );
+    assert_eq!(
+        sourced_paths("local({ source(\"mid_skip.R\", local = TRUE); source(k) })"),
+        ["mid_skip.R", "a.R"]
+    );
+}
+
+// Known gap (D63): R sources `inner.R` from `source(q)`. The skip relies
+// only on the script's frame being global, which Oak doesn't carry to the
+// result. Oak exports `q = "x.R"` without the global frame requirement,
+// and the private importer sources `x.R`.
+#[test]
+#[ignore = "known gap (D63): a private importer gets the global frame's `q` after skipping a formal"]
+fn test_a_private_importer_after_skipping_a_formal() {
+    assert_eq!(
+        sourced_paths("local({ source(\"mid_skip.R\", local = TRUE); source(q) })"),
+        ["mid_skip.R", "inner.R"]
+    );
+}
+
+// As above, but the helper's effect escapes its frame: globally `h(p)`
+// sources `x.R`, privately `inner.R`. The skip doesn't decide `k`, so `k`
+// stays exact and both importers source `a.R` from `source(k)`. The
+// private frame's writes are a known gap (see
+// `test_a_frame_dependent_escaping_effect_reports_the_private_writes()`).
+#[test]
+fn test_skipping_a_formal_with_an_escaping_effect_keeps_unrelated_constants() {
+    assert_eq!(
+        export_constant("w/mid_skip_effect.R", "k"),
+        Some(path_constant("a.R", false))
+    );
+    assert_eq!(sourced_paths("source(\"mid_skip_effect.R\"); source(k)"), [
+        "mid_skip_effect.R",
+        "a.R"
+    ]);
+    assert_eq!(
+        sourced_paths("local({ source(\"mid_skip_effect.R\", local = TRUE); source(k) })"),
+        ["mid_skip_effect.R", "a.R"]
+    );
+}
+
+// Known gap (D63): in a private frame `h(p)` sources `inner.R`, which
+// writes the global `inner`. Oak follows the global frame's `g()`, so the
+// report of `mid_skip_effect.R` lists only `p` and `x` and marks its
+// global writes complete. A report that names `inner` or marks the writes
+// incomplete would be sound.
+#[test]
+#[ignore = "known gap (D63): the report misses the global writes of a frame-dependent escaping effect"]
+fn test_a_frame_dependent_escaping_effect_reports_the_private_writes() {
+    let (names, incomplete) = global_writes("w/mid_skip_effect.R");
+    assert!(incomplete || names.contains(&String::from("inner")));
 }
 
 // Both versions export `q = "leaf.R"`. Replacing `q <- p` with a literal

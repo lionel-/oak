@@ -84,6 +84,38 @@ impl WriteFlow {
     }
 }
 
+/// The index of the next write in one helper evaluation, counting both
+/// imports and deferred writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WritePosition(usize);
+
+/// Scan only the writes since `start` so each nested call avoids rescanning
+/// earlier writes. See [`HelperWrites::imports_reaching()`].
+fn imports_reaching<'a>(
+    writes: &'a [HelperWrite],
+    targets: &'a IndexVec<TargetId, Url>,
+    names: &'a [String],
+    flow: &'a WriteFlow,
+    start: WritePosition,
+) -> impl Iterator<Item = (&'a Url, &'a str)> {
+    let suffix = writes.get(start.0..).unwrap_or_default();
+    suffix
+        .iter()
+        .zip(start.0..)
+        .filter_map(move |(write, index)| {
+            let HelperWriteOrigin::Import(target) = write.origin else {
+                return None;
+            };
+            // Each write's index is its ID, and `Bindings` keeps IDs sorted.
+            let id = HelperWriteId::new(index);
+            flow.get(write.symbol)?
+                .definitions
+                .binary_search(&id)
+                .ok()?;
+            Some((&targets[target], names[write.symbol.index()].as_str()))
+        })
+}
+
 /// An opaque handle to a ranked `source()` of the evaluation, pairing it
 /// with the operation the walk ranks at the call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,6 +249,22 @@ impl HelperWrites {
         !self.loops.is_empty()
     }
 
+    /// The position after the writes recorded so far.
+    pub(crate) fn position(&self) -> WritePosition {
+        WritePosition(self.writes.len())
+    }
+
+    /// Yield `(file, name)` in scan order for each import recorded since
+    /// `start` that can still supply its name in `flow`. Two such imports
+    /// of the same name from the same file yield the same pair twice.
+    pub(crate) fn imports_reaching<'a>(
+        &'a self,
+        flow: &'a WriteFlow,
+        start: WritePosition,
+    ) -> impl Iterator<Item = (&'a Url, &'a str)> {
+        imports_reaching(&self.writes, &self.targets, &self.names, flow, start)
+    }
+
     /// Start recording a global `source()` call. For a ranked call, save
     /// the bindings that reach it before any of its files add their writes.
     pub(crate) fn start_source<'a>(
@@ -342,6 +390,13 @@ enum WriteBinding {
 }
 
 impl WriteOrigins {
+    /// Yield `(file, name)` in scan order for each import that reaches the
+    /// helper's exit, including imports made by nested calls.
+    pub(crate) fn exit_imports(&self) -> impl Iterator<Item = (&Url, &str)> {
+        let start = WritePosition(0);
+        imports_reaching(&self.writes, &self.targets, &self.names, &self.exit, start)
+    }
+
     /// Every import gets a definition because both the file scope and a
     /// body's global view own their bindings. Only imports can replace
     /// earlier writes, so [`Self::project()`] always has a definition for
@@ -588,6 +643,7 @@ mod tests {
     use super::HelperWrites;
     use super::WriteFlow;
     use super::WriteOrigins;
+    use super::WritePosition;
     use super::WriteRank;
     use crate::semantic_index::DefinitionId;
     use crate::semantic_index::PathCoverage;
@@ -639,6 +695,14 @@ mod tests {
 
         fn deferred(&mut self, name: &str) -> HelperWriteId {
             self.writes.record_deferred(&mut self.flow, name)
+        }
+
+        /// Imports since `start` that reach the current point, as `file:name`.
+        fn imports_since(&self, start: WritePosition) -> Vec<String> {
+            self.writes
+                .imports_reaching(&self.flow, start)
+                .map(|(file, name)| format!("{}:{name}", file.path().trim_start_matches('/')))
+                .collect()
         }
 
         fn finish(self) -> (WriteOrigins, Vec<WriteRank>) {
@@ -807,6 +871,73 @@ mod tests {
         let (mut origins, ranks) = evaluation.finish();
         origins.bind_deferred(unmatched, None);
         assert_eq!(answers(&origins, &ranks), [[[ENTRY]], [[ENTRY]]]);
+    }
+
+    /// `a.R`'s `g` still reaches the end, but it was written before `start`.
+    #[test]
+    fn test_imports_reaching_sees_only_the_writes_after_the_start() {
+        let mut evaluation = Evaluation::new();
+        let beginning = evaluation.writes.position();
+        evaluation.source("a.R", &[("f", FULL), ("g", FULL)]);
+        let start = evaluation.writes.position();
+        assert_eq!(evaluation.imports_since(start), Vec::<String>::new());
+
+        evaluation.source("b.R", &[("f", FULL), ("h", FULL)]);
+        assert_eq!(evaluation.imports_since(start), ["b.R:f", "b.R:h"]);
+        assert_eq!(evaluation.imports_since(beginning), [
+            "a.R:g", "b.R:f", "b.R:h"
+        ]);
+    }
+
+    #[test]
+    fn test_imports_reaching_leaves_out_a_replaced_write() {
+        let mut evaluation = Evaluation::new();
+        evaluation.source("a.R", &[("f", FULL)]);
+        let start = evaluation.writes.position();
+        evaluation.source("b.R", &[("f", FULL), ("g", FULL)]);
+        evaluation.source("c.R", &[("f", FULL)]);
+        assert_eq!(evaluation.imports_since(start), ["b.R:g", "c.R:f"]);
+    }
+
+    /// `b.R` always replaces `f` from `a.R`. Coverage for `c.R` is unknown,
+    /// so `b.R` may still supply `f`.
+    #[test]
+    fn test_imports_reaching_keeps_a_write_that_may_be_replaced() {
+        let mut evaluation = Evaluation::new();
+        evaluation.source("a.R", &[("f", FULL)]);
+        let start = evaluation.writes.position();
+        evaluation.source("b.R", &[("f", FULL)]);
+        evaluation.source("c.R", &[("f", None)]);
+        assert_eq!(evaluation.imports_since(start), ["b.R:f", "c.R:f"]);
+    }
+
+    /// Both `<<-` assignments reach the end and have write IDs, but neither
+    /// imports a name from a file.
+    #[test]
+    fn test_imports_reaching_never_reports_a_deferred_write() {
+        let mut evaluation = Evaluation::new();
+        evaluation.source("a.R", &[("f", FULL)]);
+        let start = evaluation.writes.position();
+        evaluation.deferred("g");
+        evaluation.source("b.R", &[("f", FULL)]);
+        evaluation.deferred("f");
+        assert_eq!(evaluation.imports_since(start), ["b.R:f"]);
+    }
+
+    /// Both loads of `a.R` may supply `g`, but only the second one comes
+    /// after `start`. Only `b.R` can supply `f` at the end.
+    #[test]
+    fn test_imports_reaching_tells_two_loads_of_a_file_apart() {
+        let mut evaluation = Evaluation::new();
+        let beginning = evaluation.writes.position();
+        evaluation.source("a.R", &[("f", FULL), ("g", None)]);
+        let start = evaluation.writes.position();
+        evaluation.source("a.R", &[("f", FULL), ("g", None)]);
+        evaluation.source("b.R", &[("f", FULL)]);
+        assert_eq!(evaluation.imports_since(start), ["a.R:g", "b.R:f"]);
+        assert_eq!(evaluation.imports_since(beginning), [
+            "a.R:g", "a.R:g", "b.R:f"
+        ]);
     }
 
     #[test]

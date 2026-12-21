@@ -102,6 +102,10 @@ pub(crate) struct Step<'db, P = PackageResolution<'db>> {
     /// A package whose position is possible. The report records its
     /// uncertainty separately from other layers that may not be in front.
     pub(crate) possible_attach: bool,
+    /// The scan looked past this scope at this call head. The walk keeps
+    /// the next frame reachable without discarding candidates from
+    /// [`Visit::callee_step()`]. Another execution may bind a function here.
+    pub(crate) observed_skip: bool,
     /// Where the step's writes come from and as of when they describe the
     /// value at the use. A reader of values matches on it, and
     /// [`Self::candidates()`] projects it to definitions.
@@ -670,6 +674,9 @@ impl<'a, 'db> LookupWalk<'a, 'db> {
     /// the first step. Only a non-function keeps the next frame reachable
     /// past a definite write. Return that answer for the own top level
     /// separately: sourcing paths do not share its loader siblings.
+    ///
+    /// An observed skip keeps the next frame reachable, but a definite
+    /// write still hides earlier writes in the same frame.
     fn walk_frame<P: StepPackage<'db>, V: Visit<'db, P>>(
         &self,
         frame: &mut Frame<V::State>,
@@ -690,7 +697,9 @@ impl<'a, 'db> LookupWalk<'a, 'db> {
                     false
                 },
                 UseKind::Function => {
-                    let (skipped, finish) = visit.callee_step(step, &mut frame.state);
+                    let observed = step.observed_skip;
+                    let (classified, finish) = visit.callee_step(step, &mut frame.state);
+                    let skipped = classified || observed;
                     frame.coverage = frame.coverage.advance(definite, skipped);
                     finish(frame.coverage);
                     skipped
@@ -703,6 +712,19 @@ impl<'a, 'db> LookupWalk<'a, 'db> {
             }
         }
         own
+    }
+
+    /// Only function lookups record a skip. The scan records the outermost
+    /// scope it skipped, so lookup must also pass every intervening scope.
+    ///
+    /// Scope IDs are comparable here because both scopes lie on the call
+    /// head's lexical chain in the same file. Parents get smaller IDs than
+    /// their children, so `scope >= skipped` includes the recorded scope
+    /// and all intervening scopes.
+    fn is_observed_skip(&self, scope: ScopeId) -> bool {
+        self.lookup
+            .observed_skip()
+            .is_some_and(|skipped| scope >= skipped)
     }
 
     /// A position's step. `path()` handles attach gaps directly.
@@ -724,7 +746,10 @@ impl<'a, 'db> LookupWalk<'a, 'db> {
             scope,
             bindings,
         };
-        self.new_step(segment, source, true, writes(binds, bound))
+        Step {
+            observed_skip: self.is_observed_skip(scope),
+            ..self.new_step(segment, source, true, writes(binds, bound))
+        }
     }
 
     /// Apply layer certainty once, after classifying the binding.
@@ -743,6 +768,7 @@ impl<'a, 'db> LookupWalk<'a, 'db> {
             coverage,
             certain,
             possible_attach: false,
+            observed_skip: false,
             source,
             shared: None,
             #[cfg(feature = "testing")]
@@ -774,6 +800,7 @@ impl<'a, 'db> LookupWalk<'a, 'db> {
                     coverage: supplier.binds(db).then_some(Coverage::Possible),
                     certain: false,
                     possible_attach: true,
+                    observed_skip: false,
                     source: StepSource::Package(P::opaque(|| {
                         supplier.package(db).attached_binding(db, name, true)
                     })),

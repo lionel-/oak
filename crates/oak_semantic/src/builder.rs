@@ -60,7 +60,6 @@ use biome_rowan::WalkEvent;
 pub(crate) use callee::resolve_qualified_effects;
 use effects::writer_argument;
 use effects::writes_names;
-use effects::EffectSelection;
 use invocation::ActiveInvocation;
 use invocation::CallObservations;
 use invocation::HELPER_ALLOWANCE;
@@ -83,8 +82,9 @@ use scan::DeferredBody;
 use scan::FileAttach;
 use scan::FileExit;
 use scan::FlowState;
+pub(crate) use scan::KnownFunction;
 use scan::OpenScope;
-use scan::ScanOrder;
+pub(crate) use scan::WrittenScope;
 use smallvec::SmallVec;
 
 use crate::declaration::Declaration;
@@ -216,7 +216,7 @@ struct SemanticIndexBuilder<R: ImportsResolver> {
 /// eager callee after the call.
 struct ScanState {
     cursor: control::Cursor<scan::ScanPredecessor>,
-    frames: scan::Frames,
+    frames: scan::FrameIds,
     bound_anywhere: IndexVec<ScopeId, BindingSites>,
     // For each function body of a script, the names its global `source()`
     // calls may import into the global frame, with their binding sites. The
@@ -225,16 +225,7 @@ struct ScanState {
     // `lazy_shadow_in_arena()`). Absent for most bodies.
     body_globals: FxHashMap<ScopeId, scan::BindingSites>,
     bound_so_far: FlowState,
-    order: ScanOrder,
-    // While visiting a promise, a named write can outlive a later assignment.
-    write_timing: EvalTiming,
-    // A `source()` in the value of `delayedAssign()` may run later or
-    // never, so its imports can't rule out earlier bindings. Ordinary
-    // arguments affect `write_timing` too, but don't set this flag because
-    // Oak treats unannotated callees as strict.
-    in_delayed_value: bool,
-    // Calls within an eager actual inherit its selection restrictions.
-    enclosing_selection: EffectSelection,
+    visit: scan::Visit,
     // Possible writes in each active region, innermost last. For hooks and
     // blocks that may share the caller's frame, `leave_shared_frame()`
     // invalidates any caller values the region may have overwritten.
@@ -333,9 +324,38 @@ struct ScanState {
     // before the walk reaches its definition, so the body's own scan can
     // use observations from calls written after the definition.
     observed_calls: FxHashMap<TextRange, CallObservations>,
-    // Per-call limit on the trimmed body size in bytes. Tests can raise
+    // The outermost scope skipped at each bare call head, keyed by the
+    // head's range. Keep this outside `SiteRecords` because helper evaluation
+    // discards its scratch records before the walk indexes the body.
+    skipped_heads: FxHashMap<TextRange, WrittenScope>,
+    // Byte limit for the outer helper's trimmed body plus all trimmed
+    // bodies entered in its arguments or body. Tests can raise
     // `HELPER_ALLOWANCE` to exercise replay on larger bodies.
     helper_allowance: u32,
+    // Values returned to the innermost helper. A nested return target
+    // sets them aside until the helper's target is active again.
+    returned_values: Option<scan::ReturnedValues>,
+    // One set of possible writes per suspended caller, outermost first.
+    // A write to an unidentified environment may reach any of them, so
+    // each caller applies it on resuming (see `resume_caller()`).
+    suspended_writes: Vec<NameSet>,
+    // Bytes left for the outer call, from planning until its body ends.
+    // Helpers in its arguments and body share the allowance, but only those
+    // in the body share its invocation record. In `h(h(x))`, the outer body
+    // isn't active yet, so the inner call isn't recursive. The walk replays
+    // the inner call's record at its own call site.
+    helper_bytes: Option<u32>,
+    // Count refusals during evaluations and while planned entries scan
+    // their arguments. Each call saves the count at planning time. An
+    // increase before the body ends means the scan may have missed effects,
+    // so the result is unknown. The count never rolls back, but a call
+    // planned after a refusal can still have an exact result.
+    helper_refusals: u32,
+    // When lookup skips a non-function to reach a helper,
+    // `consume_entry_skip()` checks whether this count changed while the
+    // body ran. A change means the choice of helper may affect bindings
+    // outside its frame. One effect can count more than once.
+    escaping_effects: u32,
 }
 
 /// State written by the walk pass: the per-scope arenas and the flat outputs
@@ -374,6 +394,8 @@ struct WalkState {
     // The file scope's definitions that only a `GlobalView` holds, each
     // with the body whose view holds it.
     body_global_imports: Vec<(DefinitionId, ScopeId)>,
+    // `ScanState::skipped_heads` with ranges resolved to scope and use IDs.
+    observed_skips: Vec<((ScopeId, UseId), ScopeId)>,
 }
 
 impl<R: ImportsResolver> SemanticIndexBuilder<R> {
@@ -416,10 +438,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 bound_anywhere,
                 body_globals: FxHashMap::default(),
                 bound_so_far: FlowState::default(),
-                order: ScanOrder::AtSite,
-                write_timing: EvalTiming::Eager,
-                in_delayed_value: false,
-                enclosing_selection: EffectSelection::Settled,
+                visit: scan::Visit::unit(),
                 write_summaries: Vec::new(),
                 super_targets: NameSet::default(),
                 global_writes: NameSet::default(),
@@ -443,7 +462,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 deferred_bodies: Vec::new(),
                 invocation: None,
                 observed_calls: FxHashMap::default(),
+                skipped_heads: FxHashMap::default(),
                 helper_allowance: HELPER_ALLOWANCE,
+                returned_values: None,
+                suspended_writes: Vec::new(),
+                helper_bytes: None,
+                helper_refusals: 0,
+                escaping_effects: 0,
             },
             walk: WalkState {
                 in_delayed_value: false,
@@ -465,6 +490,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 global_views: FxHashMap::default(),
                 global_projections: GlobalProjections::default(),
                 body_global_imports: Vec::new(),
+                observed_skips: Vec::new(),
             },
         }
     }
@@ -637,7 +663,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             source_operations,
         )
         .with_also_captured(self.walk.also_captured)
-        .with_body_global_imports(self.walk.body_global_imports);
+        .with_body_global_imports(self.walk.body_global_imports)
+        .with_observed_skips(self.walk.observed_skips);
         #[cfg(feature = "testing")]
         let index = index
             .with_static_reads(records.static_reads)
@@ -845,7 +872,7 @@ fn assignment_root(target: &AnyRExpression) -> Option<String> {
 /// while `local(x)[1] <- v` evaluates it in a child scope.
 ///
 /// Inspect `target` after the scan records its argument effects and before
-/// the walk consumes them in `take_argument_effects()`.
+/// the walk consumes them in `take_call_record()`.
 fn replacement_root(
     target: &AnyRExpression,
     call_records: &FxHashMap<TextRange, CallRecord>,
@@ -1613,6 +1640,46 @@ mod tests {
                 })
                 .count();
             assert_eq!(at_call, if allowance.is_some() { STEPS } else { 0 });
+        }
+    }
+
+    /// The 20-byte allowance fits either `g()` (17 bytes) or `f()` (5 bytes),
+    /// but not both. Only `g()` records an operation. The space in `g( )`
+    /// distinguishes the second call from the first.
+    #[test]
+    fn test_an_outer_call_opens_and_closes_its_own_allowance() {
+        let helpers = "g <- function() { source('a.R') }; f <- function(x) { x }; \
+                       big <- function(x, y) { x; y; 'a longer body' }; ";
+        let cases: [(&str, &[&str]); 6] = [
+            // The body of `big()` alone exceeds the limit, so its arguments
+            // get separate allowances. In `f(g())`, the two calls share one.
+            ("big(g(), g( ))", &["g()", "g( )"]),
+            ("big(f(g()), g( ))", &["g( )"]),
+            // The next outer call gets all 20 bytes, even after a refusal.
+            ("f(1); g()", &["g()"]),
+            ("f(g()); g( )", &["g( )"]),
+            ("big(1, 2); g()", &["g()"]),
+            // The missing argument rules out `f()` before it reserves bytes.
+            ("f(); g()", &["g()"]),
+        ];
+        for (calls, recorded) in cases {
+            let source = format!("{helpers}{calls}");
+            let tree = parse(&source, RParserOptions::default()).tree();
+            let mut builder =
+                SemanticIndexBuilder::new(tree.syntax().text_trimmed_range(), EmptySources);
+            builder.scan.helper_allowance = 20;
+            builder.scan.super_targets = super_targets::collect(&tree, &builder.resolver);
+            builder.scan_file(&tree.statements());
+            let mut ranges: Vec<_> = builder
+                .records
+                .call_records
+                .iter()
+                .filter(|(_, record)| record.invocation.is_some())
+                .map(|(range, _)| *range)
+                .collect();
+            ranges.sort_by_key(|range| range.start());
+            let actual: Vec<_> = ranges.into_iter().map(|range| &source[range]).collect();
+            assert_eq!((calls, actual.as_slice()), (calls, recorded));
         }
     }
 

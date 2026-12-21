@@ -189,17 +189,21 @@ fn test_environment_identities_that_cannot_place_a_block() {
 
 #[test]
 fn test_frame_mutation_and_timing_limits() {
-    // The prepass does not see writes from a block through a captured frame.
-    // R sources `b.R` here.
-    let code = "f <- function() { p <- 'a.R'; e <- environment(); g <- function(x) evalq(p <- 'b.R', e); g(1); source(p) }";
+    // The default for `x` prevents Oak from entering `g()`, so it misses
+    // the write through `e` and keeps `"a.R"`. R sources `b.R`.
+    let code = "f <- function() { p <- 'a.R'; e <- environment(); g <- function(x = 1) evalq(p <- 'b.R', e); g(); source(p) }";
     assert_eq!(sourced_paths(code), ["a.R"]);
     assert_eq!(nse_scopes(&index_with_base(code)), [UNIDENTIFIED_EAGER]);
-    // At `g()` the scan sees the write through the captured frame, so the
-    // earlier path is no longer exact. R sources `b.R`.
-    let code = "f <- function() { p <- 'a.R'; e <- environment(); g <- function() evalq(p <- 'b.R', e); g(); source(p) }";
-    assert!(sourced_paths(code).is_empty());
-    assert!(index_with_base(code).has_dynamic_source());
-    assert_eq!(nse_scopes(&index_with_base(code)), [UNIDENTIFIED_EAGER]);
+    // Without a default, Oak enters `g()` and sees a possible write to
+    // `p` through `e`, so it can't resolve `source(p)`. R sources `b.R`.
+    for code in [
+        "f <- function() { p <- 'a.R'; e <- environment(); g <- function() evalq(p <- 'b.R', e); g(); source(p) }",
+        "f <- function() { p <- 'a.R'; e <- environment(); g <- function(x) evalq(p <- 'b.R', e); g(1); source(p) }",
+    ] {
+        assert!(sourced_paths(code).is_empty());
+        assert!(index_with_base(code).has_dynamic_source());
+        assert_eq!(nse_scopes(&index_with_base(code)), [UNIDENTIFIED_EAGER]);
+    }
     // A replacement loses the root's identity but not its aliases'.
     let index = index_with_base(
         "f <- function() { e <- environment(); a <- e; a$e <- globalenv(); evalq(x <- 1, e) }",
@@ -1416,11 +1420,11 @@ fn test_inherits_after_a_sibling_write() {
 #[test]
 fn test_call_head_before_a_sibling_write() {
     // R calls base::c for both heads, gets c("a", "b") and assigns a = 1
-    // with a warning. Known gap: the fold probes the inner c after the
-    // second argument's write and reports a shadow that cannot reach it.
+    // with a warning. The fold reads the inner c from its visit, before
+    // the second argument's write, so no shadow can reach it.
     let code = "p <- c(c('a'), { if (k) c <- identity; 'b' }); assign(p, 1)";
     let index = index_with_base(code);
-    assert_eq!(shadow_sites(&index), [(7..13, 24..25)]);
+    assert_eq!(shadow_sites(&index), []);
 }
 
 #[test]
@@ -1844,6 +1848,30 @@ fn test_import_dependent_environment_withholds_sourced_constants() {
             false
         ))
     );
+}
+
+/// `h(c(1))` skips the parameter `g` to reach the helper `g()`. A file that
+/// sources this one could define `c()` so that the parameter is a function,
+/// and the helper wouldn't run. Oak therefore withholds exported values if
+/// the helper may have effects outside its frame. A global `source()` counts
+/// as such an effect in a package file as in a script. Withholding `q`
+/// follows from that rule: `empty.R` itself doesn't change `q`.
+#[test]
+fn test_a_global_source_after_a_skip_withholds_exported_values() {
+    let q_is_exported = |load: &str, resolver: TestImportsResolver| {
+        let code =
+            format!("q <- 'a.R'; g <- function() {{ {load}; 1 }}; h <- function(g) g(); h(c(1))");
+        let index = build_with(&code, resolver.with_source("empty.R", &[]));
+        index.export_values().contains_key("q")
+    };
+    let package = TestImportsResolver::with_base;
+    let script = || package().with_global_file_frame();
+    for resolver in [package(), script()] {
+        assert!(!q_is_exported("source('empty.R')", resolver));
+    }
+    for resolver in [package(), script()] {
+        assert!(q_is_exported("source('empty.R', local = TRUE)", resolver));
+    }
 }
 
 #[test]

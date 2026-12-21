@@ -36,9 +36,11 @@ use crate::Scope;
 ///
 /// A definite binding stops lookup within its frame. At a callee use, a
 /// non-function member can take lookup to the next frame. Typed readers classify
-/// the members. Untyped readers stop at any definite binding. An attached
-/// dataset replaces any same-named export and binds a value use but not a
-/// callee.
+/// the members. Untyped readers normally stop at a definite binding. Both
+/// continue past the outermost scope the scan skipped at this call head
+/// and all intervening scopes (see [`SemanticIndex::observed_skip()`]).
+/// An attached dataset replaces any same-named export and binds a value
+/// use but not a callee.
 ///
 /// Package coverage is independent of the reader. A declaration binds
 /// its name at a missing base position ([`LookupLayer::MissingBase`]) or
@@ -55,6 +57,7 @@ pub struct UseLookup<'db> {
     use_id: UseId,
     kind: UseKind,
     name: Name<'db>,
+    observed_skip: Option<ScopeId>,
     #[cfg(feature = "testing")]
     pub(crate) trace: crate::lookup_walk::WalkTrace,
     top_level: OnceCell<Option<&'db Bindings>>,
@@ -83,6 +86,10 @@ impl Scope<'_> {
     /// writes and search path. Even a lazy body can rebind a local or
     /// attach a package between calls. Eager enclosing snapshots can
     /// differ as well, including behind a definite non-function.
+    ///
+    /// Even identical snapshots don't imply identical skips. In
+    /// `h <- function(p) { p(); return(0); p() }; h(1)`, only the first
+    /// `p()` runs and skips the parameter.
     pub fn same_lookup(self, db: &dyn Db, left: UseId, right: UseId) -> bool {
         count_work!(SnapshotComparison);
         let index = self.file(db).semantic_index(db);
@@ -91,6 +98,7 @@ impl Scope<'_> {
         let second = &index.uses(scope)[right];
         first.symbol() == second.symbol() &&
             first.kind() == second.kind() &&
+            index.observed_skip(scope, left) == index.observed_skip(scope, right) &&
             index
                 .binding_snapshots(scope, left)
                 .eq(index.binding_snapshots(scope, right)) &&
@@ -113,6 +121,7 @@ impl File {
             use_id,
             kind: site.kind(),
             name,
+            observed_skip: index.observed_skip(scope, use_id),
             top_level: OnceCell::new(),
             #[cfg(feature = "testing")]
             trace: Default::default(),
@@ -142,6 +151,12 @@ impl<'db> UseLookup<'db> {
 
     pub(crate) fn kind(&self) -> UseKind {
         self.kind
+    }
+
+    /// Only [`LookupWalk`](crate::lookup_walk::LookupWalk) applies the
+    /// skip from [`SemanticIndex::observed_skip()`].
+    pub(crate) fn observed_skip(&self) -> Option<ScopeId> {
+        self.observed_skip
     }
 
     /// Non-file scopes, innermost first. The snapshot chain skips ancestors

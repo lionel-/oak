@@ -706,6 +706,17 @@ impl<'s> MatchedArguments<'s> {
     /// The expression bound to `formal` and how it matched.
     pub(crate) fn get_with_kind(&self, formal: &str) -> Option<(&AnyRExpression, MatchKind)> {
         let index = self.signature.position(formal)?;
+        self.get_at_with_kind(index)
+    }
+
+    /// The expression bound to the formal at `index` in the signature. A
+    /// caller walking the formals in order uses it instead of `get()`, which
+    /// searches the signature for each name.
+    pub(crate) fn get_at(&self, index: usize) -> Option<&AnyRExpression> {
+        self.get_at_with_kind(index).map(|(value, _)| value)
+    }
+
+    fn get_at_with_kind(&self, index: usize) -> Option<(&AnyRExpression, MatchKind)> {
         let argument = self.matches.formal_argument(index)?;
         let ArgumentMatch::Formal { kind, .. } = self.matches.arguments[argument] else {
             return None;

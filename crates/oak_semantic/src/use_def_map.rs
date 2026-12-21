@@ -25,6 +25,7 @@ pub(crate) use helper_writes::HelperWrites;
 pub(crate) use helper_writes::RecordedExports;
 pub(crate) use helper_writes::WriteFlow;
 pub(crate) use helper_writes::WriteOrigins;
+pub(crate) use helper_writes::WritePosition;
 pub(crate) use helper_writes::WriteRank;
 
 // Use-def tracking answers: "at this use of `x`, which specific definitions

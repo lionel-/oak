@@ -229,6 +229,54 @@ fn test_rename_across_scripts_sourced_by_a_helper() {
     }
 }
 
+/// `load()` takes a file or directory path from its caller. In the last
+/// row, `init()` passes its arguments to `load()`, so renaming `clean_data()`
+/// must also update the call inside `init()`.
+#[test]
+fn test_rename_across_scripts_sourced_by_a_helper_with_an_argument() {
+    let rows: &[&[Source]] = &[
+        &[
+            (
+                "main.R",
+                "load <- function(path) source(path)\nload(\"clean.R\")\nload(\"pipeline.R\")\nanswer <- <|clean_data|>(1L) + pipeline(2L)\n",
+            ),
+            CLEAN,
+            PIPELINE,
+            INDEPENDENT,
+        ],
+        &[
+            (
+                "main.R",
+                "load <- function(dir) sourceDir(dir)\nload(\"R\")\nanswer <- <|clean_data|>(1L) + pipeline(2L)\n",
+            ),
+            R_CLEAN,
+            R_PIPELINE,
+            INDEPENDENT,
+        ],
+        &[
+            (
+                "main.R",
+                "load <- function(path) source(path)\ninit <- function() {\n  load(\"clean.R\")\n  load(\"pipeline.R\")\n}\ninit()\nanswer <- <|clean_data|>(1L) + pipeline(2L)\n",
+            ),
+            CLEAN,
+            PIPELINE,
+            INDEPENDENT,
+        ],
+        &[
+            (
+                "main.R",
+                "load <- function(path) source(path)\ninit <- function(first, second) {\n  load(first)\n  load(second)\n  <|clean_data|>(0L)\n}\ninit(\"clean.R\", \"pipeline.R\")\nanswer <- <|clean_data|>(1L) + pipeline(2L)\n",
+            ),
+            CLEAN,
+            PIPELINE,
+            INDEPENDENT,
+        ],
+    ];
+    for sources in rows {
+        check_scripts("clean_data", sources);
+    }
+}
+
 #[test]
 fn test_rename_in_a_shiny_app_leaves_another_app_alone() {
     check_scripts("clean_data", &[

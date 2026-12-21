@@ -10,6 +10,7 @@ use aether_syntax::RUnaryExpression;
 use biome_rowan::AstNode;
 use biome_rowan::TextRange;
 use oak_core::string::decode_string;
+use oak_core::syntax_ext::strip_parentheses;
 use oak_core::syntax_ext::RIdentifierExt;
 use rustc_hash::FxHashSet;
 
@@ -22,6 +23,7 @@ use crate::effects::CalleeCandidate;
 use crate::effects::CalleeOrigin;
 use crate::effects::CalleeResolution;
 use crate::effects::EffectSite;
+use crate::effects::EvaluatedLookup;
 use crate::effects::ScopeContext;
 use crate::resolver::ExportFact;
 use crate::semantic_index::AmbiguityReason;
@@ -73,9 +75,20 @@ pub struct CalleeImport {
     /// reports it when `ambiguity` is `None`. An `EffectSite::Unconfirmed`
     /// site needs a witness from a loop's back edge.
     pub(crate) local_competitor: Option<EffectSite>,
-    /// See [`CalleeResolution::sees_entry_attaches`].
-    pub(crate) sees_entry_attaches: bool,
+    /// See [`CalleeResolution::evaluation`].
+    pub(crate) evaluation: Option<EvaluatedLookup>,
 }
+
+impl CalleeImport {
+    /// At one written call, distinguish outer call sites and whether the
+    /// lookup can be compared at that site. A single evaluation can see
+    /// both cases if an attach intervenes.
+    fn key(&self) -> LookupKey {
+        (self.call_range, self.continuation, self.evaluation)
+    }
+}
+
+type LookupKey = (TextRange, CalleeContinuation, Option<EvaluatedLookup>);
 
 /// An exactly evaluated value paired with the import lookups that produced it.
 ///
@@ -105,6 +118,12 @@ pub struct Lookups(Option<Arc<LookupSet>>);
 /// so a union costs one hash lookup per record. Repeated `p <- c(p)` makes
 /// each binding carry every earlier call site, so a linear membership scan
 /// would make each assignment quadratic in the number of earlier ones.
+///
+/// The key also holds the evaluation that made the lookup (see
+/// [`CalleeImport::key()`]). In `a <- path(); library(other); b <- path()`
+/// inside a helper, the two lookups in `path()`'s body share a call site,
+/// but only the first can be compared at the outer call. A join of `a` and
+/// `b` must keep both, in either order, so the comparable one survives.
 #[derive(Debug, Clone, Default)]
 struct LookupSet {
     /// A sourcing file may shadow the frame producer. This affects exported
@@ -116,7 +135,7 @@ struct LookupSet {
     /// [`Lookups::is_empty()`] ignores it.
     global_frame: bool,
     imports: Vec<CalleeImport>,
-    calls: FxHashSet<(TextRange, CalleeContinuation)>,
+    calls: FxHashSet<LookupKey>,
 }
 
 impl StaticValue {
@@ -196,6 +215,14 @@ impl StaticValue {
     pub(crate) fn into_lookups(self) -> Lookups {
         self.lookups
     }
+
+    /// The same value, also depending on `lookups`.
+    pub(crate) fn join_lookups(self, lookups: Lookups) -> StaticValue {
+        StaticValue {
+            value: self.value,
+            lookups: self.lookups.join(lookups),
+        }
+    }
 }
 
 impl Lookups {
@@ -242,8 +269,8 @@ impl Lookups {
         }
     }
 
-    /// Keep the first lookup for each call site when combining paths. The
-    /// records of `self` are copied only if shared.
+    /// Keep the first lookup for each [`CalleeImport::key()`] when joining
+    /// paths. Copy the records of `self` only if shared.
     pub(crate) fn join(self, other: Lookups) -> Lookups {
         let (mut set, other) = match (self.0, other.0) {
             (Some(set), Some(other)) => (set, other),
@@ -256,18 +283,18 @@ impl Lookups {
 
 impl LookupSet {
     pub(crate) fn push(&mut self, import: CalleeImport) {
-        if self.calls.insert((import.call_range, import.continuation)) {
+        if self.calls.insert(import.key()) {
             self.imports.push(import);
         }
     }
 
-    /// Add the records of `other` whose call sites are not recorded yet,
-    /// cloning only those.
+    /// Add the records of `other` whose keys are not recorded yet, cloning
+    /// only those.
     fn extend(&mut self, other: &LookupSet) {
         self.imported_frame |= other.imported_frame;
         self.global_frame |= other.global_frame;
         for import in &other.imports {
-            if self.calls.insert((import.call_range, import.continuation)) {
+            if self.calls.insert(import.key()) {
                 self.imports.push(import.clone());
             }
         }
@@ -275,6 +302,21 @@ impl LookupSet {
 
     pub(crate) fn into_imports(self) -> Vec<CalleeImport> {
         self.imports
+    }
+}
+
+/// Import lookups from reading operands and whether they supplied a
+/// destination frame. A [`CallContext`] can set this evidence aside until
+/// the scan knows whether a deferred source has a target.
+#[derive(Default)]
+pub(crate) struct CallEvidence {
+    imports: LookupSet,
+    imported_frame: bool,
+}
+
+impl CallEvidence {
+    pub(crate) fn into_parts(self) -> (Vec<CalleeImport>, bool) {
+        (self.imports.into_imports(), self.imported_frame)
     }
 }
 
@@ -310,6 +352,43 @@ impl<'a> CallContext<'a> {
 
     pub(crate) fn into_lookups(self) -> Lookups {
         Lookups::from_set(self.callee_imports)
+    }
+
+    /// Run `run` apart from the evidence collected so far, and return its
+    /// result with the evidence it collected. The context keeps only its
+    /// earlier evidence, so the caller decides whether to add the returned
+    /// evidence (see [`Self::add_evidence()`]).
+    pub(crate) fn isolated_evidence<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> T,
+    ) -> (T, CallEvidence) {
+        let before = self.take_evidence();
+        let result = run(self);
+        let evidence = self.take_evidence();
+        self.restore_evidence(before);
+        (result, evidence)
+    }
+
+    /// Move out the evidence collected so far, leaving none. Restoring it
+    /// later with [`Self::restore_evidence()`] discards what was collected
+    /// in between.
+    fn take_evidence(&mut self) -> CallEvidence {
+        CallEvidence {
+            imports: std::mem::take(&mut self.callee_imports),
+            imported_frame: std::mem::take(&mut self.used_imported_frame),
+        }
+    }
+
+    fn restore_evidence(&mut self, evidence: CallEvidence) {
+        self.callee_imports = evidence.imports;
+        self.used_imported_frame = evidence.imported_frame;
+    }
+
+    /// Append new lookups in encounter order, keeping the first record
+    /// for each key and any use of an imported frame.
+    pub(crate) fn add_evidence(&mut self, evidence: CallEvidence) {
+        self.callee_imports.extend(&evidence.imports);
+        self.used_imported_frame |= evidence.imported_frame;
     }
 
     /// Whether `name` is bound in the current scope (see
@@ -364,10 +443,7 @@ impl CallContext<'_> {
         call: &RCall,
         resolution: &CalleeResolution,
     ) -> Option<Value> {
-        // An unconfirmed supplier may have a value rule even though we
-        // cannot read it. An ordinary rebinding has no such rule.
         if !resolution.candidates().any(|candidate| match candidate {
-            CalleeCandidate::Unconfirmed => true,
             CalleeCandidate::Named(Some(declaration)) => declaration.has_value(),
             CalleeCandidate::Named(None) | CalleeCandidate::Rebinding => false,
         }) {
@@ -379,6 +455,31 @@ impl CallContext<'_> {
         }
         let declaration = resolution.handler()?;
         CallMatch::new(declaration, call).value(self)
+    }
+
+    /// The value of `value`, an argument of a call whose declared result
+    /// is folded, where the argument ran (see
+    /// [`ScopeContext::visited_operand()`]). Record its lookups even when
+    /// it has no value, and an identifier's read when it has one.
+    pub(crate) fn resolve_operand_value(&mut self, value: &AnyRExpression) -> Option<Value> {
+        let operand = strip_parentheses(value.clone());
+        let Some(read) = self.scope.visited_operand(&operand) else {
+            return self.resolve_static_value(value);
+        };
+        let (value, lookups) = match &read {
+            Ok(value) => (Some(value.value()), value.lookups()),
+            Err(lookups) => (None, &**lookups),
+        };
+        if let Some(set) = &lookups.0 {
+            self.callee_imports.extend(set);
+        }
+        let value = value.filter(|value| within_budget(value)).cloned();
+        #[cfg(feature = "testing")]
+        if let (AnyRExpression::RIdentifier(ident), Some(value)) = (&operand, &value) {
+            self.scope
+                .record_static_read(ident.syntax().text_trimmed_range(), value);
+        }
+        value
     }
 
     fn read_binding(&mut self, name: &str) -> Option<Value> {
@@ -526,7 +627,7 @@ impl CallContext<'_> {
             local_competitor: resolution
                 .local_competitor
                 .filter(|_| resolution.handler().is_some_and(Declaration::has_value)),
-            sees_entry_attaches: resolution.sees_entry_attaches,
+            evaluation: resolution.evaluation,
         });
     }
 }

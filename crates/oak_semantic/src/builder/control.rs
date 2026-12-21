@@ -187,9 +187,14 @@ pub(super) enum Walk {}
 pub(super) trait LoopVisitor<Pass>: Sized {
     type State: Snapshot + Default + Clone;
     type Mark;
+    /// Pass-specific data to set aside while a nested return target is
+    /// active, such as the values returned to the enclosing helper.
+    type TargetMark;
     fn cursor(&mut self) -> &mut Cursor<Self::State>;
     fn snapshot(&self) -> Self::State;
     fn resume(&mut self, state: Self::State, end: TextSize);
+    fn open_return_target(&mut self) -> Self::TargetMark;
+    fn close_return_target(&mut self, outer: Self::TargetMark);
 
     // The sibling arm starts at the same entry, not where the first arm stopped.
     // Only arms with a fallthrough path contribute to the join.
@@ -431,6 +436,18 @@ pub(super) trait LoopVisitor<Pass>: Sized {
         self.visit_return_target(end, false, visit).0
     }
 
+    /// Like [`Self::in_return_target()`], but report whether a return
+    /// reached this target. A return caught by a nested target doesn't
+    /// replace the result of a helper running an exit hook.
+    fn in_observed_return_target<T>(
+        &mut self,
+        end: TextSize,
+        visit: impl FnOnce(&mut Self) -> T,
+    ) -> (T, bool) {
+        let (result, _, returned) = self.visit_return_target(end, false, visit);
+        (result, returned)
+    }
+
     /// An ordinary argument uses the enclosing return target. An evaluated
     /// body joins its returns at `end`, as in [`Self::in_return_target()`].
     ///
@@ -443,28 +460,35 @@ pub(super) trait LoopVisitor<Pass>: Sized {
         end: TextSize,
         visit: impl FnOnce(&mut Self) -> T,
     ) -> (T, Option<Self::State>) {
-        match boundary {
-            ReturnBoundary::Passes => (visit(self), None),
-            ReturnBoundary::Catches => self.visit_return_target(end, false, visit),
-            ReturnBoundary::Disputed => self.visit_return_target(end, true, visit),
-        }
+        let forward = match boundary {
+            ReturnBoundary::Passes => return (visit(self), None),
+            ReturnBoundary::Catches => false,
+            ReturnBoundary::Disputed => true,
+        };
+        let (result, forwarded, _) = self.visit_return_target(end, forward, visit);
+        (result, forwarded)
     }
 
+    /// Report whether any return reached this target even when `forward`
+    /// is false. Only callers that forward returns need a copy of the state.
     fn visit_return_target<T>(
         &mut self,
         end: TextSize,
         forward: bool,
         visit: impl FnOnce(&mut Self) -> T,
-    ) -> (T, Option<Self::State>) {
+    ) -> (T, Option<Self::State>, bool) {
         let outer = std::mem::replace(&mut self.cursor().target, ReturnTarget::Active(None));
         let outer_shortcut = self.cursor().no_transfer.take();
+        let outer_mark = self.open_return_target();
         let result = visit(self);
+        self.close_return_target(outer_mark);
         let mut inner = std::mem::replace(&mut self.cursor().target, outer);
         self.cursor().no_transfer = outer_shortcut;
         let returned = inner.take_returned();
+        let reached = returned.is_some();
         let forwarded = returned.as_ref().filter(|_| forward).cloned();
         self.join_returned(returned, end);
-        (result, forwarded)
+        (result, forwarded, reached)
     }
 
     /// Join the states that returned with the end of the body, as

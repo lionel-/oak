@@ -1049,10 +1049,12 @@ fn test_a_helper_evaluation_keeps_only_its_own_chosen_attaches() {
         ),
         // Attaches forwarded from a sourced file.
         ("f <- function() source('lib.R')", 2),
-        // The nested call isn't entered, so `g()`'s attach is not kept.
+        // `g()` is entered inside `f()`'s evaluation, so `f()` keeps both
+        // its own attach and `g()`'s. The nested entry adds no record of its
+        // own.
         (
             "g <- function() library(b); f <- function() { library(a); g() }",
-            1,
+            2,
         ),
     ];
     let attaches: String = (0..50).map(|i| format!("library(p{i}); ")).collect();

@@ -8,6 +8,7 @@ use oak_package_metadata::namespace::Namespace;
 use oak_semantic::semantic_index::AmbiguityReason;
 use oak_semantic::semantic_index::AttachRegion;
 use oak_semantic::semantic_index::CalleeKind;
+use oak_semantic::semantic_index::CalleeUsage;
 use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::EvalEnv;
 use oak_semantic::semantic_index::EvalTiming;
@@ -2312,8 +2313,6 @@ fn unread_data_keeps_the_first_masked_handler() {
 fn unread_data_keeps_the_first_masked_lookup() {
     // R looks up the first argument when front supplies lapply. If a dataset
     // masks it, R calls base::lapply and looks up the second argument.
-    // Known gap: both calls should suspect source. Oak needs to keep the
-    // selected handler separate from the other possible callees to check both.
     let mut db = TestDb::new();
     add_stub(&mut db, "front", REVERSED_LAPPLY);
     let front = install_library(&mut db, &[("front", "export(lapply)", None, "")])[0];
@@ -2328,7 +2327,7 @@ fn unread_data_keeps_the_first_masked_lookup() {
             .export_writes()
             .has_dynamic_exports()
     });
-    assert_eq!(dynamic, [true, false]);
+    assert_eq!(dynamic, [true, true]);
 }
 
 #[test]
@@ -3635,29 +3634,102 @@ export(assign)"#,
     assert_eq!(index.diagnostics(), []);
 }
 
+/// Oak evaluates the block in the caller's frame for both `base::evalq()`
+/// and an ordinary function. Even when Oak can't tell which one `relay`
+/// supplies, only `x <- 'new'` reaches the final read.
 #[test]
-fn test_relay_preserves_entry_bindings() {
-    let mut db = TestDb::new();
-    install_library(&mut db, &[(
-        "relay",
-        "export(evalq)\nimportFrom(base, evalq)",
-        Some("evalq <- function(expr) NULL"),
-        "",
-    )]);
-    let code = "library(relay); x <- 'old'; evalq({ x <- 'new' }); x";
-    let file = make_script(&mut db, "main.R", code);
-    let count = file
-        .resolve_at(&db, TextSize::from((code.len() - 1) as u32))
-        .len();
-    let shadow = make_script(
-        &mut db,
-        "other.R",
-        "library(relay); evalq({ quote <- identity }); f <- function() quote(y <- 1)",
-    );
-    assert_eq!(
-        (count, shadow.semantic_index(&db).diagnostics().len()),
-        (2, 0)
-    );
+fn test_relay_evaluates_an_ordinary_block() {
+    for (load, call) in [
+        ("library(relay)", "evalq"),
+        ("library(relay)", "relay::evalq"),
+        ("if (k) library(relay)", "evalq"),
+        ("library(relay)", "other"),
+    ] {
+        let mut db = TestDb::new();
+        install_library(&mut db, &[(
+            "relay",
+            "export(evalq, other)\nimportFrom(base, evalq)",
+            Some("evalq <- function(expr) NULL\nother <- function(expr) expr"),
+            "",
+        )]);
+        let code = format!("{load}; x <- 'old'; {call}({{ x <- 'new' }}); x");
+        let file = make_script(&mut db, "main.R", &code);
+        let definitions: Vec<_> = file
+            .resolve_at(&db, TextSize::from((code.len() - 1) as u32))
+            .iter()
+            .filter_map(|definition| definition.name_range(&db))
+            .map(|range| usize::from(range.start()))
+            .collect();
+        let shadow = make_script(
+            &mut db,
+            "other.R",
+            &format!("{load}; {call}({{ quote <- identity }}); f <- function() quote(y <- 1)"),
+        );
+        assert_eq!(
+            (&code, definitions, shadow.semantic_index(&db).diagnostics()),
+            (&code, vec![code.find("x <- 'new'").unwrap()], &[][..])
+        );
+    }
+}
+
+/// `base::evalq()` catches `return('a.R')`, so `path()` continues and
+/// returns `'b.R'`. In an ordinary argument, `return()` can exit `path()`
+/// instead. If `relay` may supply either function, Oak can't resolve the path.
+#[test]
+fn test_relayed_return_boundary() {
+    for (load, call, paths) in [
+        ("1", "evalq", &["b.R"][..]),
+        ("library(relay)", "evalq", &[]),
+        ("library(relay)", "relay::evalq", &[]),
+        ("if (k) library(relay)", "evalq", &[]),
+        ("library(relay)", "other", &[]),
+    ] {
+        let mut db = TestDb::new();
+        install_library(&mut db, &[(
+            "relay",
+            "export(evalq, other)\nimportFrom(base, evalq)",
+            None,
+            "",
+        )]);
+        let code = format!(
+            "{load}; path <- function() {{ {call}(return('a.R')); 'b.R' }}; source(path())"
+        );
+        let file = make_script(&mut db, "main.R", &code);
+        assert_eq!((&code, source_paths(&db, file)), (&code, paths.to_vec()));
+    }
+}
+
+/// Oak can't resolve the path, but it records a value dependency on `c()`
+/// because `base::c()` has a value rule. This holds even when `local = k`
+/// leaves the target environment unknown. No candidate for `evalq()` has
+/// a value rule.
+#[test]
+fn test_relayed_value_dependency() {
+    for load in ["library(relay)", "if (k) library(relay)"] {
+        for (args, expected) in [
+            ("c('a.R')", vec!["c"]),
+            ("evalq('a.R')", vec![]),
+            ("c('a.R'), local = k", vec!["c"]),
+        ] {
+            let mut db = TestDb::new();
+            install_library(&mut db, &[(
+                "relay",
+                "export(c, evalq)\nimportFrom(base, c, evalq)",
+                None,
+                "",
+            )]);
+            let file = make_script(&mut db, "main.R", &format!("{load}; source({args})"));
+            let index = file.semantic_index(&db);
+            let names: Vec<_> = index
+                .callee_dependencies()
+                .iter()
+                .filter(|dependency| dependency.usage() == CalleeUsage::Value)
+                .map(|dependency| dependency.name())
+                .collect();
+            assert_eq!((load, args, names), (load, args, expected));
+            assert!(index.has_dynamic_source());
+        }
+    }
 }
 
 #[test]
@@ -3732,6 +3804,389 @@ fn a_possible_source_invalidates_only_names_the_file_can_write() {
         assert_eq!(index.export("added").count(), 1);
         assert!(!index.export_is_bound("added"));
         assert_eq!(source_paths(&db, files[2]), ["b.R", "a.R"]);
+    }
+}
+
+/// If `q` names `b.R`, Oak records that file. Its possible write to `p`
+/// makes the later `base::source(p)` dynamic. If the first path is unknown,
+/// Oak leaves `p` alone and reports no ambiguity. Only a conditional attach
+/// leaves `base::source()` selected here, so only then does the unknown
+/// path count as a dynamic source.
+#[test]
+fn a_possible_source_reads_a_bound_helper_result() {
+    for load in POSSIBLE_SOURCE_LOADS {
+        assert_eq!(
+            possible_source_paths(load, "path <- function() 'b.R'; q <- path(); source(q)"),
+            (to_strings(&["b.R"]), true, 0)
+        );
+        assert_eq!(
+            possible_source_paths(load, "path <- function() readLines('x'); source(path())"),
+            (to_strings(&["a.R"]), load.starts_with("if"), 0)
+        );
+    }
+}
+
+const POSSIBLE_SOURCE_LOADS: [&str; 4] = [
+    "library(relay)",
+    "library(front)",
+    "if (k) library(relay)",
+    "if (k) library(front)",
+];
+
+/// Both candidates treat the path as an ordinary argument, so Oak can use
+/// the result of `path()` even when only one candidate sources the file.
+/// A possible write to `p` leaves the later `base::source(p)` unresolved.
+#[test]
+fn a_possible_source_reads_a_call_path_from_its_visit() {
+    let once = &["b.R"][..];
+    let twice = &["b.R", "b.R", "c.R"][..];
+    for load in POSSIBLE_SOURCE_LOADS {
+        for (middle, paths) in [
+            ("source('b.R')", once),
+            ("path <- function() 'b.R'; source(path())", once),
+            ("path <- function() 'b.R'; source((path()))", once),
+            ("path <- function() 'b.R'; source(c(path()))", once),
+            ("path <- function() 'b.R'; q <- path(); source(q)", once),
+            (
+                "path <- function() 'b.R'; w <- function() source(path()); w()",
+                once,
+            ),
+            ("path <- function() 'b.R'; local({ source(path()) })", once),
+            // Oak records `b.R` once when scanning the body of `path()`
+            // and once when evaluating it, not once per candidate.
+            (
+                "path <- function() { source('b.R'); 'c.R' }; source(path())",
+                twice,
+            ),
+        ] {
+            assert_eq!(
+                (load, middle, possible_source_paths(load, middle)),
+                (load, middle, (to_strings(paths), true, 0))
+            );
+        }
+    }
+    for middle in [
+        "path <- function() 'b.R'; relay::source(path())",
+        "path <- function() 'b.R'; w <- function() relay::source(path()); w()",
+    ] {
+        assert_eq!(
+            (middle, possible_source_paths("1", middle)),
+            (middle, (to_strings(once), true, 0))
+        );
+    }
+}
+
+/// Sourcing `b.R` sets `p` to `'z.R'`. If a local function may mask
+/// `base::source()`, Oak still resolves `path()` but can't tell whether
+/// `b.R` changes `p`.
+#[test]
+fn a_call_path_with_a_known_or_a_rebound_source() {
+    let path = "path <- function() 'b.R'; source(path())";
+    assert_eq!(
+        possible_source_paths("1", path),
+        (to_strings(&["b.R", "z.R"]), false, 0)
+    );
+    for load in ["1", "library(relay)"] {
+        let load = format!("{load}; if (k) source <- function(...) NULL");
+        let (paths, dynamic, _) = possible_source_paths(&load, path);
+        assert_eq!((&load, paths, dynamic), (&load, to_strings(&["b.R"]), true));
+    }
+}
+
+/// If the path is unknown, `base::source()` could write any export. Even
+/// with a known path, another candidate could call the writer passed as
+/// `echo`. Both cases make exports dynamic, but neither counts as a dynamic
+/// source because Oak hasn't selected `base::source()`.
+#[test]
+fn a_possible_source_leaves_the_exports_open_if_some_write_is_unknown() {
+    for (args, dynamic) in [
+        ("'b.R'", false),
+        ("path()", false),
+        ("path(), echo = identity", false),
+        ("k", true),
+        ("unknown()", true),
+        ("'b.R', echo = base::source", true),
+        ("path(), echo = base::source", true),
+    ] {
+        let mut db = TestDb::new();
+        install_library(&mut db, &[(
+            "relay",
+            "export(source)\nimportFrom(base, source)",
+            None,
+            "",
+        )]);
+        let code = format!(
+            "library(relay); path <- function() 'b.R'; unknown <- function() k; source({args})"
+        );
+        let (_, files) = setup_workspace(&mut db, &[("main.R", &code), ("b.R", "x <- 1")]);
+        let index = files[0].semantic_index(&db);
+        assert_eq!(
+            (args, index.export_writes().has_dynamic_exports()),
+            (args, dynamic)
+        );
+        assert!(!index.has_dynamic_source());
+    }
+}
+
+/// Return the recorded paths, whether any source is dynamic, and the
+/// diagnostic count for `load; p <- 'a.R'; middle; base::source(p)`.
+/// `relay` re-exports `base::source()`. Oak hasn't read the dataset names
+/// in `front`, so a dataset may hide `front::source()` from a bare call.
+fn possible_source_paths(load: &str, middle: &str) -> (Vec<String>, bool, usize) {
+    let mut db = TestDb::new();
+    let packages = install_library(&mut db, &[
+        (
+            "relay",
+            "export(source)\nimportFrom(base, source)",
+            None,
+            "",
+        ),
+        (
+            "front",
+            "export(source)",
+            Some("source <- function(...) NULL"),
+            "",
+        ),
+    ]);
+    packages[1].set_has_lazy_data_index(&mut db).to(true);
+    let code = format!("{load}; p <- 'a.R'; {middle}; base::source(p)");
+    let (_, files) = setup_workspace(&mut db, &[
+        ("main.R", &code),
+        ("b.R", "p <- 'z.R'; added <- 1"),
+    ]);
+    let main = files[0];
+    let index = main.semantic_index(&db);
+    assert!(!index.export_is_bound("added") || !index.has_dynamic_source());
+    let paths = source_paths(&db, main)
+        .into_iter()
+        .map(String::from)
+        .collect();
+    (paths, index.has_dynamic_source(), index.diagnostics().len())
+}
+
+fn to_strings(paths: &[&str]) -> Vec<String> {
+    paths.iter().copied().map(String::from).collect()
+}
+
+/// `relay` may re-export the donor's `f()` or supply an ordinary function.
+/// `same::f()` agrees with ordinary evaluation on both arguments.
+/// `quoter::f()` quotes only `x`, so `b` is still bound. `strict::f()`
+/// rejects the call, so both writes are uncertain.
+#[test]
+fn test_unidentified_supplier_disputes_one_argument() {
+    let relay = |donor| format!("export(f)\nimportFrom({donor}, f)");
+    for (donor, bindings) in [
+        ("same", [BOUND, BOUND]),
+        ("quoter", [UNBOUND, BOUND]),
+        ("strict", [POSSIBLE, POSSIBLE]),
+    ] {
+        let mut db = TestDb::new();
+        let declaration = match donor {
+            "same" => "f <- function(x, y) declare(oak({ Eval(.(substitute(x)), envir = .(parent.frame())) }))",
+            "quoter" => "f <- function(x, y) declare(oak({ .(substitute(x)) }))",
+            _ => "f <- function(x) declare(oak({ .(substitute(x)) }))",
+        };
+        add_stub(&mut db, donor, declaration);
+        install_library(&mut db, &[
+            (donor, "export(f)", None, ""),
+            ("relay", &relay(donor), None, ""),
+        ]);
+        for call in [
+            format!("library(relay); {CANDIDATE_BODY}"),
+            format!("run <- function() {{ {CANDIDATE_BODY} }}; library(relay); run()"),
+        ] {
+            let actual = CandidateAnswers::read(&mut db, &call, &[]);
+            let expected = CandidateAnswers::new(bindings, &[], None);
+            assert_eq!((donor, &call, actual), (donor, &call, expected));
+        }
+    }
+}
+
+/// Oak hasn't read the dataset names in `front`. A dataset named `f` would
+/// mask the function that quotes `x`, so the call could reach `deep::f()`,
+/// which sources the file named by `x`. The candidates disagree only on `x`,
+/// so Oak can't use the result of `path()` but can count on the write to `b`.
+#[test]
+fn test_unread_data_disputes_an_argument_a_deeper_writer_evaluates() {
+    let path = "path <- function() 'b.R'; f(path(), b <- 1); a <- 'a.R'; source(a); b";
+    for load in [
+        "library(deep); library(front)",
+        "library(deep); if (k) library(front)",
+    ] {
+        for (body, a) in [(CANDIDATE_BODY, POSSIBLE), (path, BOUND)] {
+            for code in [
+                format!("{load}; {body}"),
+                format!("run <- function() {{ {body} }}; {load}; run()"),
+                format!("{load}; run <- function() {{ {body} }}; run()"),
+            ] {
+                let mut db = TestDb::new();
+                add_stub(
+                    &mut db,
+                    "front",
+                    "f <- function(x, y) declare(oak({ .(substitute(x)) }))",
+                );
+                add_stub(
+                    &mut db,
+                    "deep",
+                    "f <- function(x, y) declare(oak({ Source(.(x), envir = .(globalenv())) }))",
+                );
+                let packages = install_library(&mut db, &[
+                    ("deep", "export(f)", None, ""),
+                    ("front", "export(f)", None, ""),
+                ]);
+                packages[1].set_has_lazy_data_index(&mut db).to(true);
+                let actual = CandidateAnswers::read(&mut db, &code, &[("b.R", "")]);
+                assert_eq!((&code, actual.bindings), (&code, [a, BOUND]));
+                assert!(!actual.paths.contains(&"b.R".to_string()));
+            }
+        }
+    }
+}
+
+/// Known gaps. In each of the first three rows, the final read of `p` should
+/// reach both definitions. Oak treats the calls as ordinary function calls
+/// and finds only one definition in each row.
+///
+/// In the first two rows, a dataset in `front` can hide its `quote()` from
+/// a bare call. Then `base::quote()` captures the assignment. In the second
+/// row, `front`'s `eval()` need not run the captured code.
+///
+/// In the third row, `relay` may supply its own `evalq()` or re-export
+/// `base::evalq()`, which catches `return()` and lets `w()` read `p` after
+/// the assignment.
+///
+/// Marking the argument uncertain isn't enough. In the last row, the
+/// conditional attach makes the argument uncertain, so Oak doesn't enter
+/// `set()` and misses its possible write to `p`.
+#[test]
+fn test_a_lookup_that_settles_on_an_ordinary_function_hides_a_capture() {
+    let set = "set <- function() p <<- 'b.R'";
+    for (code, definitions) in [
+        ("library(front); p <- 'a.R'; quote(p <- 'b.R'); p", vec![
+            "p <- 'b.R'",
+        ]),
+        (
+            "library(front); p <- 'a.R'; eval(quote(p <- 'b.R')); p",
+            vec!["p <- 'b.R'"],
+        ),
+        (
+            "library(relay); w <- function() { p <- 'a.R'; \
+                relay::evalq({ p <- 'b.R'; return(NULL) }); p }; w()",
+            vec!["p <- 'a.R'"],
+        ),
+        (
+            &format!("library(front); {set}; p <- 'a.R'; quote(set()); p"),
+            vec!["p <<- 'b.R'", "p <- 'a.R'"],
+        ),
+        (
+            &format!("if (k) library(front); {set}; p <- 'a.R'; quote(set()); p"),
+            vec!["p <- 'a.R'"],
+        ),
+    ] {
+        let mut db = TestDb::new();
+        let packages = install_library(&mut db, &[
+            ("front", "export(eval, quote)", None, ""),
+            ("relay", "export(evalq)\nimportFrom(base, evalq)", None, ""),
+        ]);
+        packages[0].set_has_lazy_data_index(&mut db).to(true);
+        let file = make_script(&mut db, "main.R", code);
+        let read = code.rfind("; p").unwrap() + 2;
+        let mut actual: Vec<_> = file
+            .resolve_at(&db, TextSize::from(read as u32))
+            .iter()
+            .filter_map(|definition| definition.name_range(&db))
+            .map(|range| usize::from(range.start()))
+            .collect();
+        actual.sort_unstable();
+        let expected: Vec<_> = definitions
+            .iter()
+            .filter_map(|definition| code.find(definition))
+            .collect();
+        assert_eq!((code, actual), (code, expected));
+    }
+}
+
+/// Only the second `run()` skips `1L` and reaches `front::f()` or `deep::f()`.
+/// One quotes `x` and the other evaluates it, so `a` may be unbound.
+/// Both evaluate `y`, so `b` is bound.
+#[test]
+fn test_an_observed_package_dispute_joins_arguments() {
+    let source = "Source(.(x), envir = .(globalenv()))";
+    let eval = "Eval(.(substitute(x)), envir = .(parent.frame()))";
+    let quote = ".(substitute(x))";
+    for (front, deep) in [(quote, source), (eval, quote)] {
+        let mut db = TestDb::new();
+        for (name, operation) in [("front", front), ("deep", deep)] {
+            let declaration = format!("f <- function(x, y) declare(oak({{ {operation} }}))");
+            add_stub(&mut db, name, &declaration);
+        }
+        let packages = install_library(&mut db, &[
+            ("deep", "export(f)", None, ""),
+            ("front", "export(f)", None, ""),
+        ]);
+        packages[1].set_has_lazy_data_index(&mut db).to(true);
+        let code = format!(
+            "library(deep); library(front); f <- function(x, y) NULL; \
+                run <- function() {{ {CANDIDATE_BODY} }}; run(); f <- 1L; run()"
+        );
+        let actual = CandidateAnswers::read(&mut db, &code, &[]);
+        assert_eq!((front, actual.bindings), (front, [POSSIBLE, BOUND]));
+        assert!(actual.paths.is_empty());
+    }
+}
+
+/// The body scan and the first `run()` find the local function. Only the
+/// second `run()` skips `1L` and reaches a package function that may look
+/// up `'source'` as a function name.
+#[test]
+fn test_an_observed_package_dispute_keeps_argument_lookups() {
+    for (load, name, args, found) in [
+        ("library(relay)", "lapply", "1, 'source'", true),
+        ("library(front)", "lapply", "'source', 1", true),
+        ("library(front)", "lapply", "1, 'source'", true),
+        ("library(deep); library(front)", "f", "1, 'source'", true),
+        (
+            "library(deep); if (k) library(front)",
+            "f",
+            "1, 'source'",
+            false,
+        ),
+    ] {
+        let mut db = TestDb::new();
+        add_stub(
+            &mut db,
+            "front",
+            &format!("{REVERSED_LAPPLY}\nf <- function(x, y) declare(oak({{ MatchFun(.(y)) }}))"),
+        );
+        add_stub(
+            &mut db,
+            "deep",
+            "f <- function(x, y) declare(oak({ Source(.(x), envir = .(globalenv())) }))",
+        );
+        let packages = install_library(&mut db, &[
+            ("deep", "export(f)", None, ""),
+            ("front", "export(f, lapply)", None, ""),
+            (
+                "relay",
+                "export(lapply)\nimportFrom(base, lapply)",
+                None,
+                "",
+            ),
+        ]);
+        packages[1].set_has_lazy_data_index(&mut db).to(true);
+        let code = format!(
+            "{load}; {name} <- function(x, y) NULL; run <- function() {name}({args}); \
+                run(); {name} <- 1L; run()"
+        );
+        let file = make_script(&mut db, "main.R", &code);
+        let kinds: Vec<_> = file
+            .semantic_index(&db)
+            .uses_of("source")
+            .iter()
+            .map(|(_, _, use_)| use_.kind())
+            .collect();
+        let expected: &[_] = if found { &[UseKind::Function] } else { &[] };
+        assert_eq!((&code, kinds.as_slice()), (&code, expected));
     }
 }
 
@@ -3924,13 +4379,15 @@ fn test_helper_export_path() {
         .iter()
         .map(|dependency| dependency.name())
         .collect::<Vec<_>>();
+    // `make_path()` returns `'a.R'`, so `source(p)` is a resolved source and
+    // depends on the lookup of `source`, as `p <- 'a.R'; source(p)` would.
     assert_eq!(
         (
             files[0].export_values(&db).contains_key("x"),
             names,
             source_paths(&db, files[1])
         ),
-        (true, vec![], vec!["helpers.R", "keep.R"])
+        (true, vec!["source"], vec!["helpers.R", "keep.R"])
     );
 }
 

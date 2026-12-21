@@ -213,6 +213,26 @@ fn test_a_captured_write_is_possible_after_an_evaluation() {
     });
 }
 
+/// Oak treats the arguments to `function(...) 1` as ordinary expressions.
+/// In `h(1)`, lookup skips the scalar and finds `base::quote()`, which
+/// rejects the two arguments. With both calls, Oak treats `p <- 'b.R'` as
+/// a possible write, so both assignments reach the final read of `p`.
+#[test]
+fn test_a_write_is_possible_if_an_evaluation_rejects_the_call() {
+    let body = "h <- function(quote) { p <- 'a.R'; quote(p <- 'b.R', 1); p }";
+    for (calls, count) in [
+        ("h(function(...) 1)", 1),
+        ("h(function(...) 1); h(1)", 2),
+        ("h(1); h(function(...) 1)", 2),
+    ] {
+        let code = format!("{body}; {calls}");
+        assert_eq!(
+            (calls, answer(&code, "p").reads),
+            (calls, vec![(true, count)])
+        );
+    }
+}
+
 #[test]
 fn test_a_captured_attach_is_conditional_after_an_evaluation() {
     let code =
@@ -460,11 +480,7 @@ fn test_evaluations_search_no_attaches_to_explain_a_new_choice() {
 /// reports one ambiguity at the call. Where the written lookup reports the
 /// later `bquote <- identity`, that cause stays. Otherwise the call itself
 /// reports the conflicting treatment. A single treatment reports nothing.
-///
-/// Known gap: evaluating `f()` skips the nested `h()`, so Oak doesn't
-/// observe both choices inside `h()`. With evaluation first, it misses
-/// the conflict. With capture first, the body's own lookup reports the
-/// later `bquote <- identity`.
+/// The same holds when the call sits in a helper `h()` that `f()` calls.
 #[test]
 fn test_a_partial_capture_against_an_evaluation_is_ambiguous_in_either_order() {
     let head = ". <- identity; y <- 1L; z <- 2L; ";
@@ -472,16 +488,12 @@ fn test_a_partial_capture_against_an_evaluation_is_ambiguous_in_either_order() {
     let nested = "{ h <- function() bquote(.(y) + z); h() }";
     let lazy_shadow = |code: &str| ("LazyShadow", "bquote", nth(code, "bquote", 1));
     let mut rows = Vec::new();
-    for (helper, evaluation_first) in [(body, true), (nested, false)] {
+    for helper in [body, nested] {
         let code = format!("{head}f <- function() {helper}; f(); bquote <- identity; f()");
         rows.push((code.clone(), vec![lazy_shadow(&code)]));
         let code =
             format!("{head}bquote <- identity; f <- function() {helper}; f(); bquote <- 1L; f()");
-        let expected = match evaluation_first {
-            true => vec![conflict(&code, body)],
-            false => vec![],
-        };
-        rows.push((code, expected));
+        rows.push((code.clone(), vec![conflict(&code, body)]));
         rows.push((format!("{head}f <- function() {helper}; f()"), vec![]));
         rows.push((
             format!("{head}bquote <- identity; f <- function() {helper}; f()"),
@@ -494,4 +506,24 @@ fn test_a_partial_capture_against_an_evaluation_is_ambiguous_in_either_order() {
         assert_eq!((code.as_str(), &actual), (code.as_str(), expected));
         assert_eq!(index.diagnostics().len(), expected.len());
     }
+}
+
+/// Even when the scan visits `42` in place, lookup for `quote()` skips
+/// the same scalar binding as in a direct call.
+#[test]
+fn test_the_quote_head_of_an_evaluated_expression_records_its_skip() {
+    let skips = |code: &str| {
+        let index = index_with_base(code);
+        index
+            .uses_of("quote")
+            .iter()
+            .filter(|(_, _, use_)| use_.kind() == UseKind::Function)
+            .map(|(scope, site, _)| index.observed_skip(*scope, *site))
+            .collect::<Vec<_>>()
+    };
+    let direct = skips("value <- function() 1; quote <- value(); quote(42)");
+    let evaluated = skips("value <- function() 1; quote <- value(); eval(quote(42))");
+    assert_eq!(direct.len(), 1);
+    assert!(direct[0].is_some());
+    assert_eq!(evaluated, direct);
 }

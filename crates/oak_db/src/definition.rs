@@ -289,7 +289,7 @@ fn name_node(kind: &DefinitionKind, root: &RSyntaxNode) -> Option<RSyntaxNode> {
     Some(node)
 }
 
-fn assignment_target(node: &RBinaryExpression) -> Option<AnyRExpression> {
+pub(crate) fn assignment_target(node: &RBinaryExpression) -> Option<AnyRExpression> {
     if node.is_right_assignment() {
         node.right().ok()
     } else {

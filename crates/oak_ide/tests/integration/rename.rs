@@ -4,6 +4,8 @@
 //! user-visible behavior that the Positron e2e tests rely on.
 
 use aether_path::FilePath;
+use biome_rowan::TextRange;
+use biome_rowan::TextSize;
 use oak_db::DbInputs;
 use oak_db::EnvironmentStatus;
 use oak_db::File;
@@ -574,6 +576,21 @@ fn test_rename_refuses_captured_syntax_in_either_order() {
             ),
             Some(vec!["y <-", "y)"]),
         ),
+        // A formal named `quote` holds a scalar in one call, so the bare
+        // call skips it and base `quote()` captures `y`, and a function in
+        // the other, which evaluates `y`. Two scalars both capture `y`.
+        (
+            format!("y <- 42L\nh <- function(quote) quote(y)\nh(1)\nh(function(x) x)\n{unrelated}"),
+            None,
+        ),
+        (
+            format!("y <- 42L\nh <- function(quote) quote(y)\nh(function(x) x)\nh(1)\n{unrelated}"),
+            None,
+        ),
+        (
+            format!("y <- 42L\nh <- function(quote) quote(y)\nh(1)\nh(2)\n{unrelated}"),
+            Some(vec!["y <-"]),
+        ),
     ];
     for (source, expected) in rows {
         let mut db = OakDatabase::new();
@@ -606,6 +623,32 @@ fn test_rename_refuses_captured_syntax_in_either_order() {
                 range(read, read + 1),
             ])
         );
+    }
+}
+
+/// In `h(1)`, lookup skips the scalar `quote` and can reach `base::quote()`,
+/// which captures `y`. The other call to `h()` evaluates the same `y`, so
+/// Oak refuses to rename it. This holds even when `relay` might supply its
+/// own function instead of re-exporting `base::quote()`.
+#[test]
+fn test_rename_refuses_syntax_a_reexported_function_may_capture() {
+    for calls in ["h(function(x) x)\nh(1)", "h(1)\nh(function(x) x)"] {
+        for load in ["", "library(relay)\n"] {
+            let mut db = OakDatabase::new();
+            install_library_package(&mut db, "relay", &[], "a.R", "");
+            let namespace = Namespace::parse("export(quote)\nimportFrom(base, quote)").unwrap();
+            default_package(&db, "relay")
+                .unwrap()
+                .set_namespace_override(&mut db)
+                .to(Some(namespace));
+            let source = format!("y <- 42L\n{load}h <- function(quote) quote(y)\n{calls}\n");
+            let file = upsert(&mut db, "test.R", &source);
+            for cursor in ["y <-", "y)"] {
+                let at = offset_of(&db, file, cursor);
+                let error = rename(&db, file, at, "z").unwrap_err().to_string();
+                assert!(error.contains("may be captured as code"));
+            }
+        }
     }
 }
 
@@ -1431,4 +1474,626 @@ fn test_rename_package_function_after_a_branch_whose_sibling_returns() {
             (&script, vec![use_site, definition])
         );
     }
+}
+
+/// The scan sees `p()` skip a scalar and call the outer `p()`. Typed
+/// lookup can't rule out a function in the nearer binding, so
+/// go-to-definition finds both bindings.
+///
+/// Renaming either binding or the call must edit all three together.
+/// If the nearer binding is a parameter, rename refuses even when all
+/// calls to `h()` pass positional arguments.
+#[test]
+fn test_rename_links_a_function_reached_by_skipping_a_scalar() {
+    // (program, the binding the scan skips, whether it is a formal)
+    let rows = [
+        (
+            "p <- function() source('a.R')\nvalue <- function() 1\nlocal({\n    p <- value()\n    p()\n})\n",
+            "p <- value",
+            false,
+        ),
+        (
+            "p <- function() source('a.R')\nh <- function(p) p()\nh(1)\n",
+            "p) p()",
+            true,
+        ),
+        (
+            "p <- function() source('a.R')\nh <- function(p) p()\nh(1)\nh(function() 0)\n",
+            "p) p()",
+            true,
+        ),
+        (
+            "p <- function() source('a.R')\nh <- function(p) p()\nh(function() 0)\nh(1)\n",
+            "p) p()",
+            true,
+        ),
+    ];
+    for (source, nearer, formal) in rows {
+        let mut db = OakDatabase::new();
+        let file = upsert(&mut db, "test.R", source);
+        let site = |needle: &str| {
+            let Some(start) = source.find(needle) else {
+                panic!("Missing {needle}");
+            };
+            range(start as u32, start as u32 + 1)
+        };
+        let (outer, nearer, call) = (site("p <- function"), site(nearer), site("p()"));
+
+        let targets = goto_definition(&db, file, call.start());
+        let mut goto: Vec<_> = targets.iter().map(|target| target.focus_range).collect();
+        goto.sort_by_key(|range| range.start());
+        assert_eq!((source, goto), (source, vec![outer, nearer]));
+
+        let expected = (!formal).then(|| vec![outer, nearer, call]);
+        for cursor in [outer, nearer, call] {
+            let actual = rename(&db, file, cursor.start(), "q")
+                .ok()
+                .map(|edits| edit_ranges(&edits));
+            assert_eq!((source, cursor, actual), (source, cursor, expected.clone()));
+        }
+        if formal {
+            let err = rename(&db, file, call.start(), "q").unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Can't rename: the parameter `p` at test.R:2:15 is linked to a definition of `p` in another scope at test.R:1:1, and a call can name the parameter as an argument, which rename doesn't edit."
+            );
+        }
+    }
+}
+
+/// `p(x) <- 42` calls `` `p<-`() ``, not `p()`, so the scan records no skip
+/// linking the local `p` to the outer function. The index treats the head
+/// as a use of the local `p`, so only the local rename reaches it.
+#[test]
+fn test_rename_ignores_the_head_of_a_replacement_target() {
+    let source = "p <- function(x) 2\n`p<-` <- function(x, value) value\nvalue <- function() 1\nlocal({ p <- value(); x <- 1; p(x) <- 42; x })\n";
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "test.R", source);
+    let edits = rename(&db, file, offset(0), "q").unwrap();
+    assert_eq!(edit_ranges(&edits), vec![range(0, 1)]);
+
+    let local = offset_of(&db, file, "p <- value");
+    let err = rename(&db, file, local, "q").unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Can't rename: `p` at test.R:4:31 is the function of a replacement call, which R evaluates by calling `p<-` rather than `p`."
+    );
+}
+
+/// A program, its cursors, and the edited sites or the refusal.
+type RenameRow<'a> = (&'a str, &'a [&'a str], Result<&'a [&'a str], &'a str>);
+
+/// In `p(x) <- 42`, rename refuses to edit `p` but can rename `x`.
+/// In `x[p(1)] <- 42`, `p(1)` is an ordinary call, so both names are editable.
+#[test]
+fn test_rename_refuses_the_function_of_a_replacement_target() {
+    let refused = "Can't rename: `p` at test.R:1:21 is the function of a replacement call, which R evaluates by calling `p<-` rather than `p`.";
+    // Each needle marks the one-letter name at its start.
+    let rows: [RenameRow; 8] = [
+        (
+            "p <- function(x) 2; p(x) <- 42\n",
+            &["p <-", "p(x) <-"],
+            Err(refused),
+        ),
+        (
+            "p <- function(x) 2; x <- p(x)\n",
+            &["p <-", "p(x)"],
+            Ok(&["p <-", "p(x)"]),
+        ),
+        (
+            "p <- function(x) 2; p(x) -> x\n",
+            &["p <-", "p(x)"],
+            Ok(&["p <-", "p(x)"]),
+        ),
+        (
+            "p <- function(x) 2; x <- 1; x[p(1)] <- 42\n",
+            &["p <-", "p(1)"],
+            Ok(&["p <-", "p(1)"]),
+        ),
+        ("x <- p(1); x\n", &["x <-", "x\n"], Ok(&["x <-", "x\n"])),
+        ("p(1) -> x; x\n", &["x;", "x\n"], Ok(&["x;", "x\n"])),
+        (
+            "x <- 1; x[p(1)] <- 42; x\n",
+            &["x <- 1", "x[", "x\n"],
+            Ok(&["x <- 1", "x[", "x\n"]),
+        ),
+        (
+            "x <- 1; p(x) <- 42; x\n",
+            &["x <- 1", "x)", "x\n"],
+            Ok(&["x <- 1", "x)", "x\n"]),
+        ),
+    ];
+    for (source, cursors, expected) in rows {
+        let mut db = OakDatabase::new();
+        let file = upsert(&mut db, "test.R", source);
+        let site = |needle: &str| {
+            let Some(start) = source.find(needle) else {
+                panic!("Missing {needle}");
+            };
+            range(start as u32, start as u32 + 1)
+        };
+        let expected = expected
+            .map(|needles| {
+                needles
+                    .iter()
+                    .map(|&needle| site(needle))
+                    .collect::<Vec<_>>()
+            })
+            .map_err(|message| message.to_string());
+        for &cursor in cursors {
+            let actual = rename(&db, file, site(cursor).start(), "zq")
+                .map(|edits| edit_ranges(&edits))
+                .map_err(|err| err.to_string());
+            assert_eq!((source, cursor, actual), (source, cursor, expected.clone()));
+        }
+    }
+}
+
+/// In `h(p = 0)`, `p()` calls the outer function. In `h(p = function() 2)`,
+/// it calls the argument. Renaming either binding or the call would leave
+/// both `p =` argument names unmatched. The names themselves aren't
+/// renamable either.
+#[test]
+fn test_rename_refuses_a_skipped_formal_named_by_a_call() {
+    let source =
+        "p <- function() source('a.R')\nh <- function(p) p()\nh(p = 0)\nh(p = function() 2)\n";
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "test.R", source);
+    let cursors: Vec<u32> = source
+        .match_indices('p')
+        .map(|(at, _)| at as u32)
+        .filter(|&at| {
+            let bytes = source.as_bytes();
+            let at = at as usize;
+            let is_name_char = |at: usize| bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_';
+            !(at > 0 && is_name_char(at - 1)) && !(at + 1 < bytes.len() && is_name_char(at + 1))
+        })
+        .collect();
+    // The outer `p`, the formal, the call and the two argument names.
+    assert_eq!(cursors.len(), 5);
+    for cursor in cursors {
+        let refused = rename(&db, file, offset(cursor), "q").is_err();
+        assert_eq!((cursor, refused), (cursor, true));
+    }
+}
+
+/// Known gap: the scan doesn't observe that `p()` skips a parameter's
+/// default value, or skips the parameter in an exit handler. R calls the
+/// outer `p` in both programs, so renaming one `p` without the other makes
+/// `p()` fail. Rename should refuse from every cursor.
+#[test]
+fn test_rename_misses_the_outer_function_behind_a_default_or_in_an_exit_handler() {
+    let programs = [
+        (
+            "p <- function() 2\nh <- function(p = 0) p()\nh()\n",
+            "p = 0",
+        ),
+        (
+            "p <- function() 2\nh <- function(p) on.exit(p())\nh(0)\n",
+            "p) on",
+        ),
+    ];
+    for (source, formal) in programs {
+        let mut db = OakDatabase::new();
+        let file = upsert(&mut db, "test.R", source);
+        let formal = offset_of(&db, file, formal);
+        let call = offset_of(&db, file, "p()");
+        let sites = |cursor| edit_ranges(&rename(&db, file, cursor, "q").unwrap());
+        let one = |start| TextRange::at(start, offset(1));
+        assert_eq!((source, sites(offset(0))), (source, vec![one(offset(0))]));
+        for cursor in [formal, call] {
+            assert_eq!(
+                (source, sites(cursor)),
+                (source, vec![one(formal), one(call)])
+            );
+        }
+    }
+}
+
+/// `f(1, 1)` calls `base::ncol()` because the argument `ncol` is a number.
+/// Known gap: if Oak's facts about base lack `ncol()`, it knows of no other
+/// candidate and renames the call with the parameter, so R no longer finds
+/// the function.
+#[test]
+fn test_rename_needs_the_outer_function_to_refuse_a_skipped_parameter() {
+    let source = "f <- function(x, ncol) ncol(x)\nf(1, 1)\n";
+    let answers = ["ncol <- function(x) 1L\n", ""].map(|base| {
+        let mut db = OakDatabase::new();
+        install_library_package(&mut db, "base", &[], "base.R", base);
+        let file = upsert(&mut db, "test.R", source);
+        let formal = offset_of(&db, file, "ncol) ");
+        rename(&db, file, formal, "n")
+            .map(|edits| edit_ranges(&edits))
+            .map_err(|err| err.to_string())
+    });
+    assert_eq!(answers, [
+        Err("Can't rename: symbol is defined in an installed package.".to_string()),
+        Ok(vec![range(17, 21), range(23, 27)]),
+    ]);
+}
+
+/// A program, its cursors, the edits expected from each cursor (`None` for a
+/// refusal) and an optional error message to check at `p()`.
+type ParameterRow<'a> = (
+    &'a str,
+    &'a [&'a str],
+    Option<&'a [&'a str]>,
+    Option<&'a str>,
+);
+
+/// A parameter linked to another scope blocks rename even if every call
+/// to `h()` is positional. In `LOCAL_POSITIONAL`, the scan sees `value()`
+/// return `1`, but typed lookup considers both the local `p` and the
+/// parameter as candidates for `p()`.
+///
+/// In `TYPED`, `c(1)` skips the local `c` and reaches `base::c()`. The type
+/// of `c(1)`, and thus of the local `p`, includes `1`, so lookup for `p()`
+/// continues to the parameter.
+///
+/// `LITERAL` and `NO_SCOPE` pin incomplete edits. Renaming the parameter
+/// leaves `p` in `h(p = ...)` unmatched. Rename should edit the argument
+/// name or refuse.
+#[test]
+fn test_rename_refuses_a_parameter_linked_to_another_scope() {
+    const LOCAL_NAMED: &str = "h <- function(p) {\n  value <- function() 1\n  local({ p <- value(); p() })\n}\nh(p = function() 2L)\n";
+    const LOCAL_POSITIONAL: &str = "h <- function(p) {\n  value <- function() 1\n  local({ p <- value(); p() })\n}\nh(function() 2L)\n";
+    const FUNCTION_NAMED: &str = "h <- function(p) {\n  value <- function() 1\n  g2 <- function() { p <- value(); p() }\n  g2()\n}\nh(p = function() 2L)\n";
+    const FUNCTION_POSITIONAL: &str = "h <- function(p) {\n  value <- function() 1\n  g2 <- function() { p <- value(); p() }\n  g2()\n}\nh(function() 2L)\n";
+    const SKIPPED_PARAMETER: &str =
+        "f <- function() {\n  p <- function() 2L\n  h <- function(p) p()\n  h(1)\n}\nf()\n";
+    const LITERAL: &str = "h <- function(p) local({ p <- 0; p() })\nh(p = function() 2)\n";
+    const CONDITIONAL: &str = "h <- function(p) {\n  value <- function() 1\n  local({ if (k) p <- value(); p() })\n}\nh(p = function() 2L)\n";
+    const MIXED: &str = "h <- function(p) {\n  value <- function() 1\n  local({ p <- if (k) 0 else value(); p() })\n}\nh(p = function() 2L)\n";
+    const NO_SCOPE: &str = "h <- function(p) p()\nh(p = function() 2)\n";
+    const NO_PARAMETER: &str = "f <- function() {\n  p <- function() 2L\n  value <- function() 1\n  local({ p <- value(); p() })\n}\nf()\n";
+    const REPLACEMENT: &str = "h <- function(p) {\n  value <- function() 1\n  attr(p, \"foo\") <- 1\n  local({ p <- value(); p() })\n}\nh(p = function() 2)\n";
+    const TIED_BY_READ: &str = "h <- function(p) {\n  value <- function() 1\n  g <- function() p\n  p <- function() 2\n  local({ p <- value(); p() })\n}\nh(p = function() 2)\n";
+    const TYPED: &str = "flag <- FALSE\nh <- function(p) {\n  value <- function() if (flag) 1 else function(x) function() 3\n  c <- value()\n  local({ p <- c(1); p() })\n}\nh(p = function() 2)\n";
+    const POSITIONAL_ONLY: &str = "h <- function(p) p()\nh(1)\n";
+
+    let reached = "Can't rename: the parameter `p` at test.R:1:15 is linked to a definition of `p` in another scope at test.R:3:11, and a call can name the parameter as an argument, which rename doesn't edit.";
+    let skipped = "Can't rename: the parameter `p` at test.R:3:17 is linked to a definition of `p` in another scope at test.R:2:3, and a call can name the parameter as an argument, which rename doesn't edit.";
+
+    let rows: [ParameterRow; 15] = [
+        (
+            LOCAL_NAMED,
+            &["p) {", "p <- value", "p()"],
+            None,
+            Some(reached),
+        ),
+        (LOCAL_POSITIONAL, &["p) {", "p <- value", "p()"], None, None),
+        (FUNCTION_NAMED, &["p) {", "p <- value", "p()"], None, None),
+        (
+            FUNCTION_POSITIONAL,
+            &["p) {", "p <- value", "p()"],
+            None,
+            None,
+        ),
+        (
+            SKIPPED_PARAMETER,
+            &["p <- function", "p) p()", "p()"],
+            None,
+            Some(skipped),
+        ),
+        (
+            LITERAL,
+            &["p) local", "p()"],
+            Some(&["p) local", "p()"]),
+            None,
+        ),
+        (LITERAL, &["p <- 0"], Some(&["p <- 0"]), None),
+        (CONDITIONAL, &["p) {", "p <- value", "p()"], None, None),
+        (MIXED, &["p) {", "p <- if", "p()"], None, None),
+        (NO_SCOPE, &["p) p()", "p()"], Some(&["p) p()", "p()"]), None),
+        (REPLACEMENT, &["p <- value"], None, None),
+        (TIED_BY_READ, &["p <- value"], None, None),
+        (TYPED, &["p <- c"], None, None),
+        (
+            POSITIONAL_ONLY,
+            &["p) p()", "p()"],
+            Some(&["p) p()", "p()"]),
+            None,
+        ),
+        (
+            NO_PARAMETER,
+            &["p <- function", "p <- value", "p()"],
+            Some(&["p <- function", "p <- value", "p()"]),
+            None,
+        ),
+    ];
+    for (source, cursors, expected, message) in rows {
+        let mut db = OakDatabase::new();
+        let file = upsert(&mut db, "test.R", source);
+        let site = |needle: &str| {
+            let Some(start) = source.find(needle) else {
+                panic!("Missing {needle}");
+            };
+            range(start as u32, start as u32 + 1)
+        };
+        let expected = expected.map(|needles| {
+            needles
+                .iter()
+                .map(|&needle| site(needle))
+                .collect::<Vec<_>>()
+        });
+        for &cursor in cursors {
+            let actual = rename(&db, file, site(cursor).start(), "q")
+                .ok()
+                .map(|edits| edit_ranges(&edits));
+            assert_eq!((source, cursor, actual), (source, cursor, expected.clone()));
+        }
+        if let Some(message) = message {
+            let err = rename(&db, file, site("p()").start(), "q").unwrap_err();
+            assert_eq!((source, err.to_string()), (source, message.to_string()));
+        }
+    }
+}
+
+// Scripts for the tests of skips whose answer depends on the frame of
+// `mid.R`. In each, `leaf.R` replaces a function of `mid.R` with a scalar
+// in the global frame, so a later bare call skips it only when `mid.R`
+// runs globally. `k` is `'c.R'` in every `mid.R`, and `q` depends on the
+// skip only in `RETURN_MID` and `SKIP_MID`.
+//
+// In `RETURN_MID`, `return('a.R')` in `f()` skips `return <- 1` and calls
+// base `return()` globally, so `q` is `'a.R'`. Privately the script's own
+// `return()` survives and `q` is `'b.R'`. `RETURN_SAME_MID` has nothing
+// after the call, so `q` is `'a.R'` in both frames.
+//
+// In `SKIP_MID`, `g()` in `h()` skips the formal bound to the string `p`
+// globally and calls the outer `g()`, so `q` is `'a.R'`. Privately `p`
+// stays the function and `q` is `'b.R'`. In `SKIP_SAME_MID`, both
+// functions give `'a.R'`. In `SKIP_EFFECT_MID`, `h(p)` sources `a.R`
+// globally and `b.R` privately, and `q` is `'a.R'` in both frames.
+const RETURN_LEAF: &str = "return <- 1\n";
+const RETURN_MID: &str =
+    "return <- function(x) x\nsource('leaf.R')\nk <- 'c.R'\nf <- function() {\n  return('a.R')\n  'b.R'\n}\nq <- f()\n";
+const RETURN_SAME_MID: &str =
+    "return <- function(x) x\nsource('leaf.R')\nk <- 'c.R'\nf <- function() return('a.R')\nq <- f()\n";
+const SKIP_LEAF: &str = "p <- 'zz'\n";
+const SKIP_MID: &str = "p <- function() 'b.R'\nsource('leaf.R')\nk <- 'c.R'\ng <- function() 'a.R'\nh <- function(g) g()\nq <- h(p)\n";
+const SKIP_SAME_MID: &str = "p <- function() 'a.R'\nsource('leaf.R')\nk <- 'c.R'\ng <- function() 'a.R'\nh <- function(g) g()\nq <- h(p)\n";
+const SKIP_EFFECT_MID: &str = "p <- function() source('b.R')\nsource('leaf.R')\nk <- 'c.R'\ng <- function() source('a.R')\nh <- function(g) g()\nh(p)\nq <- 'a.R'\n";
+
+const PRIVATE_Q: &str = "local({\n  source('mid.R', local = TRUE)\n  source(q)\n})\ny\n";
+const GLOBAL_Q: &str = "source('mid.R')\nsource(q)\ny\n";
+const PRIVATE_K: &str = "local({\n  source('mid.R', local = TRUE)\n  source(k)\n})\ny\n";
+const GLOBAL_K: &str = "source('mid.R')\nsource(k)\ny\n";
+
+const READS_A: [&str; 5] = [
+    "goto a",
+    "rename read: a,read",
+    "rename a: a,read",
+    "rename b: b",
+    "rename c: c",
+];
+const READS_B: [&str; 5] = [
+    "goto b",
+    "rename read: b,read",
+    "rename a: a",
+    "rename b: b,read",
+    "rename c: c",
+];
+const READS_C: [&str; 5] = [
+    "goto c",
+    "rename read: c,read",
+    "rename a: a",
+    "rename b: b",
+    "rename c: c,read",
+];
+
+/// After a skip whose answer depends on the frame of `mid.R`, a global
+/// importer reads the global frame's `q`, and `k` stays exact for every
+/// importer. R reads `y` from `a.R` for `q` and from `c.R` for `k`. A
+/// global importer of `SKIP_EFFECT_MID` that reads `y` right after it
+/// reads the `y` that `h(p)` sources from `a.R`. A private importer of `q`
+/// is a known gap (see
+/// `test_rename_from_a_private_importer_after_a_frame_dependent_skip()`).
+///
+/// Each row gives the sites goto finds from the read, then the sites a
+/// rename from the read and from the `y` of `a.R`, `b.R` and `c.R` edits.
+#[test]
+fn test_rename_after_a_frame_dependent_skip_from_a_global_importer_or_of_an_unrelated_name() {
+    let rows = [
+        ("return", RETURN_LEAF, RETURN_MID, GLOBAL_Q, READS_A),
+        ("return", RETURN_LEAF, RETURN_MID, GLOBAL_K, READS_C),
+        ("return", RETURN_LEAF, RETURN_MID, PRIVATE_K, READS_C),
+        ("skip", SKIP_LEAF, SKIP_MID, GLOBAL_Q, READS_A),
+        ("skip", SKIP_LEAF, SKIP_MID, GLOBAL_K, READS_C),
+        ("skip", SKIP_LEAF, SKIP_MID, PRIVATE_K, READS_C),
+        (
+            "effect",
+            SKIP_LEAF,
+            SKIP_EFFECT_MID,
+            "source('mid.R')\ny\n",
+            READS_A,
+        ),
+    ];
+    let mut mismatches = Vec::new();
+    for (name, leaf, mid, main, expected) in rows {
+        let actual = read_answers(main, &[("leaf.R", leaf), ("mid.R", mid)]);
+        if actual != expected {
+            mismatches.push((name, main, actual));
+        }
+    }
+    assert_eq!(mismatches, Vec::new());
+}
+
+/// Known gap (D63): a lookup skip that relies only on the frame of `mid.R`
+/// being global doesn't carry that requirement to the result. R sources
+/// `b.R` in a private frame of `RETURN_MID` and `SKIP_MID` from `source(q)`,
+/// and in a private frame of `SKIP_EFFECT_MID` from `h(p)`, then reads `y`
+/// from `b.R`. For `q`, Oak follows the global frame's `a.R`: goto finds
+/// `a.R`, and a rename from the read or from `a.R`'s `y` edits `a.R` and
+/// the read. For `SKIP_EFFECT_MID`, goto finds nothing and a rename from
+/// the read refuses. In every row a rename from `b.R`'s `y` edits that site
+/// alone, and R's read of `y` then fails.
+#[test]
+#[ignore = "known gap (D63): a private importer gets the global frame's answer after a frame-dependent skip"]
+fn test_rename_from_a_private_importer_after_a_frame_dependent_skip() {
+    let rows = [
+        ("return", RETURN_LEAF, RETURN_MID, PRIVATE_Q),
+        ("skip", SKIP_LEAF, SKIP_MID, PRIVATE_Q),
+        (
+            "effect",
+            SKIP_LEAF,
+            SKIP_EFFECT_MID,
+            "local({\n  source('mid.R', local = TRUE)\n})\ny\n",
+        ),
+    ];
+    let mut mismatches = Vec::new();
+    for (name, leaf, mid, main) in rows {
+        let actual = read_answers(main, &[("leaf.R", leaf), ("mid.R", mid)]);
+        if actual != READS_B {
+            mismatches.push((name, actual));
+        }
+    }
+    assert_eq!(mismatches, Vec::new());
+}
+
+/// When both frames of `mid.R` give the same answer, every importer reads
+/// `y` from the file R sources: `a.R` for `q` and `c.R` for `k`. In
+/// `SKIP_EFFECT_MID` the skip decides only which file `h(p)` sources, and
+/// `source(q)` then sources `a.R` in both frames, so `b.R`'s `y` is
+/// overwritten before the read. The global importer of `k` reads `c.R`.
+#[test]
+fn test_rename_after_a_skip_that_both_frames_agree_on() {
+    let mids = [
+        ("return", RETURN_LEAF, RETURN_SAME_MID),
+        ("skip", SKIP_LEAF, SKIP_SAME_MID),
+        ("effect", SKIP_LEAF, SKIP_EFFECT_MID),
+    ];
+    let importers = [
+        (PRIVATE_Q, READS_A),
+        (GLOBAL_Q, READS_A),
+        (PRIVATE_K, READS_C),
+        (GLOBAL_K, READS_C),
+    ];
+    let mut mismatches = Vec::new();
+    for (name, leaf, mid) in mids {
+        for (main, expected) in importers {
+            let actual = read_answers(main, &[("leaf.R", leaf), ("mid.R", mid)]);
+            if actual != expected {
+                mismatches.push((name, main, actual));
+            }
+        }
+    }
+    assert_eq!(mismatches, Vec::new());
+}
+
+/// Goto from the last `y` in `main_text`, then the sites a rename edits
+/// from that read and from the `y` of each of `a.R`, `b.R` and `c.R`, or
+/// `refused`. These files bind `y` to `7L`, `9L` and `5L`. `files` are the
+/// other workspace scripts beside `main.R`.
+fn read_answers(main_text: &str, files: &[(&str, &str)]) -> [String; 5] {
+    let mut db = OakDatabase::new();
+    let main = upsert(&mut db, "main.R", main_text);
+    let mut scripts = vec![main];
+    for (path, text) in files {
+        scripts.push(upsert(&mut db, path, text));
+    }
+    let a = upsert(&mut db, "a.R", "y <- 7L\n");
+    let b = upsert(&mut db, "b.R", "y <- 9L\n");
+    let c = upsert(&mut db, "c.R", "y <- 5L\n");
+    scripts.extend([a, b, c]);
+    place_in_workspace_scripts(&mut db, scripts);
+
+    let read = TextSize::from(main_text.rfind('y').unwrap() as u32);
+    let label = |file: File, offset: TextSize| match (file, usize::from(offset)) {
+        (file, _) if file == a => String::from("a"),
+        (file, _) if file == b => String::from("b"),
+        (file, _) if file == c => String::from("c"),
+        (file, offset) if file == main && offset == usize::from(read) => String::from("read"),
+        (_, offset) => format!("{offset}"),
+    };
+    let rename_from = |file: File, offset: TextSize| match rename(&db, file, offset, "renamed") {
+        Ok(edits) => {
+            let mut sites: Vec<String> = edit_pairs(&edits)
+                .into_iter()
+                .map(|(file, range)| label(file, range.start()))
+                .collect();
+            sites.sort();
+            sites.join(",")
+        },
+        Err(_) => String::from("refused"),
+    };
+    let mut goto: Vec<String> = goto_definition(&db, main, read)
+        .into_iter()
+        .map(|target| label(target.file, target.focus_range.start()))
+        .collect();
+    goto.sort();
+
+    let start = TextSize::from(0);
+    [
+        format!("goto {}", goto.join(",")),
+        format!("rename read: {}", rename_from(main, read)),
+        format!("rename a: {}", rename_from(a, start)),
+        format!("rename b: {}", rename_from(b, start)),
+        format!("rename c: {}", rename_from(c, start)),
+    ]
+}
+
+/// A `main.R` where `write()` runs `write`, then calls its sibling
+/// `read()`, which sources `target`. The script then reads `y`. `run()`
+/// binds `e` to `env`. `DIRECT_WRITE` sets `p` to `'b.R'` in `e`, and
+/// `FORWARDED_WRITE` sources `w.R`, which makes the same write, into the
+/// frame of `write()`. Oak can't identify `e` in either case, so the write
+/// is unplaced.
+fn sibling_read(target: &str, env: &str, write: &str) -> String {
+    format!(
+        "run <- function() {{\n  p <- 'a.R'\n  k <- 'c.R'\n  e <- {env}\n  read <- function() source({target})\n  write <- function() {{\n    {write}\n    read()\n  }}\n  write()\n}}\nrun()\ny\n"
+    )
+}
+
+const DIRECT_WRITE: &str = "evalq(p <- 'b.R', e)";
+const FORWARDED_WRITE: &str = "source('w.R', local = TRUE)";
+
+/// When `e` is a new environment, `p` of `run()` stays `'a.R'`, so R
+/// sources `a.R` and the read of `y` gives `7L`. A read of `k` sources
+/// `c.R` whatever `e` is, and a private write in `write()` leaves the `p`
+/// of `run()` alone. The sibling read when `e` is the frame of `run()` is
+/// a known gap (see
+/// `test_rename_from_a_sibling_read_after_an_unplaced_write_to_its_frame()`).
+///
+/// Each row gives the sites goto finds from the read, then the sites a
+/// rename from the read and from the `y` of `a.R`, `b.R` and `c.R` edits.
+#[test]
+fn test_rename_from_a_sibling_read_after_an_unplaced_write_elsewhere() {
+    let rows = [
+        (sibling_read("p", "new.env()", DIRECT_WRITE), READS_A),
+        (sibling_read("p", "new.env()", FORWARDED_WRITE), READS_A),
+        (sibling_read("k", "environment()", DIRECT_WRITE), READS_C),
+        (sibling_read("k", "environment()", FORWARDED_WRITE), READS_C),
+        (sibling_read("k", "new.env()", DIRECT_WRITE), READS_C),
+        (sibling_read("p", "environment()", "p <- 'b.R'"), READS_A),
+    ];
+    let mut mismatches = Vec::new();
+    for (main, expected) in &rows {
+        let actual = read_answers(main, &[("w.R", "evalq(p <- 'b.R', e)\n")]);
+        if actual != *expected {
+            mismatches.push((main, actual));
+        }
+    }
+    assert_eq!(mismatches, Vec::new());
+}
+
+/// Known gap (D63): `e` is the frame of `run()`, so when `write()` calls
+/// `read()` before returning, R sources `b.R` and the read of `y` gives
+/// `9L`. The unplaced write reaches the levels enclosing `write()` only
+/// when `write()` returns, so Oak still reads `'a.R'` in `read()`: goto
+/// finds `a.R`, a rename from the read or from `a.R`'s `y` edits `a.R` and
+/// the read, and a rename from `b.R`'s `y` edits that site alone. R's read
+/// of `y` then fails.
+#[test]
+#[ignore = "known gap (D63): a sibling read misses an unplaced write to its frame before the writer returns"]
+fn test_rename_from_a_sibling_read_after_an_unplaced_write_to_its_frame() {
+    let mut mismatches = Vec::new();
+    for write in [DIRECT_WRITE, FORWARDED_WRITE] {
+        let main = sibling_read("p", "environment()", write);
+        let actual = read_answers(&main, &[("w.R", "evalq(p <- 'b.R', e)\n")]);
+        if actual != READS_B {
+            mismatches.push((write, actual));
+        }
+    }
+    assert_eq!(mismatches, Vec::new());
 }

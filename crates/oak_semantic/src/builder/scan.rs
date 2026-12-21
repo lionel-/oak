@@ -13,10 +13,13 @@ use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
 use aether_syntax::RForStatement;
 use aether_syntax::RFunctionDefinition;
+use aether_syntax::RIdentifier;
 use aether_syntax::RIfStatement;
 use aether_syntax::RParameters;
 use aether_syntax::RStatementList;
+use aether_syntax::RSyntaxKind;
 use aether_syntax::RSyntaxNode;
+use aether_syntax::RSyntaxToken;
 use biome_rowan::AstNode;
 use biome_rowan::AstNodeList;
 use biome_rowan::AstSeparatedList;
@@ -54,6 +57,7 @@ use super::effects::CallEffects;
 use super::effects::DeferredCall;
 use super::effects::EffectSelection;
 use super::effects::EvaluatedExpr;
+use super::effects::LocalCompetitor;
 use super::for_variable_name;
 use super::frame_writes;
 use super::function_head;
@@ -66,6 +70,7 @@ use super::is_super_assignment;
 use super::replacement_root;
 use super::CallHead;
 use super::SemanticIndexBuilder;
+use crate::declaration::Declaration;
 use crate::effects::ArgumentEffect;
 use crate::effects::ArgumentOrder;
 use crate::effects::AssignBinding;
@@ -74,12 +79,14 @@ use crate::effects::AssignWrite;
 use crate::effects::CallContext;
 use crate::effects::CallEnv;
 use crate::effects::CalleeResolution;
+use crate::effects::DeferredSource;
 use crate::effects::EffectSite;
 use crate::effects::Effects;
 use crate::effects::FrameReads;
 use crate::effects::JoinedUses;
 use crate::effects::Lookups;
 use crate::effects::ResolvedArgumentEffect;
+use crate::effects::ReturnedOperand;
 use crate::effects::ScopeContext;
 use crate::effects::SelectedEnv;
 use crate::effects::SourceEffect;
@@ -133,21 +140,20 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// the walk records them after the scan. `scan_parameter_defaults()` seeds
     /// the formals instead.
     pub(super) fn begin_scan(&mut self) {
-        self.scan.frames.enter();
+        let frame = self.scan.frames.fresh();
         self.scan.cursor = Cursor::default();
         self.scan.cursor.dead = self.walk.cursor.dead;
         let range = self.scopes[self.current_scope].range;
+        let written = WrittenScope::of(self.scopes[self.current_scope].kind, range);
         self.scan.attach_entry = self.scan.attached_so_far.len();
-        self.scan.order = ScanOrder::AtSite;
-        self.scan.write_timing = EvalTiming::Eager;
-        self.scan.in_delayed_value = false;
+        self.scan.visit = Visit::unit();
         self.scan.write_summaries.clear();
 
         // Each lazy body is scanned once, so its entry can be consumed.
         match self.records.body_scans.remove(&range) {
             // The file scope has no entry: nothing is inherited, so start clean.
             None => {
-                self.scan.bound_so_far.clear();
+                self.scan.bound_so_far.clear(frame, written);
                 self.scan.attached_inherited.clear();
                 self.scan.attached_on_entry.clear();
             },
@@ -160,7 +166,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.scan
                     .attached_so_far
                     .inherit_on_entry(possible.as_ref());
-                self.scan.bound_so_far = FlowState::from_seed(seed);
+                self.scan.bound_so_far = FlowState::from_seed(seed, frame, Some(written));
                 self.scan.attached_inherited = attached_inherited;
                 self.scan.attached_on_entry = attached_on_entry;
             },
@@ -329,28 +335,48 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     // so a later callee in this scope sees that name shadowed.
                     // Mirrors the value-then-target order of the `is_assignment`
                     // branch.
-                    self.with_promise_writes(|this| {
+                    let operands = |this: &mut Self| {
                         if let Ok(lhs) = bin.left() {
                             this.scan_expression(&lhs);
                         }
                         if let Ok(rhs) = bin.right() {
                             this.scan_expression(&rhs);
                         }
-                    });
+                    };
+                    if bin.operator().is_ok_and(applies_to_operands) {
+                        self.visiting(Visit::operand, operands);
+                    } else {
+                        self.visiting(Visit::unapplied_operand, operands);
+                    }
                     self.scan_operator_assign(bin);
                 }
             },
 
+            AnyRExpression::RUnaryExpression(unary)
+                if !unary.operator().is_ok_and(applies_to_operands) =>
+            {
+                self.visiting(Visit::unapplied_operand, |this| {
+                    this.scan_descendants(expr.syntax())
+                });
+            },
+
+            AnyRExpression::RUnaryExpression(_) |
+            AnyRExpression::RSubset(_) |
+            AnyRExpression::RSubset2(_) |
+            AnyRExpression::RExtractExpression(_) => {
+                self.visiting(Visit::operand, |this| this.scan_descendants(expr.syntax()));
+            },
+
             AnyRExpression::RCall(call) => {
-                self.scan_call(call, None);
+                self.scan_call(call, ResultUse::Discarded);
             },
 
             AnyRExpression::RIfStatement(stmt) => {
-                self.scan_if(stmt, None);
+                self.scan_if(stmt, ResultUse::Discarded);
             },
 
             _ => {
-                self.with_promise_writes(|this| this.scan_descendants(expr.syntax()));
+                self.visiting(Visit::promise, |this| this.scan_descendants(expr.syntax()));
             },
         }
     }
@@ -378,7 +404,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let target = if right { bin.right() } else { bin.left() };
         let binding = target.as_ref().ok().and_then(assignment_name);
         let chained = value.as_ref().and_then(|value| match &binding {
-            Some((name, _)) if !is_super_assignment(bin) => self.scan_rhs(value, name),
+            Some((name, _)) if !is_super_assignment(bin) => {
+                self.scan_rhs(value, ResultUse::Binding(name))
+            },
             _ => {
                 self.scan_expression(value);
                 None
@@ -398,7 +426,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // `deferred_write_definition()`), so a helper call there needs no
                 // `DeferredWrite`.
                 if !self.scan.cursor.dead &&
-                    self.in_ordered_frame() &&
+                    self.runs_at_scan_point() &&
                     self.enclosing_lazy_scope(self.current_scope).is_none()
                 {
                     self.record_invocation_deferred_write(&name, range);
@@ -408,7 +436,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             },
             Some((name, range)) => {
                 let assigned = self.record_binding(name, range, |this| {
-                    if this.scan.order == ScanOrder::Unordered {
+                    if this.scan.visit.order == ScanOrder::Unordered {
                         // A literal cannot supply a callable, even where we
                         // cannot retain an exact value across iterations.
                         return if value.as_ref().and_then(literal_value).is_some() {
@@ -435,7 +463,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             // Target calls such as `quote()` can hide the root from lookup.
             // Scan them first so `replacement_root()` has their argument effects.
             None => {
-                self.with_promise_writes(|this| this.scan_expression(&target));
+                self.visiting(Visit::operand, |this| match &target {
+                    AnyRExpression::RCall(call) => {
+                        this.scan_call(call, ResultUse::Replaced);
+                    },
+                    _ => this.scan_expression(&target),
+                });
                 self.scan_replacement(bin, &target);
                 FlowValue::unknown()
             },
@@ -445,13 +478,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// A branch result belongs to the arm's state, not the joined state.
     /// Leave simple operands for `record_binding()` to evaluate only if the
     /// target can hold a value.
-    fn scan_rhs(&mut self, value: &AnyRExpression, target: &str) -> Option<FlowValue> {
+    fn scan_rhs(&mut self, value: &AnyRExpression, target: ResultUse) -> Option<FlowValue> {
         match value {
             AnyRExpression::RBinaryExpression(inner) if inner.is_assignment() => {
                 Some(self.scan_assignment(inner))
             },
-            AnyRExpression::RCall(call) => Some(self.scan_call(call, Some(target))),
-            AnyRExpression::RIfStatement(stmt) => Some(self.scan_if(stmt, Some(target))),
+            AnyRExpression::RCall(call) => Some(self.scan_call(call, target)),
+            AnyRExpression::RIfStatement(stmt) => Some(self.scan_if(stmt, target)),
             AnyRExpression::RBracedStatements(block) => {
                 let mut expressions = block
                     .statements()
@@ -473,7 +506,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
-    fn scan_result(&mut self, value: AnyRExpression, target: &str) -> FlowValue {
+    fn scan_result(&mut self, value: AnyRExpression, target: ResultUse) -> FlowValue {
         let value = strip_parentheses(value);
         if let Some(result) = self.scan_rhs(&value, target) {
             return result;
@@ -486,10 +519,18 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
     /// Check after scanning the expression: an argument can veto its own
     /// assignment target, as in `x <- c(p, { x <- 1; 'b' })`.
-    fn can_store_result(&self, name: &str) -> bool {
-        !self.scan.cursor.dead &&
-            self.scan.order == ScanOrder::AtSite &&
-            self.binding_accepts_value(name)
+    ///
+    /// A consumed result or an operand binds no name, so only reachability
+    /// and scan order matter. An operand is read inside a promise, where
+    /// writes are delayed, but the value it supplies is the one its visit
+    /// computed.
+    fn can_store_result(&self, target: ResultUse) -> bool {
+        let live = !self.scan.cursor.dead && self.scan.visit.order == ScanOrder::AtSite;
+        match target {
+            ResultUse::Discarded | ResultUse::Argument | ResultUse::Replaced => false,
+            ResultUse::Binding(name) => live && self.binding_accepts_value(name),
+            ResultUse::Consumed | ResultUse::Operand => live,
+        }
     }
 
     /// `record_binding()` and `can_store_result()` both require an eager write
@@ -501,7 +542,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     fn binding_accepts_value_in(&self, frame: TrackedFrame, name: &str) -> bool {
-        self.scan.write_timing == EvalTiming::Eager &&
+        self.scan.visit.write_timing == EvalTiming::Eager &&
             !names_unknown_binding(name) &&
             !self.is_vetoed_in(frame, name)
     }
@@ -511,21 +552,18 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         match value {
             AnyRExpression::RIdentifier(identifier) => {
                 let name = identifier.name_text();
-                let value = self.scan.bound_so_far.alias(&name, self.scan.order);
+                let value = self.scan.bound_so_far.alias(&name, self.scan.visit.order);
+                #[cfg(feature = "testing")]
                 if let FlowValue::Static(data) = &value {
-                    #[cfg(feature = "testing")]
-                    ScanBindings { builder: self }
+                    ScanBindings::new(self)
                         .record_static_read(identifier.syntax().text_trimmed_range(), data.value());
-                    if !within_budget(data.value()) {
-                        return FlowValue::Other(CalleeKind::NonFunction, value.into_lookups());
-                    }
                 }
-                value
+                within_value_budget(value)
             },
             AnyRExpression::RFunctionDefinition(function) if self.in_ordered_frame() => {
                 FlowValue::Function(KnownFunction {
                     range: function.syntax().text_trimmed_range(),
-                    frame: self.scan.frames.current,
+                    frame: self.scan.bound_so_far.current_frame(),
                 })
             },
             _ => match literal_value(value).filter(within_budget) {
@@ -535,13 +573,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
-    /// Whether code scanned here runs in the frame `self.scan.frames.current`
-    /// names, in the order the scan visits it: the file's top level, a
-    /// function body or an eager block frame. A lazy region such as an
-    /// `on.exit()` hook binds in its owner's frame but runs at a time the
-    /// scan does not order with the owner's statements.
+    /// Whether Oak treats this code as running in scan order in the current
+    /// frame. This can be at file scope, in a function body or an eager
+    /// block frame. A lazy region such as an `on.exit()` hook binds in its
+    /// owner's frame but runs at a time the scan does not order with the
+    /// owner's statements.
     fn in_ordered_frame(&self) -> bool {
-        self.scan.write_timing == EvalTiming::Eager &&
+        self.scan.visit.write_timing == EvalTiming::Eager &&
             !self
                 .scan
                 .open_scopes
@@ -549,11 +587,109 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 .any(|scope| scope.kind.is_lazy())
     }
 
-    /// Return the literal's range only in its defining frame. An alias can
-    /// copy the function into a nested frame, where scanning its body would
-    /// resolve free names in the wrong environment.
-    pub(super) fn literal_in_current_frame(&self, function: KnownFunction) -> Option<TextRange> {
-        (function.frame == self.scan.frames.current).then_some(function.range)
+    /// Whether Oak treats this code as running when the scan reaches it.
+    /// If so, the scan can enter a helper called here and count `<<-` as
+    /// a possible write of the helper whose body it is scanning.
+    ///
+    /// Lazy scopes and delayed values may run later or never. Outside them,
+    /// a [`LivePromise`] counts as running at the call even though its writes
+    /// are delayed. In `h(1 + g())`, Oak considers the effects of `g()` even
+    /// if `h()` never forces its argument.
+    pub(super) fn runs_at_scan_point(&self) -> bool {
+        let lazy_scope = self
+            .scan
+            .open_scopes
+            .iter()
+            .any(|scope| scope.kind.is_lazy());
+        let delayed_writes = self.scan.visit.write_timing != EvalTiming::Eager &&
+            self.scan.visit.live_promise.is_none();
+        !lazy_scope && !delayed_writes && !self.scan.visit.in_delayed_value
+    }
+
+    /// Only a function whose defining frame is on the current lookup chain
+    /// can be entered. A frame that has ended or is suspended can't supply
+    /// the function's free names (see `enter_defining_frame()`).
+    pub(super) fn live_literal(&self, function: KnownFunction) -> Option<KnownFunction> {
+        self.scan
+            .bound_so_far
+            .level_of(function.frame)
+            .map(|_| function)
+    }
+
+    /// Suspend the caller's levels above the defining frame of `function`
+    /// until [`Self::resume_caller()`]. Return `None` if that frame isn't
+    /// on the lookup chain. The callee must not see the suspended bindings,
+    /// vetoes or write summaries, and its lexical writes can't reach them.
+    ///
+    /// Each `Nested` frame adds one open scope and one write summary, so
+    /// the last `levels.len()` entries in both stacks belong to the caller.
+    /// An argument evaluated elsewhere adds an extra summary, but its code
+    /// is unordered and can't enter a helper. The same restriction applies
+    /// to loop conditions and bodies, so no loop back edge can refer to
+    /// the levels we suspend.
+    pub(super) fn enter_defining_frame(
+        &mut self,
+        function: KnownFunction,
+    ) -> Option<SuspendedCaller> {
+        let level = self.scan.bound_so_far.level_of(function.frame)?;
+        stdext::soft_assert!(self.scan.back_edges.is_empty());
+        let levels = self.scan.bound_so_far.suspend_above(level);
+        let scopes_at = self.scan.open_scopes.len().checked_sub(levels.len());
+        stdext::soft_assert!(scopes_at.is_some());
+        let scopes = self.scan.open_scopes.split_off(scopes_at.unwrap_or(0));
+        stdext::soft_assert!(scopes.iter().all(|scope| !scope.kind.is_lazy()));
+        let summaries_at = self.scan.write_summaries.len().checked_sub(levels.len());
+        stdext::soft_assert!(summaries_at.is_some());
+        let summaries = self
+            .scan
+            .write_summaries
+            .split_off(summaries_at.unwrap_or(0));
+        self.scan.suspended_writes.push(NameSet::default());
+        Some(SuspendedCaller {
+            levels,
+            scopes,
+            summaries,
+        })
+    }
+
+    /// Restore the caller suspended by [`Self::enter_defining_frame()`]
+    /// after leaving the callee's frame.
+    ///
+    /// An explicit environment can direct a write to a suspended caller,
+    /// as in `evalq(p <- v, e)` when `e` is the caller's frame. If the scan
+    /// couldn't place the write, it already reached the current level, and
+    /// `leave_block()` propagates it to each enclosing live level as the
+    /// levels above it end. Only the resumed levels still need the possible
+    /// write. Lexical writes such as `<<-` and writes to a known live frame
+    /// can't reach the suspended levels.
+    pub(super) fn resume_caller(&mut self, caller: SuspendedCaller) {
+        let SuspendedCaller {
+            mut levels,
+            scopes,
+            mut summaries,
+        } = caller;
+        let writes = self.scan.suspended_writes.pop().unwrap_or_default();
+        if writes.is_incomplete() {
+            for summary in &mut summaries {
+                summary.mark_incomplete();
+            }
+        }
+        for name in writes.names() {
+            for level in &mut levels {
+                Rc::make_mut(level).possible_write(
+                    name,
+                    CalleeKind::Unknown,
+                    EffectSite::Unconfirmed,
+                    Lookups::default(),
+                );
+            }
+            for summary in &mut summaries {
+                summary.insert(name);
+            }
+        }
+        self.scan.bound_so_far.resume_levels(levels);
+        self.scan.open_scopes.extend(scopes);
+        self.scan.write_summaries.extend(summaries);
     }
 
     /// Keep the scan's binding tables consistent with the definitions recorded
@@ -588,19 +724,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
-    /// Index a promise in place for editor lookup, but register its actual
-    /// writes on the paths where they occur. Captured syntax never gets here.
-    fn with_promise_writes<T>(&mut self, scan: impl FnOnce(&mut Self) -> T) -> T {
-        let outer = std::mem::replace(&mut self.scan.write_timing, EvalTiming::Lazy);
+    /// Restore the enclosing [`Visit`] when `scan` returns, without undoing
+    /// any writes the scan recorded.
+    fn visiting<T>(
+        &mut self,
+        enter: impl FnOnce(Visit) -> Visit,
+        scan: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let outer = self.scan.visit;
+        self.scan.visit = enter(outer);
         let result = scan(self);
-        self.scan.write_timing = outer;
-        result
-    }
-
-    fn without_lookup_point<T>(&mut self, scan: impl FnOnce(&mut Self) -> T) -> T {
-        let outer = std::mem::replace(&mut self.scan.order, ScanOrder::Unordered);
-        let result = scan(self);
-        self.scan.order = outer;
+        self.scan.visit = outer;
         result
     }
 
@@ -615,7 +749,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 .any(|scope| scope.kind.is_lazy())
     }
 
-    fn scan_if(&mut self, stmt: &RIfStatement, target: Option<&str>) -> FlowValue {
+    fn scan_if(&mut self, stmt: &RIfStatement, target: ResultUse) -> FlowValue {
         if let Ok(condition) = stmt.condition() {
             self.scan_expression(&condition);
         }
@@ -636,7 +770,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         alternative: Option<AnyRExpression>,
         omitted: bool,
         range: TextRange,
-        target: Option<&str>,
+        target: ResultUse,
     ) -> FlowValue {
         let was_dead = self.scan.cursor.dead;
         let entry = LoopVisitor::<Scan>::snapshot(self);
@@ -648,7 +782,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             bindings: std::mem::replace(&mut self.scan.bound_so_far, entry.bindings),
             attaches: std::mem::replace(&mut self.scan.attached_so_far, entry.attaches),
         };
-        let (alternative_end, right_value) = if target.is_some() && omitted {
+        let (alternative_end, right_value) = if target.is_used() && omitted {
             (
                 None,
                 FlowValue::Static(StaticValue::without_lookups(Value::Null)),
@@ -699,13 +833,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     fn scan_conditional(
         &mut self,
         region: Option<AnyRExpression>,
-        target: Option<&str>,
+        target: ResultUse,
     ) -> (Option<TextSize>, FlowValue) {
         let Some(region) = region else {
             return (None, FlowValue::unknown());
         };
         let end = region.syntax().text_trimmed_range().end();
-        let value = if let Some(target) = target {
+        let value = if target.is_used() {
             self.scan_result(region, target)
         } else {
             self.scan_expression(&region);
@@ -944,10 +1078,21 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     /// R chooses the function before an argument can rebind it. That choice
-    /// determines both the effects and the result. The fold reads operands
-    /// after all arguments have been scanned. It relies on writes preventing
-    /// a fold: an operand that writes a name has no static value.
-    fn scan_call(&mut self, call: &RCall, target: Option<&str>) -> FlowValue {
+    /// determines both the effects and the result. A declared result folds
+    /// after all arguments have been scanned. It reads each call or
+    /// identifier argument from its visit. So effects that run after an
+    /// operand's visit, including those of a later argument, can't change
+    /// the answer for that earlier operand, and the fold never resolves an
+    /// operand's call head again after a helper entered there has run. The
+    /// writes of an earlier sibling do reach a later read: in `h(g(), p)`,
+    /// `p` sees what `g()` writes. Any other argument with a static value
+    /// is a literal.
+    ///
+    /// Plan helper entry at the call head, which fixes the helper and the
+    /// frame of a function literal argument. An argument that is a call or
+    /// an identifier supplies its value at its own visit instead, after
+    /// the arguments written before it (see `scan_call_arguments()`).
+    fn scan_call(&mut self, call: &RCall, target: ResultUse) -> FlowValue {
         let head = match call.function() {
             Ok(func) => {
                 let head = function_head(func.clone());
@@ -964,9 +1109,20 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             Err(_) => CallHead::Dynamic,
         };
         let mut resolution = self.resolve_head(&head, Some(call));
+        // In `p(x) <- v`, R looks up `p<-`, not `p`. Recording a skip
+        // for `p` could wrongly link the local `p` to an outer function.
+        if !matches!(target, ResultUse::Replaced) {
+            self.record_skipped_scope(&head, resolution.skipped_scope);
+        }
         self.observe_call(call, &resolution);
         let effects = self.match_with_observations(call, &head, &mut resolution);
-        self.scan_call_effects(call, effects);
+        let plan = self.plan_helper_entry(call, &head, &resolution, target);
+        let enters = plan.enters();
+        let mut visited = plan.visited_actuals();
+        if target.is_used() {
+            visited.extend(folded_operands(call, &resolution));
+        }
+        let mut operands = self.scan_call_effects(call, effects, visited, enters);
         self.record_evaluated_effects(call, &head, &resolution);
 
         // `` `<-`(p, v) `` writes `p` like `p <- v`, but the scan
@@ -976,12 +1132,56 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             self.invalidate_target(call.argument_value(0).as_ref());
         }
 
-        self.evaluate_helper(call, &head, &resolution);
+        let result = self.evaluate_helper(call, plan, &mut operands);
+        // Observed imports at a helper call follow the helper's own
+        // effects, as they follow a direct `source()`.
+        if enters && !self.scan.cursor.dead {
+            self.scan_observed_imports(call.syntax().text_trimmed_range());
+        }
 
-        if !target.is_some_and(|name| self.can_store_result(name)) {
+        let stored = self.can_store_result(target);
+        if !stored && !matches!(target, ResultUse::Operand) {
             return FlowValue::unknown();
         }
-        self.call_result(call, &resolution)
+        let value = match result {
+            Some(result) => result,
+            None => self.call_result(call, &resolution, &operands),
+        };
+        if stored {
+            return value;
+        }
+        // A static probe that defers to this visit publishes no lookups.
+        // Keep the operand's dependencies even when scan order or
+        // reachability rules out keeping its value.
+        FlowValue::Other(CalleeKind::Unknown, value.into_lookups())
+    }
+
+    /// Helper evaluations, the body's own scan and loop iterations can all
+    /// visit the same call head. Keep only the outermost skip because lookup
+    /// must pass every intervening scope to get there.
+    ///
+    /// Record skips separately from [`Self::observe_call()`], which records
+    /// no callees for calls without arguments such as `p()`.
+    fn record_skipped_scope(&mut self, head: &CallHead, skipped: Option<WrittenScope>) {
+        let CallHead::Bare {
+            kind: UseKind::Function,
+            range,
+            ..
+        } = head
+        else {
+            return;
+        };
+        let Some(skipped) = skipped else {
+            return;
+        };
+        if self.scan.cursor.dead {
+            return;
+        }
+        self.scan
+            .skipped_heads
+            .entry(*range)
+            .and_modify(|scope| *scope = scope.outermost(skipped))
+            .or_insert(skipped);
     }
 
     /// Match `call` with the callees of `resolution`. If helper evaluations
@@ -1061,9 +1261,19 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         entry.continuation = resolution.continuation;
     }
 
-    fn call_result(&mut self, call: &RCall, resolution: &CalleeResolution) -> FlowValue {
-        let frame = self.scan.frames.current;
-        let mut bindings = ScanBindings { builder: self };
+    /// A declared result reads the values that `operands` holds for the
+    /// call's arguments (see `folded_operands()`).
+    fn call_result(
+        &mut self,
+        call: &RCall,
+        resolution: &CalleeResolution,
+        operands: &VisitedOperands,
+    ) -> FlowValue {
+        let frame = self.scan.bound_so_far.current_frame();
+        let mut bindings = ScanBindings {
+            builder: self,
+            visited: Some(operands),
+        };
         let mut ctx = CallContext::new(&mut bindings);
         if let Some(result) = ctx.produced_environment(call, resolution) {
             let lookups = ctx.into_lookups();
@@ -1085,7 +1295,24 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     /// Apply the effects and record the decisions for the walk to reuse.
-    fn scan_call_effects(&mut self, call: &RCall, effects: CallEffects) {
+    ///
+    /// `visited` identifies the calls and identifiers that supply helper
+    /// formals by their ranges without surrounding parentheses. Deferred
+    /// source paths and `return()` values can use the same mechanism. Visit
+    /// these operands once in written order so reading their results
+    /// doesn't repeat their effects, and so each reads the writes of the
+    /// arguments before it. Return the results left for this call's helper
+    /// entry.
+    ///
+    /// If the call `enters` a helper, the caller adds the imports observed
+    /// at the call once the helper has run.
+    fn scan_call_effects(
+        &mut self,
+        call: &RCall,
+        effects: CallEffects,
+        mut visited: FxHashSet<TextRange>,
+        enters: bool,
+    ) -> VisitedOperands {
         let CallEffects {
             effects:
                 Effects {
@@ -1095,17 +1322,20 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     assign,
                 },
             evaluated_expr,
-            dynamic_source,
+            selected_source,
             dynamic_attach,
             attach_candidates,
-            unknown_write,
+            mut unknown_write,
             selection,
             target_lookups,
             continuation,
             return_early,
             transfers_control,
+            deferred_source,
+            returned,
+            deferred_competitor,
         } = effects;
-        if source.is_some() || attach.is_some() || transfers_control {
+        if source.is_some() || deferred_source.is_some() || attach.is_some() || transfers_control {
             let record = self
                 .records
                 .call_records
@@ -1121,11 +1351,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let quoted_writes = match evaluated_expr {
             Some(EvaluatedExpr::InCaller {
                 quoted,
+                skipped,
                 expr,
                 argument,
             }) => {
+                // Scanning `expr` in place bypasses `scan_call()` for
+                // `quote(expr)`, so we record the skip for `quote` here.
+                if let Ok(head) = quoted.function() {
+                    self.record_skipped_scope(&function_head(head), skipped);
+                }
                 self.scan_evaluated_in_caller(call, &quoted, &expr, argument);
-                return;
+                return VisitedOperands::default();
             },
             Some(EvaluatedExpr::Possible { writes, unplaced }) => {
                 if unplaced {
@@ -1136,12 +1372,42 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             None => None,
         };
 
+        // As for helper formals, only a call or an identifier needs its
+        // argument visit to supply the return value: the call's result, or
+        // the identifier's value after the arguments written before it (see
+        // `read_actual()`).
+        let returned = (return_early && self.collects_returned_values()).then(|| match returned {
+            Some(ReturnedOperand::Supplied(value)) => self.read_actual(&value),
+            Some(ReturnedOperand::Value(value)) => {
+                ActualValue::Read(FlowValue::Static(StaticValue::without_lookups(value)))
+            },
+            Some(ReturnedOperand::Unknown) | None => ActualValue::Read(FlowValue::unknown()),
+        });
+        visited.extend(returned.as_ref().and_then(ActualValue::visited));
+        visited.extend(
+            deferred_source
+                .as_ref()
+                .map(|deferred| deferred.operand.syntax().text_trimmed_range()),
+        );
+
         // Eager argument bodies must not see the enclosing call's attach,
         // source, or assign effects. For example, `local()` in
         // `assign("local", local({ ... }))` resolves before the new binding.
-        let enclosing = self.scan.enclosing_selection;
+        let enclosing = self.scan.visit.enclosing_selection;
         let effect_selection = selection.max(enclosing);
-        self.scan_call_arguments(call, arg_effects, selection);
+        let mut operands = self.scan_call_arguments(call, arg_effects, selection, &visited);
+
+        let source = match (source, deferred_source) {
+            (Some(source), _) => Some(source),
+            (None, Some(deferred)) => {
+                let resolved =
+                    self.resolve_deferred_source(deferred, deferred_competitor, &mut operands);
+                unknown_write |= resolved.is_none();
+                resolved
+            },
+            (None, None) => None,
+        };
+        let dynamic_source = selected_source && source.is_none();
 
         let assigned_name = match assign {
             Some(AssignWrite {
@@ -1181,7 +1447,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
 
         if self.scan.cursor.dead {
-            return;
+            return operands;
         }
 
         self.records.has_dynamic_source |= dynamic_source;
@@ -1240,7 +1506,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             // even a known `source()` may run later or never, so its imports
             // are only possible writes.
             let coverage = (effect_selection == EffectSelection::Settled &&
-                !self.scan.in_delayed_value)
+                !self.scan.visit.in_delayed_value)
                 .then_some(PathCoverage::Full);
             // Attaches in the arguments reach the sourced files but not
             // the call head. Keep this input separate from the candidates
@@ -1287,7 +1553,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.record_invocation_source(range, destination);
             }
         }
-        self.scan_observed_imports(call.syntax().text_trimmed_range());
+        if !enters {
+            self.scan_observed_imports(call.syntax().text_trimmed_range());
+        }
 
         // A failed handler may still have identifiable targets (for example,
         // a literal assign target in an explicit environment, or a name
@@ -1321,8 +1589,69 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // The returned state must include writes by the arguments and
         // the call itself.
         if let Some(transfer) = transfer {
+            if let Some(value) = returned {
+                let value = self.take_actual(value, &mut operands);
+                self.include_returned_value(value);
+            }
             LoopVisitor::<Scan>::return_early(self, transfer);
         }
+        operands
+    }
+
+    /// A deferred `source()` depends on the lookups that produced its
+    /// path operand, even when the value doesn't resolve to a path.
+    ///
+    /// Only a nonempty list of paths identifies a target. Then, as for a
+    /// statically known path, commit the destination's evidence and report
+    /// any local competitor saved by `resolve_effects()`. Without a target
+    /// neither can explain an indexing decision.
+    fn resolve_deferred_source(
+        &mut self,
+        deferred: DeferredSource,
+        competitor: Option<LocalCompetitor>,
+        operands: &mut VisitedOperands,
+    ) -> Option<SourceEffect> {
+        let DeferredSource {
+            operand,
+            target,
+            env,
+            destination,
+        } = deferred;
+        let range = operand.syntax().text_trimmed_range();
+        let Some(value) = operands.take(range) else {
+            log::trace!("Source path at {range:?} unresolved: the call wasn't visited");
+            return None;
+        };
+        if !value.lookups().is_empty() && !self.scan.cursor.dead {
+            self.scan.import_dependent_write = true;
+        }
+        self.record_callee_imports(value.lookups().imports().cloned().collect::<Vec<_>>());
+        let FlowValue::Static(data) = value else {
+            log::trace!("Source path at {range:?} unresolved: the call has no static value");
+            return None;
+        };
+        let Some(resolved) = DeferredSource::resolve(target, env, data.value().clone()) else {
+            log::trace!("Source path at {range:?} unresolved: the call's value is not one path");
+            return None;
+        };
+        if resolved.paths.is_empty() {
+            return Some(resolved);
+        }
+        let (imports, imported_frame) = destination.into_parts();
+        if (imported_frame || !imports.is_empty()) && !self.scan.cursor.dead {
+            self.scan.import_dependent_write = true;
+        }
+        self.record_callee_imports(imports);
+        if let Some(LocalCompetitor {
+            name,
+            kind,
+            call_range,
+            site,
+        }) = competitor
+        {
+            self.report_local_competitor(&name, kind, call_range, site);
+        }
+        Some(resolved)
     }
 
     /// Scan an `Eval` call whose expression, `expr`, is returned as syntax by
@@ -1360,7 +1689,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .collect();
         for (value, actual) in Actual::in_order(&items, &actuals) {
             if actual.before_code {
-                self.scan_ordinary_argument(&value);
+                self.scan_ordinary_argument(&value, ResultUse::Discarded);
             } else {
                 self.scan_quoted_block_in_caller(quoted, expr);
             }
@@ -1382,7 +1711,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             return;
         };
         self.observe_evaluated_block(quoted, block);
-        self.scan_call_arguments(quoted, Some(arguments), EffectSelection::Settled);
+        self.scan_call_arguments(
+            quoted,
+            Some(arguments),
+            EffectSelection::Settled,
+            &FxHashSet::default(),
+        );
     }
 
     /// Scan eager arguments now. Defer `Current + Lazy` bodies (`on_load()`)
@@ -1403,13 +1737,35 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Where candidates disagree, treat eager bodies as ordinary arguments.
     /// Quoted or deferred bodies may instead execute at an unknown time, so
     /// veto the names they may write.
+    ///
+    /// If Oak treats an argument as ordinary on every path and scans it
+    /// at this call, a helper call in it can have effects even when the
+    /// scan discards its value (see [`ResultUse::Argument`]). Only calls and
+    /// identifiers requested in `visited` supply results, keyed by their
+    /// ranges without surrounding parentheses. A delayed or disputed
+    /// argument supplies no operand and doesn't qualify for this exception
+    /// to delayed writes.
     fn scan_call_arguments(
         &mut self,
         call: &RCall,
         arguments: Option<Vec<ArgumentEffect>>,
         selection: EffectSelection,
-    ) {
-        let Ok(args) = call.arguments() else { return };
+        visited: &FxHashSet<TextRange>,
+    ) -> VisitedOperands {
+        let mut operands = VisitedOperands::default();
+        let Ok(args) = call.arguments() else {
+            return operands;
+        };
+        // Most calls read no result, so skip the range computation.
+        let wanted = |value: &AnyRExpression| {
+            if visited.is_empty() {
+                return None;
+            }
+            let range = strip_parentheses(value.clone())
+                .syntax()
+                .text_trimmed_range();
+            visited.contains(&range).then_some(range)
+        };
         let items = args.items();
         let string_sites: Vec<_> = self
             .records
@@ -1420,11 +1776,19 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let Some(arguments) = arguments else {
             for arg in items.iter().flatten() {
                 if let Some(value) = arg.value() {
-                    self.scan_ordinary_argument(&value);
+                    let wanted = wanted(&value);
+                    let target = match wanted {
+                        Some(_) => ResultUse::Operand,
+                        None => ResultUse::Argument,
+                    };
+                    let result = self.scan_ordinary_argument(&value, target);
+                    if let (Some(range), Some(result)) = (wanted, result) {
+                        operands.insert(range, result);
+                    }
                     self.record_string_lookup(&value, &string_sites);
                 }
             }
-            return;
+            return operands;
         };
         let actuals: Vec<_> = arguments
             .into_iter()
@@ -1452,13 +1816,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             })
             .collect();
         for (value, actual) in Actual::in_order(&items, &actuals) {
-            let enclosing = self.scan.enclosing_selection;
-            if actual.uncertain {
-                // Only a disagreement about this actual can make its nested
-                // effects less certain. A dispute about another argument or
-                // the call's own effects does not change how this one runs.
-                self.scan.enclosing_selection = enclosing.max(selection);
-            }
             let elsewhere = actual.placement == ActualPlacement::Unidentified;
             let effect = &actual.effect;
             // A lazy body in an environment Oak doesn't identify is analyzed
@@ -1484,49 +1841,65 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         ..
                     })
                 );
-            LoopVisitor::<Scan>::in_treatment(self, actual.treatment(), &value, |this| {
-                if elsewhere {
-                    this.scan.write_summaries.push(NameSet::default());
-                    let returned =
-                        this.without_lookup_point(|this| this.scan_argument(&value, actual));
-                    if unplaced_eager_body {
-                        this.unknown_write();
-                    }
-                    if unplaced_lazy_body {
-                        this.veto_argument_writes(&value);
-                        this.record_unplaced_lazy_bindings(&value);
-                    }
-                    let writes = this.scan.write_summaries.pop().unwrap_or_default();
-                    if actual.unplaced {
-                        this.note_unplaced_writes(&writes);
-                    }
-                    this.invalidate_writes(&writes);
-                    // Without a lookup point, the body's writes may affect
-                    // the caller on either path. Invalidate the same names
-                    // on early return as on fallthrough.
-                    if let Some(mut returned) = returned {
-                        let live =
-                            std::mem::replace(&mut this.scan.bound_so_far, returned.bindings);
+            let enter = |visit: Visit| visit.actual(actual, selection);
+            self.visiting(enter, |this| {
+                LoopVisitor::<Scan>::in_treatment(this, actual.treatment(), &value, |this| {
+                    if elsewhere {
+                        this.scan.write_summaries.push(NameSet::default());
+                        let returned = this.visiting(Visit::unordered, |this| {
+                            this.scan_argument(&value, actual, ResultUse::Discarded, &mut None)
+                        });
+                        if unplaced_eager_body {
+                            this.unknown_write();
+                        }
+                        if unplaced_lazy_body {
+                            this.veto_argument_writes(&value);
+                            this.record_unplaced_lazy_bindings(&value);
+                        }
+                        let writes = this.scan.write_summaries.pop().unwrap_or_default();
+                        if actual.unplaced {
+                            this.note_unplaced_writes(&writes);
+                        }
                         this.invalidate_writes(&writes);
-                        returned.bindings = std::mem::replace(&mut this.scan.bound_so_far, live);
-                        LoopVisitor::<Scan>::forward_return(this, returned);
+                        // Without a lookup point, the body's writes may affect
+                        // the caller on either path. Invalidate the same names
+                        // on early return as on fallthrough.
+                        if let Some(mut returned) = returned {
+                            let live =
+                                std::mem::replace(&mut this.scan.bound_so_far, returned.bindings);
+                            this.invalidate_writes(&writes);
+                            returned.bindings =
+                                std::mem::replace(&mut this.scan.bound_so_far, live);
+                            this.forward_return(returned);
+                        }
+                    } else {
+                        // Another candidate may run the argument elsewhere. The
+                        // writes it would make there are those of its syntax.
+                        if actual.unplaced {
+                            this.note_unplaced_writes(&frame_writes(&value, &this.resolver));
+                        }
+                        let (operand, target) = if actual.supplies_operand() {
+                            match wanted(&value) {
+                                Some(range) => (Some(range), ResultUse::Operand),
+                                None => (None, ResultUse::Argument),
+                            }
+                        } else {
+                            (None, ResultUse::Discarded)
+                        };
+                        let mut result = None;
+                        let returned = this.scan_argument(&value, actual, target, &mut result);
+                        if let (Some(range), Some(result)) = (operand, result) {
+                            operands.insert(range, result);
+                        }
+                        stdext::soft_assert!(returned.is_none());
+                        // The walk records lookups only at ordinary arguments.
+                        if actual.effect.is_none() {
+                            this.record_string_lookup(&value, &string_sites);
+                        }
                     }
-                } else {
-                    // Another candidate may run the argument elsewhere. The
-                    // writes it would make there are those of its syntax.
-                    if actual.unplaced {
-                        this.note_unplaced_writes(&frame_writes(&value, &this.resolver));
-                    }
-                    let returned = this.scan_argument(&value, actual);
-                    stdext::soft_assert!(returned.is_none());
-                    // The walk records lookups only at ordinary arguments.
-                    if actual.effect.is_none() {
-                        this.record_string_lookup(&value, &string_sites);
-                    }
-                }
-                this.exit_if_competitor_forces(&value, actual);
+                    this.exit_if_competitor_forces(&value, actual);
+                })
             });
-            self.scan.enclosing_selection = enclosing;
         }
         let record = self
             .records
@@ -1534,6 +1907,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .entry(call.syntax().text_trimmed_range())
             .or_default();
         record.arguments = ArgumentEffects::Scanned(actuals);
+        operands
     }
 
     /// After `if (k) quote <- identity`, `quote(return(1))` may leave the
@@ -1561,6 +1935,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.records
             .competitor_exits
             .insert(value.syntax().text_trimmed_range());
+        self.include_returned_value(FlowValue::unknown());
         LoopVisitor::<Scan>::return_early(self, Transfer::Possible);
     }
 
@@ -1575,21 +1950,78 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
-    fn scan_ordinary_argument(&mut self, value: &AnyRExpression) {
+    /// Return the argument's result when `target` is
+    /// [`ResultUse::Operand`].
+    fn scan_ordinary_argument(
+        &mut self,
+        value: &AnyRExpression,
+        target: ResultUse,
+    ) -> Option<FlowValue> {
         LoopVisitor::<Scan>::in_region(self, Evaluation::PossibleArgument, value, |this| {
-            this.with_promise_writes(|this| this.scan_expression(value))
-        });
+            this.scan_operand(value, target)
+        })
+    }
+
+    /// Both [`ResultUse::Argument`] and [`ResultUse::Operand`] make the
+    /// argument live at the call site without making its writes eager.
+    /// Oak can enter `g()` for its effects in `h(g())`, `h({ g() })` or
+    /// `h(1 + g())` even when it discards the result.
+    ///
+    /// Only [`ResultUse::Operand`] keeps a value from this visit. A direct
+    /// call supplies its result and an identifier supplies its value after
+    /// the preceding arguments run. Either can be parenthesized.
+    fn scan_operand(&mut self, value: &AnyRExpression, target: ResultUse) -> Option<FlowValue> {
+        if !target.runs_at_call() {
+            let enter = |visit: Visit| visit.promise().live(None);
+            self.visiting(enter, |this| this.scan_expression(value));
+            return None;
+        }
+        let enter = |visit: Visit| visit.promise().live(Some(LivePromise::Argument));
+        self.visiting(enter, |this| match strip_parentheses(value.clone()) {
+            AnyRExpression::RCall(call) => {
+                let result = this.scan_call(&call, target);
+                matches!(target, ResultUse::Operand).then_some(result)
+            },
+            AnyRExpression::RIdentifier(identifier) if matches!(target, ResultUse::Operand) => {
+                this.scan_expression(value);
+                Some(this.operand_value(&identifier))
+            },
+            _ => {
+                this.scan_expression(value);
+                None
+            },
+        })
+    }
+
+    /// The value of `identifier` where its argument runs, after the writes
+    /// of the arguments written before it. As for a call's result, keep
+    /// only the lookups where scan order or reachability rules out the
+    /// value. The reader that consumes the value records the read (see
+    /// `take_actual()` and `ScopeContext::visited_operand()`), so a visit
+    /// whose value is discarded reads nothing.
+    fn operand_value(&self, identifier: &RIdentifier) -> FlowValue {
+        let name = identifier.name_text();
+        let value = within_value_budget(self.scan.bound_so_far.alias(&name, self.scan.visit.order));
+        if self.can_store_result(ResultUse::Operand) {
+            return value;
+        }
+        FlowValue::Other(CalleeKind::Unknown, value.into_lookups())
     }
 
     /// Only a disputed return in an unidentified environment needs more
     /// work from the caller. See [`Self::pass_on_return()`].
+    ///
+    /// `result` receives the argument's result if it is a certain,
+    /// ordinary argument that `target` reads (see `scan_operand()`).
     fn scan_argument(
         &mut self,
         value: &AnyRExpression,
         actual: &Actual,
+        target: ResultUse,
+        result: &mut Option<FlowValue>,
     ) -> Option<ScanPredecessor> {
         if !actual.uncertain {
-            return self.scan_chosen_argument(value, actual);
+            return self.scan_chosen_argument(value, actual, target, result);
         }
         // If another callee might receive a promise, its writes can outlive
         // this call. For a selected capture or deferred body whose syntax is
@@ -1597,13 +2029,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if actual.is_unvisited_at_call() {
             self.veto_argument_writes(value);
         }
-        self.with_promise_writes(|this| this.scan_chosen_argument(value, actual))
+        self.visiting(Visit::promise, |this| {
+            this.scan_chosen_argument(value, actual, ResultUse::Discarded, &mut None)
+        })
     }
 
     fn scan_chosen_argument(
         &mut self,
         value: &AnyRExpression,
         actual: &Actual,
+        target: ResultUse,
+        result: &mut Option<FlowValue>,
     ) -> Option<ScanPredecessor> {
         let end = value.syntax().text_trimmed_range().end();
         let boundary = LoopVisitor::<Scan>::boundary_at_call(self, actual.return_boundary());
@@ -1611,22 +2047,24 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             // A delayed value has no scope of its own. Nested `source()`
             // calls still need to know their imports may never take effect.
             None => {
-                let outer = self.scan.in_delayed_value;
-                self.scan.in_delayed_value |= actual.delayed_value;
-                let returned = LoopVisitor::<Scan>::in_region(
-                    self,
-                    Evaluation::PossibleArgument,
-                    value,
-                    |this| {
-                        let ((), returned) =
-                            LoopVisitor::<Scan>::in_return_boundary(this, boundary, end, |this| {
-                                this.with_promise_writes(|this| this.scan_expression(value))
-                            });
-                        this.pass_on_argument_return(returned, actual)
-                    },
-                );
-                self.scan.in_delayed_value = outer;
-                returned
+                let enter = |visit: Visit| visit.value(actual.delayed_value);
+                self.visiting(enter, |this| {
+                    LoopVisitor::<Scan>::in_region(
+                        this,
+                        Evaluation::PossibleArgument,
+                        value,
+                        |this| {
+                            let (value, returned) = LoopVisitor::<Scan>::in_return_boundary(
+                                this,
+                                boundary,
+                                end,
+                                |this| this.scan_operand(value, target),
+                            );
+                            *result = value;
+                            this.pass_on_argument_return(returned, actual)
+                        },
+                    )
+                })
             },
             // Quoted argument: only the unquoted holes are live. Scan these,
             // suppress the rest.
@@ -1687,9 +2125,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         dead: self.scan.cursor.dead,
                         body: value.clone(),
                         entry,
-                        order: self.scan.order,
-                        write_timing: self.scan.write_timing,
-                        enclosing_selection: self.scan.enclosing_selection,
+                        visit: self.scan.visit,
                     });
                     None
                 },
@@ -1715,12 +2151,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 (EvalEnv::Nested, EvalTiming::Eager) => {
                     let fresh_frame =
                         actual.placement == ActualPlacement::Selected && !actual.uncertain;
-                    self.scan.bound_so_far.push_frame(fresh_frame);
+                    let range = value.syntax().text_trimmed_range();
+                    // Even a block that may share the caller's frame has
+                    // its own written scope, in which the walk indexes its
+                    // bindings.
+                    let id = self.scan.frames.fresh();
+                    self.scan
+                        .bound_so_far
+                        .push_frame(fresh_frame, id, WrittenScope::Block(range));
                     self.scan.write_summaries.push(NameSet::default());
 
-                    let range = value.syntax().text_trimmed_range();
                     let watermark = self.scan.deferred_bodies.len();
-                    let owner = self.scan.frames.enter();
                     self.scan.open_scopes.push(OpenScope {
                         kind: actual.placement.nested_scope(EvalTiming::Eager),
                         bindings: BindingSites::new(),
@@ -1752,7 +2193,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         },
                     );
 
-                    self.scan.frames.current = owner;
                     let returned = if fresh_frame {
                         stdext::soft_assert!(returned.is_none());
                         self.leave_block();
@@ -1803,8 +2243,84 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if actual.placement == ActualPlacement::Unidentified {
             return Some(returned);
         }
-        LoopVisitor::<Scan>::forward_return(self, returned);
+        self.forward_return(returned);
         None
+    }
+
+    /// Send a copy of the returns from a disputed argument to the enclosing
+    /// target. The scan doesn't keep the values the copied paths return, so
+    /// the helper being evaluated returns an unknown value on them.
+    fn forward_return(&mut self, returned: ScanPredecessor) {
+        self.include_returned_value(FlowValue::unknown());
+        LoopVisitor::<Scan>::forward_return(self, returned);
+    }
+
+    /// Whether a value returned here reaches the return target of the
+    /// helper being evaluated. An isolated region such as a hook replaces
+    /// the target without opening one, and a nested target sets the values
+    /// aside (see `open_return_target()`).
+    fn collects_returned_values(&mut self) -> bool {
+        self.scan.returned_values.is_some() &&
+            !self.scan.cursor.dead &&
+            LoopVisitor::<Scan>::has_return_target(self)
+    }
+
+    fn include_returned_value(&mut self, value: FlowValue) {
+        if !self.collects_returned_values() {
+            return;
+        }
+        if let Some(returned) = &mut self.scan.returned_values {
+            returned.include(value);
+        }
+    }
+
+    /// For a call, use its visit's result so its effects run only once.
+    /// Read an identifier at its visit too, after the arguments written
+    /// before it have run: in `h(g(), p)`, `p` sees what `g()` writes.
+    /// Read any other argument, such as a constant or a function literal,
+    /// at the start of the call.
+    ///
+    /// In `source(h(function() ...))` the argument's writes are delayed,
+    /// but the literal still captures the caller's frame. If invoked, its
+    /// body runs under that frame. In contrast, an assignment identifies
+    /// a literal only in an ordered frame (see `assignment_value()`).
+    pub(super) fn read_actual(&mut self, value: &AnyRExpression) -> ActualValue {
+        match strip_parentheses(value.clone()) {
+            AnyRExpression::RCall(call) => ActualValue::Visited(call.syntax().text_trimmed_range()),
+            AnyRExpression::RIdentifier(identifier) => {
+                ActualValue::VisitedName(identifier.syntax().text_trimmed_range())
+            },
+            AnyRExpression::RFunctionDefinition(function) => {
+                ActualValue::Read(FlowValue::Function(KnownFunction {
+                    range: function.syntax().text_trimmed_range(),
+                    frame: self.scan.bound_so_far.current_frame(),
+                }))
+            },
+            value => ActualValue::Read(self.assignment_value(&value)),
+        }
+    }
+
+    /// The value of `actual`. An actual the arguments didn't visit as an
+    /// operand, because it may not run at the call, gives an unknown value.
+    /// An identifier's read counts here, where its value is used.
+    pub(super) fn take_actual(
+        &mut self,
+        actual: ActualValue,
+        operands: &mut VisitedOperands,
+    ) -> FlowValue {
+        let range = match actual {
+            ActualValue::Read(value) => return value,
+            ActualValue::Visited(range) => {
+                return operands.take(range).unwrap_or_else(FlowValue::unknown);
+            },
+            ActualValue::VisitedName(range) => range,
+        };
+        let value = operands.take(range).unwrap_or_else(FlowValue::unknown);
+        #[cfg(feature = "testing")]
+        if let FlowValue::Static(data) = &value {
+            ScanBindings::new(self).record_static_read(range, data.value());
+        }
+        value
     }
 
     /// Inside a possible argument, even a return that [`Self::pass_on_return()`]
@@ -1866,11 +2382,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// as it can in a disputed `local()` block. The scan saved `forwarded`
     /// before running the hooks, so apply their possible writes and vetoes
     /// to that copy as well as to the owner's state.
+    ///
+    /// Return whether a live `return()` may leave one of the drained
+    /// bodies. In an exit hook, R then replaces the owner's result with
+    /// that value. The queue doesn't tell an exit hook from an `on_load()`
+    /// body, so a return from either counts.
     pub(super) fn scan_deferred_bodies_reaching(
         &mut self,
         watermark: usize,
         mut forwarded: Option<&mut FlowState>,
-    ) {
+    ) -> bool {
+        let mut returns = false;
         // Take the queued bodies above `watermark` and scan them by value.
         // Scanning a deferred body can enqueue nested `on_load()` bodies, which
         // push past `watermark` again, so loop until the tail is empty.
@@ -1896,17 +2418,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         attached_on_entry,
                         possible,
                     },
-                order,
-                write_timing,
-                enclosing_selection,
+                visit,
             } in batch
             {
-                let owner =
-                    std::mem::replace(&mut self.scan.bound_so_far, FlowState::from_seed(seed));
-                let old_selection =
-                    std::mem::replace(&mut self.scan.enclosing_selection, enclosing_selection);
-                let old_order = std::mem::replace(&mut self.scan.order, order);
-                let old_timing = std::mem::replace(&mut self.scan.write_timing, write_timing);
+                // A hook binds in its owner's frame, so its own level takes
+                // the owner's identity and written scope.
+                let FrameBindings { id, scope, .. } =
+                    *self.scan.bound_so_far.frame(TrackedFrame::Current);
+                let owner = std::mem::replace(
+                    &mut self.scan.bound_so_far,
+                    FlowState::from_seed(seed, id, scope),
+                );
                 let old_attached =
                     std::mem::replace(&mut self.scan.attached_inherited, attached_inherited);
                 // An earlier hook's sites are possible here, never definite.
@@ -1936,17 +2458,21 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
                 // A `return()` ends this hook, not the remaining hooks.
                 let end = body.syntax().text_trimmed_range().end();
-                LoopVisitor::<Scan>::in_region(self, Evaluation::Isolated, &body, |this| {
-                    this.scan.cursor.dead = dead;
-                    LoopVisitor::<Scan>::in_return_target(this, end, |this| {
-                        this.scan_expression(&body)
-                    });
-                });
+                self.visiting(
+                    |owner| owner.hook(visit),
+                    |this| {
+                        LoopVisitor::<Scan>::in_region(this, Evaluation::Isolated, &body, |this| {
+                            this.scan.cursor.dead = dead;
+                            let ((), returned) =
+                                LoopVisitor::<Scan>::in_observed_return_target(this, end, |this| {
+                                    this.scan_expression(&body)
+                                });
+                            returns |= returned;
+                        })
+                    },
+                );
 
                 self.scan.open_scopes.pop();
-                self.scan.order = old_order;
-                self.scan.write_timing = old_timing;
-                self.scan.enclosing_selection = old_selection;
                 self.leave_region(owner, forwarded.as_deref_mut());
                 // Lazy descendants can run after a hook even if they were
                 // defined before its attach. Keep masks for their walk,
@@ -1966,6 +2492,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.scan.attached_on_entry = old_on_entry;
             }
         }
+        returns
     }
 
     /// R runs `on.exit()` hooks when a `Current + Eager` evaluation such as
@@ -2079,7 +2606,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     fn note_assign_target(&mut self, name: Option<&str>, target: AssignTarget) {
         match target {
             AssignTarget::Global => self.note_global_write(name),
-            AssignTarget::Unknown => self.note_unplaced_write(name),
+            AssignTarget::Unknown => {
+                if name.is_none() {
+                    self.count_unnamed_unplaced_write();
+                }
+                self.note_unplaced_write(name);
+            },
             AssignTarget::Caller | AssignTarget::Enclosing => {},
         }
         if target == AssignTarget::Caller || self.scan.cursor.dead {
@@ -2141,8 +2673,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         //
         // A default may never be forced, so neither `return()` nor an
         // endless `repeat` in the default makes the body unreachable.
-        self.without_lookup_point(|this| {
-            this.with_promise_writes(|this| {
+        self.visiting(
+            |visit| visit.unordered().promise(),
+            |this| {
                 for param in params.items().iter() {
                     let Ok(param) = param else { continue };
                     let Some(default) = param.default() else {
@@ -2157,8 +2690,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         );
                     }
                 }
-            })
-        });
+            },
+        );
     }
 
     /// Resolve one path and bind the names it brings in. A file yields at
@@ -2203,10 +2736,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     /// The body's own scan may not resolve a path that a helper call did.
-    /// Add those files as possible imports at `range`. Oak may not have
-    /// seen every call, so an observation cannot replace an earlier binding
-    /// or establish a value or callee kind. Files this scan already resolved
-    /// keep their ordinary coverage.
+    /// Add those files as possible imports at `range`, a `source()` or a
+    /// call that entered a helper. Oak may not have seen every call, so an
+    /// observation cannot replace an earlier binding or establish a value
+    /// or callee kind. Files this scan already resolved at the call, or
+    /// imported through a helper it entered there, keep their ordinary
+    /// coverage.
     ///
     /// The destination must match the body's global view or the same private
     /// frame (see [`Self::current_frame_identity()`]). If this scan found no
@@ -2261,14 +2796,21 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .iter()
             .filter_map(|file| file.target.as_ref().map(|target| &target.url))
             .collect();
+        // A helper this scan entered at the call imports into the same
+        // global frame as the observed evaluations. A name it imports from
+        // the same file at its exit needs no possible import. Any other
+        // name still does, even from a file the helper sourced, since an
+        // evaluation may source the file again after a later import
+        // replaced that name.
+        let entered: FxHashSet<(&Url, &str)> = match &record.invocation {
+            Some(invocation) if global => invocation.exit_imports(),
+            _ => FxHashSet::default(),
+        };
         let added: Vec<ObservedImport> = observations
             .imports
             .iter()
             .filter(|(file, _)| placement(file.frame).is_some() && !resolved.contains(&file.url))
-            .map(|(file, names)| ObservedImport {
-                file: file.clone(),
-                names: names.clone(),
-            })
+            .filter_map(|(file, names)| ObservedImport::without_global(file, names, &entered))
             .collect();
 
         let site = EffectSite::Witness(range);
@@ -2277,7 +2819,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             let Some(tracked) = placement(import.file.frame) else {
                 continue;
             };
-            for name in &import.names {
+            for name in import.names.iter() {
                 self.note_write_in(tracked, name);
                 self.scan.bound_so_far.possible_write(
                     tracked,
@@ -2409,18 +2951,32 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if self.scan.cursor.dead || self.current_scope != ScopeId::from(0) {
             return;
         }
+        self.scan.escaping_effects += 1;
         match name {
             Some(name) => self.scan.global_writes.insert(name),
             None => self.scan.global_writes.mark_incomplete(),
         }
     }
 
-    /// Report a top-level write the scan can't place, which may land in any
-    /// frame (see [`WriteKinds::UNPLACED`]). `None` makes the report
-    /// incomplete without discarding any known targets. As for global
-    /// writes, calls in function bodies don't contribute.
+    /// Note a write the scan can't place, which may land in any frame (see
+    /// [`WriteKinds::UNPLACED`]). `None` stands for names the scan can't
+    /// identify, without discarding any known targets.
+    ///
+    /// Every caller that an evaluation has suspended takes the write when it
+    /// resumes (see `resume_caller()`), whatever scope makes it. Only
+    /// top-level writes join the file's report: as for global writes, calls
+    /// in function bodies don't contribute.
     fn note_unplaced_write(&mut self, name: Option<&str>) {
-        if self.scan.cursor.dead || self.current_scope != ScopeId::from(0) {
+        if self.scan.cursor.dead {
+            return;
+        }
+        for suspended in &mut self.scan.suspended_writes {
+            match name {
+                Some(name) => suspended.insert(name),
+                None => suspended.mark_incomplete(),
+            }
+        }
+        if self.current_scope != ScopeId::from(0) {
             return;
         }
         match name {
@@ -2429,12 +2985,26 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
+    /// Note the writes of code that runs, or that a competing callee may
+    /// run, in an environment the scan can't identify.
     fn note_unplaced_writes(&mut self, names: &NameSet) {
         if names.is_incomplete() {
+            self.count_unnamed_unplaced_write();
             self.note_unplaced_write(None);
         }
         for name in names.names() {
             self.note_unplaced_write(Some(name));
+        }
+    }
+
+    /// An unplaced write to a name the scan can't identify may escape the
+    /// frame (see `consume_entry_skip()`). The other unplaced writes already
+    /// count: a named target where the scan invalidates it
+    /// (`mark_untracked()`), and an unnamed write a sourced file reports
+    /// through `escapes_unnamed` in `record_source_resolution()`.
+    fn count_unnamed_unplaced_write(&mut self) {
+        if !self.scan.cursor.dead {
+            self.scan.escaping_effects += 1;
         }
     }
 
@@ -2581,6 +3151,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if writes.incomplete().contains(WriteKinds::UNPLACED) {
             self.note_unplaced_write(None);
         }
+        // A write the report can't name may escape the frame like the
+        // named targets above.
+        let escapes_unnamed = writes.incomplete().intersects(escape_kinds) ||
+            (private && writes.incomplete().contains(WriteKinds::GLOBAL));
+        if escapes_unnamed && !self.scan.cursor.dead {
+            self.scan.escaping_effects += 1;
+        }
 
         // Checking whether the file frame is global makes the index depend
         // on loader membership. Avoid that dependency here unless an imported
@@ -2613,8 +3190,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             let callee = callees.get(name).copied().unwrap_or_default();
             let kind = if tracked &&
                 !self.is_vetoed_in(frame, name) &&
-                self.scan.order == ScanOrder::AtSite &&
-                self.scan.write_timing == EvalTiming::Eager
+                self.scan.visit.order == ScanOrder::AtSite &&
+                self.scan.visit.write_timing == EvalTiming::Eager
             {
                 callee.holds_in(global_frame).copied().unwrap_or_default()
             } else {
@@ -2649,7 +3226,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 );
                 continue;
             }
-            let constant = if tracked && self.scan.order == ScanOrder::AtSite {
+            let constant = if tracked && self.scan.visit.order == ScanOrder::AtSite {
                 constants.get(name).and_then(|constant| {
                     let value = constant.holds_in(global_frame)?;
                     Some((value, constant.requires_global_frame))
@@ -2718,6 +3295,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// also report it as [`WriteKinds::NON_EXPORTED`], making importers
     /// invalidate intervening frames the global write can't reach.
     fn possible_global_write(&mut self, name: &str, lazy: bool) {
+        if !self.scan.cursor.dead {
+            self.scan.escaping_effects += 1;
+        }
         let in_blocks = self.in_file_blocks() || self.in_body_blocks();
         if in_blocks && self.resolver.file_frame_is_global() {
             self.possible_write_unsummarized(TrackedFrame::File, name);
@@ -2905,7 +3485,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         } else {
             FlowValue::unknown()
         };
-        let site = if self.scan.enclosing_selection == EffectSelection::Disputed {
+        let site = if self.scan.visit.enclosing_selection == EffectSelection::Disputed {
             EffectSite::Unconfirmed
         } else {
             EffectSite::Witness(range)
@@ -2982,6 +3562,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if self.scan.cursor.dead {
             return;
         }
+        self.scan.escaping_effects += 1;
         self.scan.bound_so_far.mark_untracked(name);
     }
 
@@ -3015,7 +3596,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
     /// Invalidate the values of `names`, each as `invalidate_value()` does,
     /// and record an unknown write if the target list is incomplete.
+    ///
+    /// The scan couldn't place these writes, so they may also reach a
+    /// caller an evaluation has set aside. Each such caller takes them when
+    /// it resumes (see `resume_caller()`).
     fn invalidate_writes(&mut self, names: &NameSet) {
+        if !self.scan.cursor.dead {
+            for suspended in &mut self.scan.suspended_writes {
+                suspended.extend(names.clone());
+            }
+        }
         if names.is_incomplete() {
             self.unknown_write();
         }
@@ -3033,7 +3623,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if let Some(summary) = self.scan.write_summaries.last_mut() {
             summary.mark_incomplete();
         }
-        if self.scan.write_timing == EvalTiming::Lazy {
+        if self.scan.visit.write_timing == EvalTiming::Lazy {
             self.scan.bound_so_far.veto_all(TrackedFrame::Current);
         }
     }
@@ -3104,7 +3694,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Forcing a promise can overwrite even a later assignment, so forgetting
     /// the current value alone isn't enough.
     fn veto_delayed_write_in(&mut self, frame: TrackedFrame, name: &str) {
-        if self.scan.write_timing == EvalTiming::Lazy {
+        if self.scan.visit.write_timing == EvalTiming::Lazy {
             self.scan.bound_so_far.veto(frame, name);
         }
     }
@@ -3227,29 +3817,66 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
-    /// Like an eager `local()` block with a known environment, the helper
-    /// has a fresh frame that catches returns and scans queued hooks before
-    /// it closes. The walk doesn't visit `body` at the call, so it needs no
-    /// local binding sites here. `frame` identifies the same frame in the
-    /// body's own scan (see [`OpenScope::frame`]).
-    pub(super) fn scan_fresh_block(&mut self, body: &AnyRExpression, frame: TextRange) {
-        self.scan.bound_so_far.push_frame(true);
+    /// Bind `formals` in a fresh frame under the defining frame of
+    /// `function`, then scan `body`. Return `None` if the defining frame
+    /// isn't on the lookup chain. The body's result joins the values that
+    /// reach its return target with the last expression's value on paths
+    /// that fall through.
+    ///
+    /// Like an eager `local()` block with a known environment, the frame
+    /// catches returns and runs queued hooks on exit. In `h(g())` or
+    /// `1 + g()`, the call to `g()` is part of a live promise, but its
+    /// body isn't. The body runs eagerly in its own frame.
+    ///
+    /// The walk doesn't visit `body` at the call, so it needs no local
+    /// binding sites here. `frame` identifies the same frame in the body's
+    /// own scan (see [`OpenScope::frame`]).
+    pub(super) fn scan_helper_body(
+        &mut self,
+        function: KnownFunction,
+        body: &AnyRExpression,
+        frame: TextRange,
+        formals: Vec<BoundFormal>,
+    ) -> Option<FlowValue> {
+        let caller = self.enter_defining_frame(function)?;
+        let id = self.scan.frames.fresh();
+        self.scan
+            .bound_so_far
+            .push_frame(true, id, WrittenScope::Function(frame));
         self.scan.write_summaries.push(NameSet::default());
         let watermark = self.scan.deferred_bodies.len();
-        let owner = self.scan.frames.enter();
         self.scan.open_scopes.push(OpenScope {
             kind: ScopeKind::Nse(EvalEnv::Nested, EvalTiming::Eager),
             bindings: BindingSites::new(),
             frame: Some(frame),
         });
-        let end = body.syntax().text_trimmed_range().end();
-        LoopVisitor::<Scan>::in_region(self, Evaluation::Isolated, body, |this| {
-            LoopVisitor::<Scan>::in_return_target(this, end, |this| this.scan_expression(body));
-            this.scan_deferred_bodies_reaching(watermark, None);
+        let result = self.visiting(Visit::helper_body, |this| {
+            for BoundFormal { name, site, value } in formals {
+                this.record_binding(name, site, |_| value);
+            }
+            let end = body.syntax().text_trimmed_range().end();
+            LoopVisitor::<Scan>::in_region(this, Evaluation::Isolated, body, |this| {
+                let result = LoopVisitor::<Scan>::in_return_target(this, end, |this| {
+                    this.scan.returned_values = Some(ReturnedValues::default());
+                    let tail = this.scan_result(body.clone(), ResultUse::Consumed);
+                    let mut returned = this.scan.returned_values.take().unwrap_or_default();
+                    if !this.scan.cursor.dead {
+                        returned.include(tail);
+                    }
+                    returned.0.unwrap_or_else(FlowValue::unknown)
+                });
+                // An exit hook can replace the result with a value the scan
+                // doesn't collect. Keep the effects even if the result is unknown.
+                if this.scan_deferred_bodies_reaching(watermark, None) {
+                    return FlowValue::unknown();
+                }
+                result
+            })
         });
-        self.scan.frames.current = owner;
         self.leave_block();
         self.scan.open_scopes.pop();
+        self.resume_caller(caller);
+        Some(result)
     }
 
     fn is_vetoed(&self, name: &str) -> bool {
@@ -3269,10 +3896,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///
     /// A `true` result also keeps a call from entering a known helper, whose
     /// name is definitely bound here. A `false` result alone doesn't allow
-    /// entry (see [`Self::helper_at_call()`]).
+    /// entry (see [`Self::plan_helper_entry()`]).
     pub(super) fn has_ordinary_rebinding(&self, sym: &str) -> bool {
         let state = &self.scan.bound_so_far;
-        self.scan.order != ScanOrder::AtSite ||
+        self.scan.visit.order != ScanOrder::AtSite ||
             state.is_vetoed_on_path(sym) ||
             state.has_unordered_hooks() ||
             self.scan.super_targets.has_named_target(sym)
@@ -3292,6 +3919,49 @@ fn names_unknown_binding(name: &str) -> bool {
 /// body's own scan and a helper evaluation of the body agree on the frame.
 pub(super) fn frame_identity(function: &RFunctionDefinition) -> TextRange {
     function.syntax().text_trimmed_range()
+}
+
+/// A static value past the folding budget keeps only its lookups.
+fn within_value_budget(value: FlowValue) -> FlowValue {
+    match value {
+        FlowValue::Static(data) if !within_budget(data.value()) => {
+            FlowValue::Other(CalleeKind::NonFunction, data.into_lookups())
+        },
+        value => value,
+    }
+}
+
+/// Whether Oak treats the operands as ordinary call arguments, as in
+/// `1 + g()` and `` `+`(1, g()) ``.
+///
+/// `~` captures its operands. R parses `g() |> h()` as `h(g())`, so `h()`
+/// may force `g()` or capture it like `quote()` does. Oak doesn't match
+/// the left side of the pipe to a parameter of `h()`.
+fn applies_to_operands(operator: RSyntaxToken) -> bool {
+    !matches!(operator.kind(), RSyntaxKind::TILDE | RSyntaxKind::PIPE)
+}
+
+/// The calls and identifiers among `call`'s arguments, by their ranges
+/// without parentheses, when the selected callee declares a result that
+/// folds its arguments. Their visits supply the values the fold reads
+/// (see [`ScopeContext::visited_operand()`]).
+fn folded_operands(call: &RCall, resolution: &CalleeResolution) -> impl Iterator<Item = TextRange> {
+    let folds = resolution.handler().is_some_and(Declaration::has_value);
+    call.arguments()
+        .ok()
+        .filter(|_| folds)
+        .into_iter()
+        .flat_map(|arguments| arguments.items().iter())
+        .flatten()
+        .filter_map(|argument| argument.value())
+        .map(strip_parentheses)
+        .filter(|value| {
+            matches!(
+                value,
+                AnyRExpression::RCall(_) | AnyRExpression::RIdentifier(_)
+            )
+        })
+        .map(|value| value.syntax().text_trimmed_range())
 }
 
 /// The treatment of `quoted`'s arguments when an enclosing `eval()` runs
@@ -3328,9 +3998,9 @@ pub(super) fn evaluated_block_arguments(
     Some(arguments)
 }
 
-/// A call can have several effects. The walk takes `lookups` and `arguments`
-/// from the scan before visiting the arguments. `walk_semantic_call()`
-/// applies the call's own effects after the arguments' writes.
+/// The walk takes the scan's whole record before visiting the arguments
+/// so it knows which expressions to index and where. `walk_semantic_call()`
+/// applies the call's own effects only after the arguments' writes.
 ///
 /// - `arguments`: the per-argument evaluation effects the call resolved to,
 ///   filled in flow order and consumed once by the walk.
@@ -3370,8 +4040,8 @@ pub(super) struct CallRecord {
     /// for the walk to replay here. Taken once by the walk.
     pub(super) invocation: Option<Box<InvocationRecord>>,
     /// The files that evaluations of the enclosing helper sourced at this
-    /// `source()` call and the scan added as possible imports (see
-    /// `scan_observed_imports()`).
+    /// `source()` call, or under the helper they entered at this call, and
+    /// the scan added as possible imports (see `scan_observed_imports()`).
     pub(super) observed_imports: Vec<ObservedImport>,
 }
 
@@ -3485,6 +4155,18 @@ pub(super) struct AttachedPackage {
 /// [`CallContext`]: crate::effects::CallContext
 pub(super) struct ScanBindings<'a, R: ImportsResolver> {
     pub(super) builder: &'a mut SemanticIndexBuilder<R>,
+    /// The argument values of the call whose declared result is folded,
+    /// if any (see [`ScopeContext::visited_operand()`]).
+    pub(super) visited: Option<&'a VisitedOperands>,
+}
+
+impl<'a, R: ImportsResolver> ScanBindings<'a, R> {
+    pub(super) fn new(builder: &'a mut SemanticIndexBuilder<R>) -> Self {
+        Self {
+            builder,
+            visited: None,
+        }
+    }
 }
 
 impl<R: ImportsResolver> ScopeContext for ScanBindings<'_, R> {
@@ -3508,7 +4190,7 @@ impl<R: ImportsResolver> ScopeContext for ScanBindings<'_, R> {
 
     fn environment(&self, name: &str) -> Option<(SelectedEnv, Cow<'_, Lookups>)> {
         let scan = &self.builder.scan;
-        if scan.order != ScanOrder::AtSite || names_unknown_binding(name) {
+        if scan.visit.order != ScanOrder::AtSite || names_unknown_binding(name) {
             return None;
         }
         let (env, lookups) = match scan.bound_so_far.visible_value(name)? {
@@ -3517,7 +4199,9 @@ impl<R: ImportsResolver> ScopeContext for ScanBindings<'_, R> {
             Cow::Borrowed(_) | Cow::Owned(_) => return None,
         };
         let selected = match env {
-            ScanEnv::Frame(frame) if frame == scan.frames.current => SelectedEnv::Caller,
+            ScanEnv::Frame(frame) if frame == scan.bound_so_far.current_frame() => {
+                SelectedEnv::Caller
+            },
             ScanEnv::Global => SelectedEnv::Global,
             ScanEnv::Frame(_) => return None,
         };
@@ -3533,7 +4217,33 @@ impl<R: ImportsResolver> ScopeContext for ScanBindings<'_, R> {
 
     fn static_value(&self, name: &str) -> Option<Result<Cow<'_, StaticValue>, Cow<'_, Lookups>>> {
         let scan = &self.builder.scan;
-        scan.bound_so_far.static_value(name, scan.order)
+        scan.bound_so_far.static_value(name, scan.visit.order)
+    }
+
+    /// `scan_call()` asks the arguments to visit each call or identifier
+    /// that a declared result folds (see `folded_operands()`). An argument
+    /// that didn't run at the call has no visit, so the fold is withheld.
+    fn visited_operand(
+        &self,
+        operand: &AnyRExpression,
+    ) -> Option<Result<Cow<'_, StaticValue>, Cow<'_, Lookups>>> {
+        let visited = self.visited?;
+        if !matches!(
+            operand,
+            AnyRExpression::RCall(_) | AnyRExpression::RIdentifier(_)
+        ) {
+            return None;
+        }
+        let Some(value) = visited.get(operand.syntax().text_trimmed_range()) else {
+            return Some(Err(Cow::Borrowed(Lookups::empty())));
+        };
+        Some(match value {
+            FlowValue::Static(value) => Ok(Cow::Borrowed(value)),
+            FlowValue::Other(_, lookups) | FlowValue::Environment(_, lookups) => {
+                Err(Cow::Borrowed(lookups))
+            },
+            FlowValue::Function(_) => Err(Cow::Borrowed(Lookups::empty())),
+        })
     }
 
     #[cfg(feature = "testing")]
@@ -3605,6 +4315,14 @@ impl Default for FlowState {
 /// What the scan knows about the bindings of one frame.
 #[derive(Clone, Default)]
 struct FrameBindings {
+    /// The frame a [`KnownFunction`] names when it was defined here. The
+    /// level holding a lazy body's inherited bindings has the default id,
+    /// which names no frame.
+    id: FrameId,
+    /// The scope to report in [`LocalLookup::skipped`]. A lazy body's
+    /// inherited bindings share one level with no single scope. Their
+    /// kinds are unknown, so lookup doesn't skip them.
+    scope: Option<WrittenScope>,
     names: NameBoundness,
     /// Values on paths where this frame binds the name. A missing entry for
     /// a bound name means [`FlowValue::unknown()`], not that lookup should
@@ -3885,12 +4603,16 @@ impl FrameBindings {
 
     fn join(&mut self, other: FrameBindings) {
         let FrameBindings {
+            id,
+            scope,
             names,
             values,
             callees,
             lazy_targets,
             untracked_writes,
         } = other;
+        stdext::soft_assert!(self.id == id);
+        stdext::soft_assert!(self.scope == scope);
         self.join_values(&names, values);
         self.join_callees(callees);
         self.names.join(names);
@@ -3962,6 +4684,10 @@ pub(super) struct LocalLookup {
     /// The frame that ends the lookup need not be the function's defining
     /// frame: an alias copies the value into another frame.
     pub(super) function: Option<KnownFunction>,
+    /// The outermost scope where lookup skipped a non-function, even if
+    /// it found no callee. The scan can recognize a non-function where
+    /// typed lookup sees only `Unknown`.
+    pub(super) skipped: Option<WrittenScope>,
 }
 
 impl FlowState {
@@ -3981,6 +4707,9 @@ impl FlowState {
                 let skip = binding.kind.skips(kind);
                 if skip {
                     lookup.producers = lookup.producers.join(binding.producers.clone());
+                    // Frames are visited from the innermost out, so the last
+                    // skipped frame is the outermost.
+                    lookup.skipped = frame.scope.or(lookup.skipped);
                 }
                 let competitor = match kind {
                     UseKind::Function => binding.competitor,
@@ -4005,12 +4734,44 @@ impl FlowState {
         lookup
     }
 
-    fn from_seed(seed: InheritedBindings) -> FlowState {
+    fn from_seed(
+        seed: InheritedBindings,
+        frame: FrameId,
+        scope: Option<WrittenScope>,
+    ) -> FlowState {
+        let own = FrameBindings {
+            id: frame,
+            scope,
+            ..FrameBindings::default()
+        };
         FlowState {
-            chain: vec![Rc::new(FrameBindings::inherited(seed.names)), Rc::default()],
+            chain: vec![Rc::new(FrameBindings::inherited(seed.names)), Rc::new(own)],
             unordered_hooks: seed.unordered_hooks,
             writes: WriteFlow::default(),
         }
+    }
+
+    /// A hook such as `on.exit()` has its own level on the lookup chain
+    /// but runs in its owner's frame. Both levels use the same [`FrameId`].
+    pub(super) fn current_frame(&self) -> FrameId {
+        self.frame(TrackedFrame::Current).id
+    }
+
+    /// The innermost level of the chain that holds `frame`, if that frame
+    /// is still live on this path.
+    fn level_of(&self, frame: FrameId) -> Option<usize> {
+        self.chain.iter().rposition(|level| level.id == frame)
+    }
+
+    /// Set aside the levels above `level`, so that lookup from a function
+    /// defined at `level` can't see them. The levels move without copying
+    /// their bindings. [`Self::resume_levels()`] puts them back.
+    fn suspend_above(&mut self, level: usize) -> Vec<Rc<FrameBindings>> {
+        self.chain.split_off(level + 1)
+    }
+
+    fn resume_levels(&mut self, suspended: Vec<Rc<FrameBindings>>) {
+        self.chain.extend(suspended);
     }
 
     fn frame(&self, frame: TrackedFrame) -> &FrameBindings {
@@ -4038,8 +4799,10 @@ impl FlowState {
     /// Enter a frame whose parent is the current one. A region that may
     /// share the caller's frame keeps the caller's vetoes, because a
     /// delayed write to the caller's binding may then overwrite its own.
-    fn push_frame(&mut self, fresh: bool) {
+    fn push_frame(&mut self, fresh: bool, id: FrameId, scope: WrittenScope) {
         let frame = FrameBindings {
+            id,
+            scope: Some(scope),
             lazy_targets: if fresh {
                 NameSet::default()
             } else {
@@ -4425,33 +5188,78 @@ impl FlowState {
         self.unordered_hooks = true;
     }
 
-    /// Start a fresh scan unit without inherited bindings or restrictions.
-    /// See `begin_scan()`.
-    fn clear(&mut self) {
+    /// Start a scan with no inherited bindings or restrictions.
+    fn clear(&mut self, frame: FrameId, scope: WrittenScope) {
         *self = FlowState::default();
+        let bottom = self.frame_mut(TrackedFrame::File);
+        bottom.id = frame;
+        bottom.scope = Some(scope);
     }
 }
 
-/// Eager bodies have no arena scope yet. Only a binding owner enters a
-/// frame, so deferred code such as `on.exit()` uses its owner's identity.
+/// A scope ID can't identify a frame. The walk hasn't allocated scopes for
+/// eager bodies yet, and two calls to the same helper need distinct frames.
 #[derive(Default)]
-pub(super) struct Frames {
-    current: FrameId,
-    next: usize,
-}
+pub(super) struct FrameIds(usize);
 
-impl Frames {
-    fn enter(&mut self) -> FrameId {
-        self.next += 1;
-        std::mem::replace(&mut self.current, FrameId(self.next))
+impl FrameIds {
+    fn fresh(&mut self) -> FrameId {
+        self.0 += 1;
+        FrameId(self.0)
     }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct FrameId(usize);
+pub(super) struct FrameId(usize);
+
+/// A scope in the source, identified by kind and range. The scan can
+/// enter it before the walk allocates a scope ID, and each execution
+/// gets a different [`FrameId`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WrittenScope {
+    File,
+    /// A function body, by the range of its definition ([`frame_identity()`]).
+    Function(TextRange),
+    /// An NSE body, by the range of its argument.
+    Block(TextRange),
+}
+
+impl WrittenScope {
+    pub(super) fn of(kind: ScopeKind, range: TextRange) -> Self {
+        match kind {
+            ScopeKind::File => Self::File,
+            ScopeKind::Function => Self::Function(range),
+            ScopeKind::Nse(..) | ScopeKind::UnidentifiedNested(_) => Self::Block(range),
+        }
+    }
+
+    /// Both scopes must lie on the same lexical chain.
+    pub(super) fn outermost(self, other: Self) -> Self {
+        if self.encloses(other) {
+            self
+        } else {
+            other
+        }
+    }
+
+    /// In `local(function(p) p())`, the block encloses the function even
+    /// though both have the same range.
+    fn encloses(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::File, _) => true,
+            (_, Self::File) => false,
+            (Self::Function(outer), Self::Block(inner)) => {
+                outer != inner && outer.contains_range(inner)
+            },
+            (Self::Block(outer), Self::Function(inner)) |
+            (Self::Function(outer), Self::Function(inner)) |
+            (Self::Block(outer), Self::Block(inner)) => outer.contains_range(inner),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ScanEnv {
+pub(super) enum ScanEnv {
     Frame(FrameId),
     Global,
 }
@@ -4462,7 +5270,7 @@ enum ScanEnv {
 /// block's `p` holds `"a.R"` when present, and a read joins it with the
 /// parent's value on the paths where it's absent.
 #[derive(Clone, Debug)]
-enum FlowValue {
+pub(super) enum FlowValue {
     /// Bound to a value static evaluation found exactly.
     Static(StaticValue),
     /// A frame identified on every path reaching this binding.
@@ -4486,16 +5294,47 @@ enum FlowValue {
 /// Each scan and each block frame gets a fresh `FrameId`. Neither part of
 /// the identity is valid outside the scan that recorded it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct KnownFunction {
+pub(crate) struct KnownFunction {
     range: TextRange,
     frame: FrameId,
+}
+
+impl KnownFunction {
+    pub(super) fn range(&self) -> TextRange {
+        self.range
+    }
 }
 
 impl FlowValue {
     /// No evaluation determines the binding's current value, so earlier
     /// evaluation lookups no longer apply.
-    fn unknown() -> FlowValue {
+    pub(super) fn unknown() -> FlowValue {
         FlowValue::Other(CalleeKind::Unknown, Lookups::default())
+    }
+
+    /// Keep the result's lookups, but don't carry function identities or
+    /// `ScanEnv::Frame` values across a helper return. An interrupted
+    /// evaluation also gives an unknown result, even if all completed
+    /// paths agree.
+    pub(super) fn into_helper_result(self, interrupted: bool) -> FlowValue {
+        match self {
+            value @ (FlowValue::Function(_) | FlowValue::Environment(ScanEnv::Frame(_), _)) => {
+                FlowValue::Other(CalleeKind::Unknown, value.into_lookups())
+            },
+            value if interrupted => FlowValue::Other(CalleeKind::Unknown, value.into_lookups()),
+            value => value,
+        }
+    }
+
+    /// The same value, also depending on `lookups`. A function keeps no
+    /// lookups, so it becomes unknown.
+    pub(super) fn with_lookups(self, lookups: Lookups) -> FlowValue {
+        match self {
+            FlowValue::Static(value) => FlowValue::Static(value.join_lookups(lookups)),
+            FlowValue::Environment(env, own) => FlowValue::Environment(env, own.join(lookups)),
+            FlowValue::Other(kind, own) => FlowValue::Other(kind, own.join(lookups)),
+            FlowValue::Function(_) => FlowValue::Other(CalleeKind::Unknown, lookups),
+        }
     }
 
     fn is_unknown(&self) -> bool {
@@ -4557,6 +5396,136 @@ impl From<Result<StaticValue, Lookups>> for FlowValue {
     }
 }
 
+/// How the scan treats the code it is visiting.
+/// [`SemanticIndexBuilder::visiting()`] restores the enclosing visit as a
+/// whole. Each body constructor names every field so it must say which
+/// settings the body inherits.
+#[derive(Clone, Copy)]
+pub(super) struct Visit {
+    order: ScanOrder,
+    /// Whether a write can overwrite a later assignment to the same name.
+    write_timing: EvalTiming,
+    /// In a live argument or operand, delayed writes alone don't rule out
+    /// helper entry (see [`SemanticIndexBuilder::runs_at_scan_point()`]).
+    live_promise: Option<LivePromise>,
+    /// A `source()` in the value of `delayedAssign()` may run later or
+    /// never, so its imports can't rule out earlier bindings. Ordinary
+    /// arguments affect `write_timing` too, but don't set this flag because
+    /// Oak treats unannotated callees as strict.
+    in_delayed_value: bool,
+    /// The strongest restriction on callee effects inherited from enclosing
+    /// eager arguments.
+    enclosing_selection: EffectSelection,
+}
+
+impl Visit {
+    /// A lazy body starts a fresh scan like the file itself. It doesn't
+    /// inherit the visit at its definition.
+    pub(super) fn unit() -> Self {
+        Self {
+            order: ScanOrder::AtSite,
+            write_timing: EvalTiming::Eager,
+            live_promise: None,
+            in_delayed_value: false,
+            enclosing_selection: EffectSelection::Settled,
+        }
+    }
+
+    /// Even inside a promise, Oak evaluates the helper body eagerly at the
+    /// call. Restrictions on the call's effects still apply to the body.
+    fn helper_body(self) -> Self {
+        Self {
+            order: self.order,
+            write_timing: EvalTiming::Eager,
+            live_promise: None,
+            in_delayed_value: self.in_delayed_value,
+            enclosing_selection: self.enclosing_selection,
+        }
+    }
+
+    /// A hook runs when its owner exits, but the restrictions on scan order,
+    /// writes and callee effects at registration still apply.
+    fn hook(self, queued: Self) -> Self {
+        Self {
+            order: queued.order,
+            write_timing: queued.write_timing,
+            live_promise: self.live_promise,
+            in_delayed_value: self.in_delayed_value,
+            enclosing_selection: queued.enclosing_selection,
+        }
+    }
+
+    /// A nested call's eager bodies and `bquote()` holes don't inherit the
+    /// enclosing promise's liveness.
+    ///
+    /// Only disagreement about how callees treat this argument can make
+    /// its effects less certain. Disagreement about another argument or
+    /// the call's own effects doesn't change how this argument runs.
+    fn actual(self, actual: &Actual, selection: EffectSelection) -> Self {
+        let enclosing_selection = if actual.uncertain {
+            self.enclosing_selection.max(selection)
+        } else {
+            self.enclosing_selection
+        };
+        Self {
+            live_promise: None,
+            enclosing_selection,
+            ..self
+        }
+    }
+
+    fn value(self, delayed: bool) -> Self {
+        Self {
+            in_delayed_value: self.in_delayed_value || delayed,
+            ..self
+        }
+    }
+
+    fn live(self, live_promise: Option<LivePromise>) -> Self {
+        Self {
+            live_promise,
+            ..self
+        }
+    }
+
+    /// For editor lookup, Oak indexes a promise where it appears. Even a
+    /// [`LivePromise`] can write later. In `f(x <- 1); x <- 2`, R may force
+    /// the argument after the second assignment.
+    fn promise(self) -> Self {
+        Self {
+            write_timing: EvalTiming::Lazy,
+            ..self
+        }
+    }
+
+    fn unordered(self) -> Self {
+        Self {
+            order: ScanOrder::Unordered,
+            ..self
+        }
+    }
+
+    /// For an unannotated operator, scan each operand as a call argument.
+    /// Oak can enter `g()` in `1 + g()` just as in `` `+`(1, g()) ``.
+    fn operand(self) -> Self {
+        let eager = self.write_timing == EvalTiming::Eager;
+        self.live(self.live_promise.or(eager.then_some(LivePromise::Operand)))
+            .promise()
+    }
+
+    /// Oak doesn't enter `g()` in `1 + (y ~ g())` or `g() |> quote()`
+    /// (see [`applies_to_operands()`]). In `h(y ~ g())` and `h(g() |> quote())`,
+    /// the operands stay part of the live argument, so Oak can enter `g()`
+    /// even though R doesn't call it.
+    fn unapplied_operand(self) -> Self {
+        self.live(
+            self.live_promise
+                .filter(|live| matches!(live, LivePromise::Argument)),
+        )
+        .promise()
+    }
+}
+
 /// Can a lexical lookup use this point in source order? A repeated loop
 /// header, a default forced later, and an unidentified environment cannot.
 /// None of those by itself installs an outstanding write.
@@ -4613,6 +5582,15 @@ impl Actual {
             // enclosing evaluation has ended.
             Some(ResolvedArgumentEffect::EvalQ { .. }) => ReturnBoundary::Catches,
         }
+    }
+
+    /// The scan can use the visit's result only if all candidates treat
+    /// the argument as ordinary and Oak places it at this call.
+    fn supplies_operand(&self) -> bool {
+        !self.uncertain &&
+            !self.delayed_value &&
+            self.effect.is_none() &&
+            self.placement == ActualPlacement::Selected
     }
 
     /// Under the selected callee, neither quoted code nor a deferred body
@@ -4679,6 +5657,127 @@ pub(super) struct OpenScope {
     pub(super) frame: Option<TextRange>,
 }
 
+/// The part of the scan's state that belongs to a caller an evaluation
+/// doesn't enclose, set aside by `enter_defining_frame()`.
+pub(super) struct SuspendedCaller {
+    levels: Vec<Rc<FrameBindings>>,
+    scopes: Vec<OpenScope>,
+    summaries: Vec<NameSet>,
+}
+
+/// An argument or operand that Oak treats as running at the call site
+/// despite its delayed writes. Only a live argument keeps the operands of
+/// `~` and `|>` live (see [`Visit::unapplied_operand()`]).
+#[derive(Clone, Copy)]
+pub(super) enum LivePromise {
+    /// An ordinary argument, as in `h({ g() })` (see
+    /// [`ResultUse::runs_at_call()`]).
+    Argument,
+    /// An operator operand outside a live argument, as in `1 + g()`.
+    /// In `h(1 + g())`, both operands stay part of the live argument.
+    Operand,
+}
+
+/// What the expression around a call or branch does with its value.
+#[derive(Clone, Copy)]
+pub(super) enum ResultUse<'a> {
+    /// Nothing reads the value, as for a statement that isn't last.
+    Discarded,
+    /// An assignment binds the value to this name.
+    Binding(&'a str),
+    /// The value is the result of a helper body the scan is evaluating.
+    Consumed,
+    /// The value is a call's actual that an effect or a helper's formal
+    /// reads (see `scan_call_effects()`).
+    Operand,
+    /// In `print(g())` the scan doesn't need the value of `g()`, but it
+    /// still enters the helper for its effects, just as it would apply a
+    /// direct `source()` in that argument.
+    Argument,
+    /// The call itself is the replacement target. In `f(x) <- v`, R calls
+    /// `` `f<-`() ``, not `f()`. The scan visits the arguments without
+    /// planning entry into `f()`. Counting this as a refusal would make
+    /// an enclosing helper's result unknown.
+    Replaced,
+}
+
+impl ResultUse<'_> {
+    fn is_used(self) -> bool {
+        !matches!(self, Self::Discarded | Self::Argument | Self::Replaced)
+    }
+
+    /// Whether `scan_operand()` makes the argument visit live, so that a
+    /// helper called in it may be entered although the argument's own
+    /// writes are delayed, as in a promise.
+    pub(super) fn runs_at_call(self) -> bool {
+        matches!(self, Self::Operand | Self::Argument)
+    }
+}
+
+/// Argument values for one call's effects and helper entry, keyed by the
+/// range of each argument call or identifier without surrounding
+/// parentheses. Each is the value where the argument ran. Discard the set
+/// with the enclosing call so a later visit to the same syntax can't reuse
+/// an earlier result.
+#[derive(Default)]
+pub(super) struct VisitedOperands(FxHashMap<TextRange, FlowValue>);
+
+impl VisitedOperands {
+    fn insert(&mut self, range: TextRange, value: FlowValue) {
+        self.0.insert(range, value);
+    }
+
+    pub(super) fn take(&mut self, range: TextRange) -> Option<FlowValue> {
+        self.0.remove(&range)
+    }
+
+    fn get(&self, range: TextRange) -> Option<&FlowValue> {
+        self.0.get(&range)
+    }
+}
+
+/// An argument's value at the start of the call, or the site of a call or
+/// identifier whose visit supplies the value.
+pub(super) enum ActualValue {
+    Read(FlowValue),
+    /// A call, matched by its range without parentheses.
+    Visited(TextRange),
+    /// An identifier, matched by its range without parentheses. Taking
+    /// its value records the read (see `take_actual()`).
+    VisitedName(TextRange),
+}
+
+impl ActualValue {
+    pub(super) fn visited(&self) -> Option<TextRange> {
+        match self {
+            Self::Read(_) => None,
+            Self::Visited(range) | Self::VisitedName(range) => Some(*range),
+        }
+    }
+}
+
+/// A formal of a helper the scan enters, with the site of its parameter
+/// and the value of its actual.
+pub(super) struct BoundFormal {
+    pub(super) name: String,
+    pub(super) site: TextRange,
+    pub(super) value: FlowValue,
+}
+
+/// Join explicit and declared early returns at the helper's own target.
+/// The last expression contributes only on paths that fall through.
+#[derive(Default)]
+pub(super) struct ReturnedValues(Option<FlowValue>);
+
+impl ReturnedValues {
+    fn include(&mut self, value: FlowValue) {
+        self.0 = Some(match self.0.take() {
+            Some(joined) => joined.join(value),
+            None => value,
+        });
+    }
+}
+
 /// An attach evaluated outside a lazy scope and tracked across the file.
 /// The range in `site`, when present, tells diagnostics where to point.
 /// Only `occurrence` identifies the evaluation.
@@ -4718,10 +5817,9 @@ pub(super) struct DeferredBody {
     /// Call-site boundness. The drain adds the owner's final restrictions
     /// (see `scan_deferred_bodies()`).
     entry: BodyScan,
-    /// Call-site restrictions still apply to the body's own statements.
-    order: ScanOrder,
-    write_timing: EvalTiming,
-    enclosing_selection: EffectSelection,
+    /// [`Visit::hook()`] uses the restrictions in effect when the owner
+    /// registered the hook.
+    visit: Visit,
 }
 
 /// All definitions in a scope, collected by the scan pass before the
@@ -4865,8 +5963,17 @@ impl BackEdge {
 impl<R: ImportsResolver> LoopVisitor<Scan> for SemanticIndexBuilder<R> {
     type State = ScanPredecessor;
     type Mark = bool;
+    /// A nested function body or evaluated body catches its own returns,
+    /// so the values they return don't reach the helper being evaluated.
+    type TargetMark = Option<ReturnedValues>;
     fn visit_other(&mut self, expr: &AnyRExpression) {
         self.scan_expression_inner(expr);
+    }
+    fn open_return_target(&mut self) -> Option<ReturnedValues> {
+        self.scan.returned_values.take()
+    }
+    fn close_return_target(&mut self, outer: Option<ReturnedValues>) {
+        self.scan.returned_values = outer;
     }
     fn cursor(&mut self) -> &mut Cursor<Self::State> {
         &mut self.scan.cursor
@@ -4968,7 +6075,7 @@ impl<R: ImportsResolver> LoopVisitor<Scan> for SemanticIndexBuilder<R> {
         }
     }
     fn repeated(&mut self, expr: &AnyRExpression) {
-        self.without_lookup_point(|this| this.scan_expression(expr));
+        self.visiting(Visit::unordered, |this| this.scan_expression(expr));
     }
 }
 
@@ -4994,6 +6101,7 @@ mod tests {
     use super::StaticValue;
     use super::TrackedFrame;
     use super::UseKind;
+    use super::WrittenScope;
     use crate::builder::body_names::tests::first_function;
     use crate::builder::super_targets;
     use crate::builder::SemanticIndexBuilder;
@@ -5083,7 +6191,11 @@ mod tests {
         };
         let mut state = FlowState::default();
         write(&mut state, "p", path("a.R"));
-        state.push_frame(true);
+        state.push_frame(
+            true,
+            FrameId::default(),
+            WrittenScope::Block(TextRange::default()),
+        );
         assert!(matches!(
             state.static_value("p", ScanOrder::AtSite),
             Some(Ok(Cow::Borrowed(_)))
@@ -5114,7 +6226,11 @@ mod tests {
     fn test_body_seed_answers_possibly_bound_outside_its_names() {
         // Three entries are too many to copy for this short body.
         let outer = state_binding(&["x", "y", "w"]);
-        let body = FlowState::from_seed(outer.body_seed(&first_function("function() x + u")));
+        let body = FlowState::from_seed(
+            outer.body_seed(&first_function("function() x + u")),
+            FrameId::default(),
+            None,
+        );
 
         assert!(body.is_bound("x"));
         assert!(!body.may_be_bound("u"));
@@ -5127,7 +6243,11 @@ mod tests {
     #[test]
     fn test_body_seed_copies_few_entries() {
         let outer = state_binding(&["y"]);
-        let body = FlowState::from_seed(outer.body_seed(&first_function("function() x + u")));
+        let body = FlowState::from_seed(
+            outer.body_seed(&first_function("function() x + u")),
+            FrameId::default(),
+            None,
+        );
 
         assert!(body.is_bound("y"));
         assert!(!body.may_be_bound("z"));
@@ -5356,7 +6476,11 @@ mod tests {
     #[test]
     fn test_restricted_seed_and_owner_changes() {
         let owner = state_binding(&["assign", "c", "x", "y", "z"]);
-        let body = FlowState::from_seed(owner.body_seed(&first_function("function() x")));
+        let body = FlowState::from_seed(
+            owner.body_seed(&first_function("function() x")),
+            FrameId::default(),
+            None,
+        );
         assert!(body.may_be_bound("assign"));
         let mut hook = FlowState::default();
         hook.inherit_restrictions(&owner);

@@ -8844,10 +8844,16 @@ fn test_nested_disputed_local() {
 
 #[test]
 fn test_local_helpers_keep_exports() {
-    for use_site in [
-        "source(helper('a.R'))",
-        "assign(helper('q'), v)",
-        "evalq(x <- 1, helper_env())",
+    // `helper('a.R')` returns `'a.R'`, so the source is resolved and depends
+    // on the lookup of `source`, as `source('a.R')` would.
+    for (use_site, dependencies) in [
+        ("source(helper('a.R'))", vec![(
+            "source",
+            "source(helper('a.R'))",
+            CalleeUsage::Effects,
+        )]),
+        ("assign(helper('q'), v)", vec![]),
+        ("evalq(x <- 1, helper_env())", vec![]),
     ] {
         let name = if use_site.starts_with("evalq") {
             "helper_env"
@@ -8861,7 +8867,7 @@ fn test_local_helpers_keep_exports() {
                 export_value(&index, "root"),
                 callee_dependencies(&index, &source)
             ),
-            (Some(&path_value("x")), vec![])
+            (Some(&path_value("x")), dependencies)
         );
     }
 }
