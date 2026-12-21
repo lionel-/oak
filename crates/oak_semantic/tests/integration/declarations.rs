@@ -33,6 +33,8 @@ use oak_semantic::stubs::ParsedStub;
 use oak_semantic::value::Value;
 use oak_semantic::ExportFact;
 use oak_semantic::ImportsResolver;
+use oak_semantic::SourceContext;
+use oak_semantic::SourceMiss;
 use oak_semantic::SourceResolution;
 
 use crate::common::build_with;
@@ -2739,8 +2741,12 @@ fn tilde_stub(package: &str) -> ParsedStub {
 struct TableResolver<'a>(&'a DeclarationTable);
 
 impl ImportsResolver for TableResolver<'_> {
-    fn resolve_source(&mut self, _path: &str) -> Option<SourceResolution> {
-        None
+    fn resolve_source(
+        &mut self,
+        _path: &str,
+        _context: SourceContext,
+    ) -> Result<SourceResolution, SourceMiss> {
+        Err(SourceMiss::NotFound)
     }
 
     fn resolve_effects(&mut self, name: &str, _: UseKind, attached: &[String]) -> ImportedEffects {
@@ -2805,8 +2811,12 @@ impl ImportsResolver for TableResolver<'_> {
 struct LooseFilter<'a>(TableResolver<'a>);
 
 impl ImportsResolver for LooseFilter<'_> {
-    fn resolve_source(&mut self, path: &str) -> Option<SourceResolution> {
-        self.0.resolve_source(path)
+    fn resolve_source(
+        &mut self,
+        path: &str,
+        context: SourceContext,
+    ) -> Result<SourceResolution, SourceMiss> {
+        self.0.resolve_source(path, context)
     }
 
     fn resolve_effects(
@@ -2847,8 +2857,12 @@ impl ImportsResolver for LooseFilter<'_> {
 struct WithoutAttachLookup<'a>(TableResolver<'a>);
 
 impl ImportsResolver for WithoutAttachLookup<'_> {
-    fn resolve_source(&mut self, path: &str) -> Option<SourceResolution> {
-        self.0.resolve_source(path)
+    fn resolve_source(
+        &mut self,
+        path: &str,
+        context: SourceContext,
+    ) -> Result<SourceResolution, SourceMiss> {
+        self.0.resolve_source(path, context)
     }
 
     fn resolve_effects(
@@ -2883,8 +2897,12 @@ impl ImportsResolver for WithoutAttachLookup<'_> {
 struct IncompleteResolver<'a>(TableResolver<'a>);
 
 impl ImportsResolver for IncompleteResolver<'_> {
-    fn resolve_source(&mut self, path: &str) -> Option<SourceResolution> {
-        self.0.resolve_source(path)
+    fn resolve_source(
+        &mut self,
+        path: &str,
+        context: SourceContext,
+    ) -> Result<SourceResolution, SourceMiss> {
+        self.0.resolve_source(path, context)
     }
 
     fn resolve_effects(

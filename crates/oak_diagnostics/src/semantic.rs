@@ -1,8 +1,9 @@
 use biome_rowan::TextRange;
+use oak_db::AnalysisLimitFinding;
 use oak_semantic::semantic_index::AmbiguityReason;
 use oak_semantic::semantic_index::SemanticDiagnostic;
 
-use crate::source_cycle;
+use crate::analysis_limit;
 use crate::Annotation;
 use crate::Diagnostic;
 use crate::DiagnosticKind;
@@ -31,10 +32,11 @@ pub(crate) fn report(diagnostic: &SemanticDiagnostic) -> Diagnostic {
         SemanticDiagnostic::UninstalledPackage { package, range } => {
             uninstalled_package(package, *range)
         },
-        // `File::diagnostics()` turns this record into
-        // `DiagnosticFinding::SourceCycle`, which names the file's loader.
-        // Without that fact, report the cause that holds for every loader.
-        SemanticDiagnostic::SourceCycle => source_cycle::report(None),
+        // The marker of a rebuilt index, which `File::diagnostics()` reports
+        // as an analysis limit with its loader. A raw record has none.
+        SemanticDiagnostic::SourceCycle => {
+            analysis_limit::report(&AnalysisLimitFinding::RebuiltWithoutImports { loader: None })
+        },
     }
 }
 

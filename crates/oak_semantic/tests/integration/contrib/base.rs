@@ -49,6 +49,8 @@ use oak_semantic::ExportFact;
 use oak_semantic::ExportWrites;
 use oak_semantic::ImportsResolver;
 use oak_semantic::NoopImportsResolver;
+use oak_semantic::SourceContext;
+use oak_semantic::SourceMiss;
 use oak_semantic::SourceResolution;
 use oak_semantic::WriteKinds;
 use url::Url;
@@ -98,8 +100,12 @@ fn helper_resolution() -> SourceResolution {
 struct ConstResolver(SourceResolution);
 
 impl ImportsResolver for ConstResolver {
-    fn resolve_source(&mut self, _path: &str) -> Option<SourceResolution> {
-        Some(self.0.clone())
+    fn resolve_source(
+        &mut self,
+        _path: &str,
+        _context: SourceContext,
+    ) -> Result<SourceResolution, SourceMiss> {
+        Ok(self.0.clone())
     }
 
     fn resolve_effects(&mut self, name: &str, _: UseKind, _: &[String]) -> ImportedEffects {
@@ -117,8 +123,12 @@ impl ImportsResolver for ConstResolver {
 struct MapResolver(std::collections::HashMap<String, SourceResolution>);
 
 impl ImportsResolver for MapResolver {
-    fn resolve_source(&mut self, path: &str) -> Option<SourceResolution> {
-        self.0.get(path).cloned()
+    fn resolve_source(
+        &mut self,
+        path: &str,
+        _context: SourceContext,
+    ) -> Result<SourceResolution, SourceMiss> {
+        self.0.get(path).cloned().ok_or(SourceMiss::NotFound)
     }
 
     fn resolve_effects(&mut self, name: &str, _: UseKind, _: &[String]) -> ImportedEffects {
@@ -137,8 +147,12 @@ struct DirResolver {
 }
 
 impl ImportsResolver for DirResolver {
-    fn resolve_source(&mut self, _path: &str) -> Option<SourceResolution> {
-        None
+    fn resolve_source(
+        &mut self,
+        _path: &str,
+        _context: SourceContext,
+    ) -> Result<SourceResolution, SourceMiss> {
+        Err(SourceMiss::NotFound)
     }
 
     fn resolve_source_dir(&mut self, _path: &str, walk: DirWalk) -> Vec<SourceResolution> {
@@ -159,8 +173,12 @@ struct MultiFileResolver {
 }
 
 impl ImportsResolver for MultiFileResolver {
-    fn resolve_source(&mut self, path: &str) -> Option<SourceResolution> {
-        self.sources.get(path).cloned()
+    fn resolve_source(
+        &mut self,
+        path: &str,
+        _context: SourceContext,
+    ) -> Result<SourceResolution, SourceMiss> {
+        self.sources.get(path).cloned().ok_or(SourceMiss::NotFound)
     }
 
     fn resolve_effects(&mut self, name: &str, _: UseKind, _: &[String]) -> ImportedEffects {
@@ -183,8 +201,12 @@ impl ImportsResolver for MultiFileResolver {
 struct PositionResolver;
 
 impl ImportsResolver for PositionResolver {
-    fn resolve_source(&mut self, _path: &str) -> Option<SourceResolution> {
-        None
+    fn resolve_source(
+        &mut self,
+        _path: &str,
+        _context: SourceContext,
+    ) -> Result<SourceResolution, SourceMiss> {
+        Err(SourceMiss::NotFound)
     }
 
     fn resolve_effects(&mut self, name: &str, _: UseKind, _: &[String]) -> ImportedEffects {
@@ -4265,8 +4287,12 @@ fn test_value_accepted_wrong_environment_alias() {
 struct ConditionalValueResolver;
 
 impl ImportsResolver for ConditionalValueResolver {
-    fn resolve_source(&mut self, _path: &str) -> Option<SourceResolution> {
-        None
+    fn resolve_source(
+        &mut self,
+        _path: &str,
+        _context: SourceContext,
+    ) -> Result<SourceResolution, SourceMiss> {
+        Err(SourceMiss::NotFound)
     }
 
     fn attach_lookup(

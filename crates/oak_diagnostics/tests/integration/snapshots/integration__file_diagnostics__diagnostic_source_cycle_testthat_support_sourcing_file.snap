@@ -2,9 +2,9 @@
 source: crates/oak_diagnostics/tests/integration/file_diagnostics.rs
 expression: "render(\"w/pkg/tests/testthat/helper.R\", TESTTHAT_BACK_EDGE_SOURCING,\nhelper.reports(&db))"
 ---
-warning[source-cycle]: This file is part of a loading cycle.
-                       testthat already loads `helper*.R` and `setup*.R` before your tests. Check for a `source()` call that loads one of them again.
-                       Oak may miss definitions from other files.
+warning[analysis-limit]: Oak found a loading cycle and analyzed this file without imports, so it may have missed definitions.
+                         testthat already loads `helper*.R` and `setup*.R` before your tests.
+                         Rename and diagnostics that depend on this analysis are disabled across the workspace.
  --> w/pkg/tests/testthat/helper.R:1:1
   |
 1 | library(pkga)

@@ -395,7 +395,8 @@ impl FileLoadLayers {
     }
 
     /// True only when the cycle handler recovers [`File::cross_file_layers()`].
-    /// [`File::diagnostics()`] reports `SourceCycle` when true. Files that
+    /// [`File::diagnostics()`] reports `SourceCycle` for this recovery unless
+    /// [`File::semantic_index()`] also rebuilt the file. Files that
     /// inherit recovered layers are downstream from the cycle and don't see
     /// this flag.
     pub(crate) fn recovered_source_cycle(&self) -> bool {

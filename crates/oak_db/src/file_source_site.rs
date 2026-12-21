@@ -31,7 +31,11 @@ impl SourceSite {
     }
 
     /// The workspace file the sourced path resolved to. `None` when the path
-    /// didn't resolve, or resolved outside the workspace.
+    /// didn't resolve, resolved outside the workspace, or names this file
+    /// from deferred code (see [`SemanticIndex::deferred_self_reload()`]),
+    /// so `None` alone doesn't mean the file is missing.
+    ///
+    /// [`SemanticIndex::deferred_self_reload()`]: oak_semantic::semantic_index::SemanticIndex::deferred_self_reload
     pub fn target(&self) -> Option<File> {
         self.target
     }
@@ -67,7 +71,8 @@ impl File {
     /// target. A file sourced by a file this one sources gets no entry.
     ///
     /// A call whose path is known but has no matching file is kept so a
-    /// consumer can report the path. This is the decoded string found by
+    /// consumer can report the path. So is a deferred reload of this file,
+    /// which matches a file the scan doesn't follow. This is the decoded string found by
     /// static evaluation, whether written as a literal or read from a binding.
     ///
     /// No `cycle_result`: `semantic_index` construction does not call this query.
@@ -161,25 +166,54 @@ fn collect_targets<'a>(
 /// For each workspace target, the files that source it in any scope, sorted by path.
 #[salsa::tracked(returns(ref))]
 fn sourcing_files_by_target(db: &dyn Db) -> FxHashMap<File, Vec<File>> {
-    reverse_targets(db, |file| file.source_targets(db))
+    reverse_targets(db, |file| file.source_targets(db).iter().copied())
 }
 
 /// File-scope callers by target, in the same order as [`sourcing_files_by_target`].
 #[salsa::tracked(returns(ref))]
 fn top_level_sourcing_files_by_target(db: &dyn Db) -> FxHashMap<File, Vec<File>> {
-    reverse_targets(db, |file| file.top_level_source_targets(db))
+    reverse_targets(db, |file| file.top_level_source_targets(db).iter().copied())
 }
 
-/// Sort and deduplicate callers by path for both reverse maps. Workspace file
+/// Maps each target in [`File::observed_private_targets()`] to its callers
+/// in path order. Rename and the unknown-name check need to know which
+/// files are connected. Lookup can't use this map because it doesn't say
+/// which frame the target runs in.
+///
+/// This query reads semantic indexes but needs no `cycle_result` because
+/// [`File::semantic_index()`] never calls it.
+#[salsa::tracked(returns(ref))]
+pub(crate) fn private_callers_by_target(db: &dyn Db) -> FxHashMap<File, Vec<File>> {
+    reverse_targets(db, |file| file.observed_private_targets(db))
+}
+
+impl File {
+    /// The workspace files in [`SemanticIndex::observed_private_sources()`].
+    /// A target can also have a [`SourceSite`] if another call in this file
+    /// sources it.
+    ///
+    /// [`SemanticIndex::observed_private_sources()`]: oak_semantic::semantic_index::SemanticIndex::observed_private_sources
+    pub(crate) fn observed_private_targets<'db>(
+        self,
+        db: &'db dyn Db,
+    ) -> impl Iterator<Item = File> + use<'db> {
+        self.semantic_index(db)
+            .observed_private_sources()
+            .iter()
+            .filter_map(|url| db.file_by_path(&FilePath::from_url(url)))
+    }
+}
+
+/// Sort and deduplicate callers by path for each reverse map. Workspace file
 /// order is not stable; a change in that order must not prevent backdating.
-fn reverse_targets<'db>(
-    db: &'db dyn SourceDb,
-    targets: impl Fn(File) -> &'db [File],
+fn reverse_targets<Targets: Iterator<Item = File>>(
+    db: &dyn SourceDb,
+    targets: impl Fn(File) -> Targets,
 ) -> FxHashMap<File, Vec<File>> {
     let mut by_target: FxHashMap<File, Vec<File>> = FxHashMap::default();
 
     for &file in crate::workspace_files(db) {
-        for &target in targets(file) {
+        for target in targets(file) {
             by_target.entry(target).or_default().push(file);
         }
     }

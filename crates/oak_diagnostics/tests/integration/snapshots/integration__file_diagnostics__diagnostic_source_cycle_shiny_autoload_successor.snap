@@ -2,9 +2,9 @@
 source: crates/oak_diagnostics/tests/integration/file_diagnostics.rs
 expression: "render(\"w/R/b.R\", BACK_EDGE_SUCCESSOR, b.reports(&db))"
 ---
-warning[source-cycle]: This file is part of a loading cycle.
-                       This Shiny app already loads its `global.R` and `R/` files through `shiny::loadSupport()`. Check for a `source()` call that loads one of them again.
-                       Oak may miss definitions from other files.
+warning[analysis-limit]: Oak found a loading cycle and analyzed this file without imports, so it may have missed definitions.
+                         This Shiny app already loads its `global.R` and `R/` files through `shiny::loadSupport()`.
+                         Rename and diagnostics that depend on this analysis are disabled across the workspace.
  --> w/R/b.R:1:1
   |
 1 | library(pkgb)

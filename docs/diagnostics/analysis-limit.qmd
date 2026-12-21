@@ -1,0 +1,82 @@
+---
+title: "`analysis-limit`"
+description: "Oak couldn't finish analyzing how this file loads other files, so it may have missed definitions."
+---
+
+## Why did Oak warn me?
+
+Oak follows `source()` calls to find the definitions a file brings in. It may miss some definitions if it reaches a limit while analyzing a helper call or finds a cycle in how files load each other.
+
+### A helper call reached a work limit
+
+When a helper function calls `source()`, Oak can use the arguments you pass to the helper to work out which file it loads. Here, `load("R/utils.R")` loads `R/utils.R`.
+
+```r
+load <- function(file) source(file)
+load("R/utils.R")
+```
+
+Oak applies three limits to helpers defined in the same file.
+
+- For each outer call, Oak examines up to 32 KiB of helper bodies. That includes helpers called from the arguments and from the body. One large function can exceed this limit on its own.
+
+- For each outer call, Oak follows helpers that call other helpers up to eight levels deep.
+
+- Across the file, Oak counts the `source()` calls it follows through helpers, their targets and the names those targets export. Once the file uses up its allowance, Oak finishes the helper bodies it has started but skips new helper calls.
+
+Oak marks the first call it skipped because of any of these limits. The marked call can be small if earlier calls used up the file's allowance.
+
+### Oak found a loading cycle
+
+A `source()` call can lead Oak back to a file it is already analyzing. For example, these two files load each other.
+
+```r
+# analysis.R
+source("helpers.R")
+
+# helpers.R
+source("analysis.R")
+```
+
+To break the cycle, Oak analyzes each file in it without cross-file resolution: it doesn't follow the file's `source()` calls or read the packages it attaches, so it can miss definitions and package attachments. The warning appears at the start of each affected file.
+
+A cycle in Oak's analysis doesn't always mean that R recurses. If Oak skips a helper call that changes a path, it may follow the old path back to the same file. A `source()` call can also load a file that a package, a Shiny app or testthat loads automatically.
+
+A single file can also form a cycle. For example, Oak follows `source("main.R")` back to `main.R` if it finds the call at the top level of that file or inside a helper it evaluates as part of loading the file.
+
+## How does this affect the workspace?
+
+If Oak misses a definition in one file, a name in another file can look unknown or refer to the wrong definition. A rename could then miss a use or change the wrong one.
+
+As long as any of these problems affects any workspace file, Oak blocks rename across the workspace. It also withholds unknown-name warnings and other diagnostics that depend on those definitions. Turning off diagnostics hides the warning but doesn't let you rename symbols.
+
+With diagnostics enabled, Oak still reports syntax errors, problems starting R and issues that don't depend on definitions, such as a comparison with `NA`. Hover and other editor features use the information Oak found.
+
+Each affected file gets one warning. If Oak still skips a helper call when it analyzes the file without imports, it marks that call instead of the start of the file.
+
+Defining a function or registering a hook that reloads its own file doesn't by itself trigger this warning. Oak also skips reloads it can't tell are part of the initial load. For example, R can run an `on.exit()` handler or a callback passed to `lapply()` while loading the file, but Oak treats those calls as deferred. Here, `main.R` defines `f()` but doesn't call it.
+
+```r
+# main.R
+x <- 1
+f <- function() {
+  source("a.R")
+  source("main.R")
+  x
+}
+```
+
+Suppose `a.R` sets `x` to 2. Calling `f()` returns 1 because reloading `main.R` sets `x` back to 1. Oak skips the reload, so it can miss which assignment supplies `x`. It can also miss which definitions the reloaded code reads.
+
+Oak can't tell which names the skipped reload affects. It refuses a rename if the cursor or any proposed edit is in `main.R` or in a file connected to it by a chain of known `source()` calls in either direction. Without an R session, Oak also withholds unknown-name warnings in `main.R`, in `a.R` and in scripts that source `main.R`. With an R session, Oak checks names against the session and the workspace instead, so it can still warn about a name that only the reload defines. Rename and unknown-name warnings still work in unrelated files.
+
+## What to check
+
+For a warning at a helper call, check the size of the helper and any helpers it calls. Look for earlier calls that repeatedly load files or load files with many definitions.
+
+For a warning at the start of a file, follow the `source()` calls to see which path leads back to a file you've already seen. Check whether a skipped helper would change that path. Also check which files load automatically.
+
+- A package loads its `R/` files in collation order.
+- A Shiny app loads `global.R` and its `R/` files.
+- testthat loads helper and setup files before tests.
+- Oak analyzes notebook cells in document order.

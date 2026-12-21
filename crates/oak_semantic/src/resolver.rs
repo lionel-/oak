@@ -14,6 +14,35 @@ use crate::semantic_index::PathCoverage;
 use crate::semantic_index::UseKind;
 use crate::value::Value;
 
+/// The context of a `source()` call. [`ImportsResolver::resolve_source()`]
+/// can use it to distinguish a deferred reload from a loading cycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceContext {
+    /// The scan treats the call as part of loading the file. It reached
+    /// the call at file scope outside a lazy region or by evaluating
+    /// helpers from there.
+    Loading,
+    /// The scan didn't reach the call as part of loading the file. R may
+    /// still run it during the load, for example in an `on.exit()` handler
+    /// or a default argument. R can also call functions the scan doesn't
+    /// enter, such as a helper with `...` or a function literal passed to
+    /// `lapply()` or called where it's defined.
+    Deferred,
+}
+
+/// Why [`ImportsResolver::resolve_source()`] returned no resolution. The
+/// scan acts differently on each: only a missing file falls back to a
+/// directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceMiss {
+    /// No file is known at the path.
+    NotFound,
+    /// The path names the file being indexed, from a
+    /// [`SourceContext::Deferred`]. Following it would require the
+    /// exports the scan is computing, so the resolver doesn't.
+    DeferredSelf,
+}
+
 /// The result of resolving a `source()` call. Returned by
 /// [`ImportsResolver::resolve_source`].
 #[derive(Clone)]
@@ -355,8 +384,15 @@ pub trait ImportsResolver {
     /// string found by static evaluation, whether written as a literal or
     /// read from a binding. The resolver is responsible for anchoring it
     /// (workspace root, calling file's directory, ...).
-    /// Returns `None` when the target can't be located.
-    fn resolve_source(&mut self, path: &str) -> Option<SourceResolution>;
+    /// Returns [`SourceMiss::NotFound`] when the target can't be located.
+    ///
+    /// In [`SourceContext::Deferred`], a resolver that knows the path
+    /// names the file being indexed returns [`SourceMiss::DeferredSelf`].
+    fn resolve_source(
+        &mut self,
+        path: &str,
+        context: SourceContext,
+    ) -> Result<SourceResolution, SourceMiss>;
 
     /// Resolve a directory path to one resolution per R file in load order.
     /// `path` uses the same anchor as [`resolve_source`]. `walk` determines
@@ -510,8 +546,12 @@ impl<'a> NoopImportsResolver<'a> {
 }
 
 impl ImportsResolver for NoopImportsResolver<'_> {
-    fn resolve_source(&mut self, _path: &str) -> Option<SourceResolution> {
-        None
+    fn resolve_source(
+        &mut self,
+        _path: &str,
+        _context: SourceContext,
+    ) -> Result<SourceResolution, SourceMiss> {
+        Err(SourceMiss::NotFound)
     }
 
     fn declarations(&self) -> &DeclarationTable {
@@ -526,17 +566,21 @@ mod tests {
 
     #[test]
     fn test_noop_imports_resolver_returns_none() {
-        // Contract: `NoopImportsResolver` returns `None` for every input.
+        // Contract: `NoopImportsResolver` returns `SourceMiss::NotFound` for
+        // every input.
         // The builder's behavior under this contract is exercised by
         // every builder test that uses the default `index()` helper
         // (see `tests/builder.rs`), but the contract itself is named
         // here so a change to the trait method's signature can't
         // silently break it.
         let mut resolver = NoopImportsResolver::new(bundled_declarations());
-        assert!(resolver.resolve_source("").is_none());
-        assert!(resolver.resolve_source("relative.R").is_none());
-        assert!(resolver.resolve_source("/abs/path.R").is_none());
-        assert!(resolver.resolve_source("../../up.R").is_none());
+        let context = SourceContext::Loading;
+        for path in ["", "relative.R", "/abs/path.R", "../../up.R"] {
+            assert_eq!(
+                resolver.resolve_source(path, context).err(),
+                Some(SourceMiss::NotFound)
+            );
+        }
     }
 
     #[test]

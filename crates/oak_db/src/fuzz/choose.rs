@@ -550,6 +550,9 @@ pub(super) fn observed_file(query: &Query, programs: &[&Program]) -> Option<File
         Query::AllWorkspaceLoaderDependencies |
         Query::AllWorkspacePackageDependencies |
         Query::DefaultSearchPathPackages |
+        Query::WorkspaceAnalysisLimit |
+        Query::DeferredReloadGroups |
+        Query::PrivateCallersByTarget |
         Query::PackageNames(..) |
         Query::PackageResolve(..) => None,
     }
@@ -623,12 +626,15 @@ fn random_visibility(rng: &mut impl Choose) -> NamespaceVisibility {
 
 /// Run aggregates first to exercise their cold-entry cycle behavior.
 fn aggregate_entry(rng: &mut impl Choose) -> Query {
-    match rng.index(6) {
+    match rng.index(9) {
         0 => Query::AllPackageDependencies,
         1 => Query::AllWorkspaceFileDependencies,
         2 => Query::AllWorkspaceLoaderDependencies,
         3 => Query::AllWorkspacePackageDependencies,
         4 => Query::PackageFetchDemand,
+        5 => Query::WorkspaceAnalysisLimit,
+        6 => Query::DeferredReloadGroups,
+        7 => Query::PrivateCallersByTarget,
         _ => Query::DefaultSearchPathPackages,
     }
 }

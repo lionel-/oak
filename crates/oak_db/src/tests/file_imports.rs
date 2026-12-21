@@ -1150,9 +1150,11 @@ fn test_cold_entry_to_cross_file_layers_recovers() {
     assert_eq!(shape(&db, &loaded_files), vec!["File(a.R)".to_string()]);
     assert_eq!(shape(&db, layers.attaches().layers()), Vec::<String>::new());
 
+    // `b.R`'s index re-enters the same cycle and is rebuilt, so the file
+    // reports the rebuild rather than the layer recovery.
     let diagnostics = files[1].diagnostics(&db);
     assert_eq!(diagnostics.len(), 1);
-    assert_eq!(finding_kind(&diagnostics[0]), "SourceCycle");
+    assert_eq!(finding_kind(&diagnostics[0]), "RebuiltWithoutImports");
 }
 
 #[test]
@@ -1313,7 +1315,7 @@ fn test_package_backward_source_into_collation_successor_cycles() {
     // `cross_file_layers` -> `attached_packages` -> `semantic_index` is the
     // same, and recovery degrades both files identically: both attaches are
     // lost, the source edge itself disappears, and both carry the same
-    // `SourceCycle` diagnostic even though only `a.R` calls `source()`.
+    // rebuild finding even though only `a.R` calls `source()`.
     let mut db = TestDb::new();
     install_packages(&mut db, &["base", "pkga", "pkgb"]);
     let workspace = workspace_root(&db, "w");

@@ -13,6 +13,7 @@ use oak_semantic::value::Value;
 
 use crate::db::notebook_by_cell;
 use crate::db::root_by_file;
+use crate::diagnostic::AnalysisLimitFinding;
 use crate::diagnostic::DiagnosticFinding;
 use crate::environment::file_environment;
 use crate::environment::workspace_anchor;
@@ -25,6 +26,7 @@ use crate::parse::OakParse;
 use crate::recovery::record;
 use crate::recovery::Recovery;
 use crate::stub_declaration_table;
+use crate::AnalysisLimitReason;
 use crate::Db;
 use crate::Environment;
 use crate::FileRevision;
@@ -318,7 +320,7 @@ impl File {
     /// `attached_packages()` and friends this query can't backdate.
     #[salsa::tracked(returns(ref))]
     pub fn diagnostics(self, db: &dyn Db) -> Vec<DiagnosticFinding> {
-        let semantic_diagnostics = self.semantic_index(db).diagnostics();
+        let index = self.semantic_index(db);
         let layers = self.cross_file_layers(db, CollationView::Eager);
 
         // Repeating `library()` for a package attached before this file runs
@@ -332,28 +334,26 @@ impl File {
         // `a.R`, which sources `b.R`. Cycle recovery then drops the definitions
         // from that `source()` call.
         let attached_before_file = layers.attached_before_own(db);
-        let source_cycle = || DiagnosticFinding::SourceCycle {
-            loader: loader(db, self),
-        };
-        let mut diagnostics: Vec<DiagnosticFinding> = semantic_diagnostics
+        // Let `analysis_limit_reason()` handle the rebuild marker so a
+        // refused call in the rebuilt index doesn't produce a second report.
+        let mut diagnostics: Vec<DiagnosticFinding> = index
+            .diagnostics()
             .iter()
+            .filter(|diagnostic| **diagnostic != SemanticDiagnostic::SourceCycle)
             .filter_map(|diagnostic| {
                 without_attached_before_file(diagnostic, &attached_before_file)
             })
-            .map(|diagnostic| match diagnostic.as_ref() {
-                SemanticDiagnostic::SourceCycle => source_cycle(),
-                _ => DiagnosticFinding::Semantic(diagnostic.into_owned()),
-            })
+            .map(|diagnostic| DiagnosticFinding::Semantic(diagnostic.into_owned()))
             .collect();
 
         // `cross_file_layers()` records cycle recovery on its result because it cannot
         // emit a `SemanticDiagnostic`. Report that recovery here unless
-        // `semantic_index()` already reported the same load cycle through its own
-        // recovery handler.
-        if !semantic_diagnostics.contains(&SemanticDiagnostic::SourceCycle) &&
-            layers.recovered_source_cycle()
-        {
-            diagnostics.push(source_cycle());
+        // `semantic_index()` rebuilt the file without imports. In that case
+        // the file already has an analysis limit.
+        if !index.rebuilt_without_imports() && layers.recovered_source_cycle() {
+            diagnostics.push(DiagnosticFinding::SourceCycle {
+                loader: loader(db, self),
+            });
         }
 
         diagnostics.extend(
@@ -361,6 +361,22 @@ impl File {
                 .into_iter()
                 .map(DiagnosticFinding::InheritedShadow),
         );
+
+        // Keep this query independent of limits in unrelated files.
+        // `oak_diagnostics` checks `workspace_analysis_limit()` when it
+        // decides which findings to publish.
+        let limit = match self.analysis_limit_reason(db) {
+            Some(AnalysisLimitReason::Denied(denial)) => {
+                Some(AnalysisLimitFinding::Denied { call: denial.call })
+            },
+            Some(AnalysisLimitReason::RebuiltWithoutImports) => {
+                Some(AnalysisLimitFinding::RebuiltWithoutImports {
+                    loader: loader(db, self),
+                })
+            },
+            None => None,
+        };
+        diagnostics.extend(limit.map(DiagnosticFinding::AnalysisLimit));
         diagnostics
     }
 

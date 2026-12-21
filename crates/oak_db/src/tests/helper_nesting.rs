@@ -2,10 +2,16 @@
 //! body under its defining frame. A helper can use the results of nested
 //! calls, but their effects belong to the outer call.
 
-use biome_rowan::TextSize;
-use oak_semantic::semantic_index::AmbiguityReason;
-use oak_semantic::semantic_index::SemanticDiagnostic;
+use std::collections::HashSet;
 
+use biome_rowan::TextSize;
+use oak_semantic::builder::limit_expansion_allowance;
+use oak_semantic::semantic_index::AmbiguityReason;
+use oak_semantic::semantic_index::ResourceLimit;
+use oak_semantic::semantic_index::SemanticDiagnostic;
+use salsa::Setter;
+
+use crate::test_path::file_path;
 use crate::testing::install_library;
 use crate::tests::helper_invocation::assert_lints_match_direct;
 use crate::tests::helper_invocation::expected_answers;
@@ -22,6 +28,11 @@ use crate::tests::helper_invocation::OUTER_MASK;
 use crate::tests::helper_invocation::TWO;
 use crate::tests::source_call_view::definition_line;
 use crate::tests::test_db::TestDb;
+use crate::workspace_analysis_limit;
+use crate::AnalysisLimitReason;
+use crate::DbInputs;
+use crate::File;
+use crate::FileRevision;
 use crate::Name;
 
 /// The scripts beside `main.R`. `set.R` and `config.R` set `p` to `"b.R"`,
@@ -2011,4 +2022,477 @@ fn test_a_formal_alias_follows_the_function_it_holds() {
             &[("h", "a.R")],
         ),
     ]);
+}
+
+// == The file's expansion allowance ==
+
+/// Each exported name adds one unit to the cost of sourcing a file.
+/// `a.R` exports two names, `wide.R` five and each file in `helpers/` one.
+const EXPANSION_FILES: &[(&str, &str)] = &[
+    ("w/a.R", "x <- 1\ny <- 2\n"),
+    ("w/wide.R", "v1 <- 1\nv2 <- 2\nv3 <- 3\nv4 <- 4\nv5 <- 5\n"),
+    ("w/helpers/g.R", "g1 <- 1\n"),
+    ("w/helpers/h.R", "h1 <- 1\n"),
+    ("w/b.R", ""),
+    ("w/attach.R", "library(mask)\n"),
+    ("w/empty.R", ""),
+    ("w/inner.R", ""),
+    ("w/outer.R", ""),
+    ("w/next.R", ""),
+    ("w/tail.R", ""),
+];
+
+/// Return `(call head, path)` pairs in load-time rank order and the
+/// definitions visible to the read at the start of the last line. The
+/// call head identifies which call owns a nested `source()` operation.
+fn expansion_answers(main: &str, allowance: Option<u32>) -> (Vec<(String, String)>, Vec<String>) {
+    let _allowance = allowance.map(limit_expansion_allowance);
+    let mut db = TestDb::new();
+    install_library(&mut db, &[(
+        "mask",
+        "export(c)",
+        Some("c <- function(...) 'b.R'"),
+        "",
+    )]);
+    let mut sources = vec![("w/main.R", main)];
+    sources.extend_from_slice(EXPANSION_FILES);
+    let files = scripts(&mut db, &sources);
+    let mut operations: Vec<_> = files[0]
+        .source_sites(&db)
+        .iter()
+        .filter_map(|site| {
+            let rank = site.operation()?.rank;
+            let start = usize::from(site.offset());
+            let head = main[start..].split('(').next().unwrap();
+            Some((rank, head.to_string(), site.path().to_string()))
+        })
+        .collect();
+    operations.sort_by_key(|(rank, ..)| *rank);
+    let operations = operations
+        .into_iter()
+        .map(|(_, head, path)| (head, path))
+        .collect();
+    let last_line = main.trim_end().rfind('\n').map_or(0, |at| at + 1);
+    let read = files[0]
+        .resolve_at(&db, TextSize::from(last_line as u32))
+        .into_iter()
+        .map(|definition| definition_line(&db, definition))
+        .collect();
+    (operations, read)
+}
+
+type ExpansionAnswer = (
+    &'static [(&'static str, &'static str)],
+    &'static [&'static str],
+);
+
+/// Each program has one expected answer per allowance. `None` selects
+/// the default allowance.
+type ExpansionRow<'a> = (&'a str, &'a [(Option<u32>, ExpansionAnswer)]);
+
+fn assert_expansion_answers(rows: &[ExpansionRow<'_>]) {
+    let mut mismatches = Vec::new();
+    for &(main, runs) in rows {
+        for &(allowance, (operations, read)) in runs {
+            let actual = expansion_answers(main, allowance);
+            let expected = (
+                operations
+                    .iter()
+                    .map(|(head, path)| (head.to_string(), path.to_string()))
+                    .collect::<Vec<_>>(),
+                read.iter().map(|line| line.to_string()).collect::<Vec<_>>(),
+            );
+            if actual != expected {
+                mismatches.push((main, allowance, actual));
+            }
+        }
+    }
+    assert_eq!(mismatches, Vec::new());
+}
+
+const X_FROM_A: &[&str] = &["a.R: x <- 1"];
+
+/// Each `load_one()` costs four units for one operation, one target and
+/// two exports. Starting with 13 units leaves just one for the fourth
+/// `load_one()`. That call can still start even though its `source()`
+/// costs four. Starting with 12 leaves nothing for the fourth call.
+#[test]
+fn test_the_expansion_allowance_refuses_new_entries_once_spent() {
+    const PAIR: &str = "load_one <- function() if (k) source('a.R')\npair <- function() { load_one(); load_one() }\npair()\npair()\nx\n";
+    let pairs: [&[(&str, &str)]; 5] = [
+        &[],
+        &[("pair", "a.R")],
+        &[("pair", "a.R"), ("pair", "a.R")],
+        &[("pair", "a.R"), ("pair", "a.R"), ("pair", "a.R")],
+        &[
+            ("pair", "a.R"),
+            ("pair", "a.R"),
+            ("pair", "a.R"),
+            ("pair", "a.R"),
+        ],
+    ];
+    assert_expansion_answers(&[(PAIR, &[
+        (None, (pairs[4], X_FROM_A)),
+        (Some(13), (pairs[4], X_FROM_A)),
+        (Some(12), (pairs[3], X_FROM_A)),
+        (Some(5), (pairs[2], X_FROM_A)),
+        (Some(4), (pairs[1], X_FROM_A)),
+        (Some(1), (pairs[1], X_FROM_A)),
+        (Some(0), (pairs[0], &[])),
+    ])]);
+}
+
+/// `wide.R` uses all seven units, but `inner()` and `outer()` have already
+/// started. They still source `inner.R` and `outer.R` at two units each,
+/// so it takes 12 units to leave one for `later()`. The direct call to
+/// `source('tail.R')` needs no allowance.
+#[test]
+fn test_active_bodies_finish_after_the_allowance_is_spent() {
+    const NESTED: &str = "inner <- function() { source('wide.R'); source('inner.R') }\nouter <- function() { inner(); source('outer.R') }\nlater <- function() source('next.R')\nouter()\nlater()\nsource('tail.R')\nv1\n";
+    let v1: &[&str] = &["wide.R: v1 <- 1"];
+    let all: &[(&str, &str)] = &[
+        ("outer", "wide.R"),
+        ("outer", "inner.R"),
+        ("outer", "outer.R"),
+        ("later", "next.R"),
+        ("source", "tail.R"),
+    ];
+    let refused: &[(&str, &str)] = &[
+        ("outer", "wide.R"),
+        ("outer", "inner.R"),
+        ("outer", "outer.R"),
+        ("source", "tail.R"),
+    ];
+    assert_expansion_answers(&[(NESTED, &[
+        (None, (all, v1)),
+        (Some(7), (refused, v1)),
+        (Some(11), (refused, v1)),
+        (Some(12), (all, v1)),
+    ])]);
+}
+
+/// With four units, `inner()` imports `x` but leaves nothing for `outer()`.
+/// Its import survives even though Oak can't determine the path returned
+/// by `outer()`. Inside `wrap()`, the refusal also makes the result of
+/// `wrap()` unknown. A fifth unit lets `outer()` start in both cases.
+#[test]
+fn test_an_argument_can_spend_the_allowance_before_its_call_enters() {
+    const DIRECT: &str = "inner <- function() source('a.R')\nouter <- function(x) { force(x); source('outer.R'); 'b.R' }\nsource(outer(inner()))\nx\n";
+    const NESTED: &str = "inner <- function() source('a.R')\nouter <- function(x) { force(x); source('outer.R'); 'b.R' }\nwrap <- function() { source(outer(inner())); 'tail.R' }\nsource(wrap())\nx\n";
+    let direct: &[(&str, &str)] = &[("inner", "a.R"), ("outer", "outer.R"), ("source", "b.R")];
+    let nested: &[(&str, &str)] = &[
+        ("wrap", "a.R"),
+        ("wrap", "outer.R"),
+        ("wrap", "b.R"),
+        ("source", "tail.R"),
+    ];
+    assert_expansion_answers(&[
+        (DIRECT, &[
+            (None, (direct, X_FROM_A)),
+            (Some(4), (&[("inner", "a.R")], X_FROM_A)),
+            (Some(5), (direct, X_FROM_A)),
+        ]),
+        (NESTED, &[
+            (None, (nested, X_FROM_A)),
+            (Some(4), (&[("wrap", "a.R")], X_FROM_A)),
+            (Some(5), (nested, X_FROM_A)),
+        ]),
+    ]);
+}
+
+/// Skipping `outer()` doesn't undo the `library(mask)` in its argument.
+/// With `mask` attached, Oak can't determine the result of `c('tail.R')`.
+/// Without it, `base::c()` supplies the path `tail.R`.
+///
+/// The file scan records `<<-` even if Oak skips `g()`. Either way, the
+/// possible write to `x` rules out using `'b.R'` as an exact path.
+#[test]
+fn test_a_refused_entry_keeps_earlier_effects_and_known_writes() {
+    const ATTACH: &str = "inner <- function() { library(mask); source('a.R') }\nouter <- function(x) { force(x); source('outer.R') }\nouter(inner())\nsource(c('tail.R'))\nx\n";
+    const NO_ATTACH: &str = "inner <- function() source('a.R')\nouter <- function(x) { force(x); source('outer.R') }\nouter(inner())\nsource(c('tail.R'))\nx\n";
+    const SUPER: &str = "x <- 'b.R'\nh <- function() source('empty.R')\ng <- function() x <<- 'a.R'\nh()\ng()\nsource(x)\nx\n";
+    let both_x: &[&str] = &["main.R: x <- 'b.R'", "main.R: g <- function() x <<- 'a.R'"];
+    assert_expansion_answers(&[
+        (ATTACH, &[
+            (None, (&[("inner", "a.R"), ("outer", "outer.R")], X_FROM_A)),
+            (Some(4), (&[("inner", "a.R")], X_FROM_A)),
+        ]),
+        (NO_ATTACH, &[
+            (
+                None,
+                (
+                    &[("inner", "a.R"), ("outer", "outer.R"), ("source", "tail.R")],
+                    X_FROM_A,
+                ),
+            ),
+            (
+                Some(4),
+                (&[("inner", "a.R"), ("source", "tail.R")], X_FROM_A),
+            ),
+        ]),
+        (SUPER, &[
+            (None, (&[("h", "empty.R")], both_x)),
+            (Some(2), (&[("h", "empty.R")], both_x)),
+        ]),
+    ]);
+}
+
+/// Nothing refunds the allowance. In each row the first outer call spends
+/// all 4 units and the next entry is refused: a second outer call, the other arm of a
+/// branch after the scan restores the state before it, an outer call
+/// after an early return, and an outer call after a loop that sourced
+/// `a.R` in a body. The loop body is scanned once, so it charges once.
+/// One more unit admits the next entry in each row: `b.R` costs 2, so
+/// in the branch row the final `g()` is still refused.
+#[test]
+fn test_the_expansion_allowance_is_never_refunded() {
+    const HELPERS: &str = "h <- function() source('a.R')\ng <- function() source('b.R')\n";
+    let outer = format!("{HELPERS}h()\ng()\nx\n");
+    let branch = format!("{HELPERS}if (k) h() else g()\ng()\nx\n");
+    let early = format!(
+        "{HELPERS}f <- function() {{ if (k) {{ h(); return(NULL) }}; NULL }}\nf()\ng()\nx\n"
+    );
+    let looped =
+        format!("{HELPERS}f <- function() {{ for (i in 1:2) source('a.R'); NULL }}\nf()\ng()\nx\n");
+    assert_expansion_answers(&[
+        (&outer, &[
+            (None, (&[("h", "a.R"), ("g", "b.R")], X_FROM_A)),
+            (Some(4), (&[("h", "a.R")], X_FROM_A)),
+            (Some(5), (&[("h", "a.R"), ("g", "b.R")], X_FROM_A)),
+        ]),
+        (&branch, &[
+            (
+                None,
+                (&[("h", "a.R"), ("g", "b.R"), ("g", "b.R")], X_FROM_A),
+            ),
+            (Some(4), (&[("h", "a.R")], X_FROM_A)),
+            (Some(5), (&[("h", "a.R"), ("g", "b.R")], X_FROM_A)),
+        ]),
+        (&early, &[
+            (None, (&[("f", "a.R"), ("g", "b.R")], X_FROM_A)),
+            (Some(4), (&[("f", "a.R")], X_FROM_A)),
+            (Some(5), (&[("f", "a.R"), ("g", "b.R")], X_FROM_A)),
+        ]),
+        (&looped, &[
+            (None, (&[("f", "a.R"), ("g", "b.R")], X_FROM_A)),
+            (Some(4), (&[("f", "a.R")], X_FROM_A)),
+            (Some(5), (&[("f", "a.R"), ("g", "b.R")], X_FROM_A)),
+        ]),
+    ]);
+}
+
+/// Each row tests the cost of the first call by leaving zero or one unit
+/// for `h()`. Oak charges one unit per group, one per target and one per
+/// export. An empty file and a missing file each cost two units.
+///
+/// With `local = TRUE`, `missing.R` and `attach.R` each cost two units.
+/// The walk replays nothing for the missing file and only the package
+/// attach for `attach.R`. The two exports of `a.R` bring its cost to
+/// four units even though the walk replays neither import.
+///
+/// Both `targets::tar_source()` calls have two targets, but repeating
+/// `a.R` counts four exports instead of the directory's two.
+#[test]
+fn test_each_generated_group_charges_its_width() {
+    const B: (&str, &str) = ("h", "b.R");
+    assert_expansion_answers(&[
+        (
+            "e <- function() source('empty.R')\nh <- function() source('b.R')\ne()\nh()\nx\n",
+            &[
+                (None, (&[("e", "empty.R"), B], &[])),
+                (Some(2), (&[("e", "empty.R")], &[])),
+                (Some(3), (&[("e", "empty.R"), B], &[])),
+            ],
+        ),
+        (
+            "u <- function() source('missing.R')\nh <- function() source('b.R')\nu()\nh()\nx\n",
+            &[
+                (None, (&[("u", "missing.R"), B], &[])),
+                (Some(2), (&[("u", "missing.R")], &[])),
+                (Some(3), (&[("u", "missing.R"), B], &[])),
+            ],
+        ),
+        (
+            "l <- function() source('a.R', local = TRUE)\nh <- function() source('b.R')\nl()\nh()\nx\n",
+            &[
+                (None, (&[B], &[])),
+                (Some(4), (&[], &[])),
+                (Some(5), (&[B], &[])),
+            ],
+        ),
+        (
+            "l <- function() source('missing.R', local = TRUE)\nh <- function() source('b.R')\nl()\nh()\nx\n",
+            &[
+                (None, (&[B], &[])),
+                (Some(2), (&[], &[])),
+                (Some(3), (&[B], &[])),
+            ],
+        ),
+        (
+            "l <- function() source('attach.R', local = TRUE)\nh <- function() source('b.R')\nl()\nh()\nx\n",
+            &[
+                (None, (&[B], &[])),
+                (Some(2), (&[], &[])),
+                (Some(3), (&[B], &[])),
+            ],
+        ),
+        (
+            "t <- function() targets::tar_source(c('a.R', 'a.R'))\nh <- function() source('b.R')\nt()\nh()\nx\n",
+            &[
+                (None, (&[("t", "a.R"), ("t", "a.R"), B], X_FROM_A)),
+                (Some(7), (&[("t", "a.R"), ("t", "a.R")], X_FROM_A)),
+                (Some(8), (&[("t", "a.R"), ("t", "a.R"), B], X_FROM_A)),
+            ],
+        ),
+        (
+            "t <- function() targets::tar_source('helpers')\nh <- function() source('b.R')\nt()\nh()\ng1\n",
+            &[
+                (
+                    None,
+                    (&[("t", "helpers"), ("t", "helpers"), B], &["g.R: g1 <- 1"]),
+                ),
+                (
+                    Some(5),
+                    (&[("t", "helpers"), ("t", "helpers")], &["g.R: g1 <- 1"]),
+                ),
+                (
+                    Some(6),
+                    (&[("t", "helpers"), ("t", "helpers"), B], &["g.R: g1 <- 1"]),
+                ),
+            ],
+        ),
+    ]);
+}
+
+/// Here `a.R` exports only `x`, so each `h()` costs three units. Seven
+/// units let all three calls start and give the same bindings at each rank
+/// as direct `source()` calls. Six units leave only two ranks. Direct
+/// calls keep all three ranks even with no allowance.
+#[test]
+fn test_wrapped_sources_match_direct_sources_within_the_allowance() {
+    let direct =
+        "x <- 1\nif (flag) source('a.R')\nif (flag) source('a.R')\nif (flag) source('a.R')\nz <- x\n";
+    let wrapped = "x <- 1\nh <- function() if (flag) source('a.R')\nh()\nh()\nh()\nz <- x\n";
+    let three = expected_answers(
+        &[("a.R", &[ONE]), ("a.R", &[ONE, TWO]), ("a.R", &[ONE, TWO])],
+        &[ONE, TWO],
+    );
+    let two = expected_answers(&[("a.R", &[ONE]), ("a.R", &[ONE, TWO])], &[ONE, TWO]);
+    let none = expected_answers(&[], &[ONE]);
+    let runs = [
+        (direct, None, three.clone()),
+        (direct, Some(0), three.clone()),
+        (wrapped, None, three.clone()),
+        (wrapped, Some(7), three),
+        (wrapped, Some(6), two),
+        (wrapped, Some(0), none),
+    ];
+    for (main, allowance, expected) in runs {
+        let _allowance = allowance.map(limit_expansion_allowance);
+        assert_eq!(
+            (main, allowance, loop_answers(main)),
+            (main, allowance, expected)
+        );
+    }
+}
+
+// == The workspace's analysis limit ==
+
+/// Show the refused call as source text rather than a byte range.
+fn analysis_limit(db: &TestDb) -> Option<(String, String, ResourceLimit)> {
+    let limit = workspace_analysis_limit(db)?;
+    let AnalysisLimitReason::Denied(denial) = limit.reason else {
+        panic!("Expected a denial, got {:?}", limit.reason)
+    };
+    let name = limit.file.path(db).file_name().unwrap_or_default();
+    let call = &limit.file.source_text(db)[denial.call];
+    Some((name.to_string(), call.to_string(), denial.limit))
+}
+
+fn expansion_limit(file: &str, call: &str) -> Option<(String, String, ResourceLimit)> {
+    Some((file.to_string(), call.to_string(), ResourceLimit::Expansion))
+}
+
+/// Adding a second export to `a.R` raises the cost of `boot('a.R')` from
+/// three to four units, leaving none for `boot('config.R')`. Changing
+/// only the value of `x` rebuilds both indexes but leaves both files'
+/// reasons unchanged, so Salsa can reuse [`workspace_analysis_limit()`].
+#[test]
+fn test_the_analysis_limit_follows_a_sourced_files_exports() {
+    let _allowance = limit_expansion_allowance(4);
+    let mut db = TestDb::new();
+    let main = "boot <- function(f) source(f)\nboot('a.R')\nboot('config.R')\n";
+    let files = scripts(&mut db, &[
+        ("w/main.R", main),
+        ("w/a.R", "x <- 1\n"),
+        ("w/config.R", "p <- 1\n"),
+    ]);
+    let a = files[1];
+    assert_eq!(analysis_limit(&db), None);
+
+    a.set_source_text_override(&mut db)
+        .to(Some("x <- 1\ny <- 2\n".to_string()));
+    assert_eq!(
+        analysis_limit(&db),
+        expansion_limit("main.R", "boot('config.R')")
+    );
+
+    assert_eq!(db.executions_of("workspace_analysis_limit"), 2);
+    let index_builds = db.executions_of("File::semantic_index");
+    a.set_source_text_override(&mut db)
+        .to(Some("x <- 3\ny <- 2\n".to_string()));
+    assert_eq!(
+        analysis_limit(&db),
+        expansion_limit("main.R", "boot('config.R')")
+    );
+    assert_eq!(db.executions_of("File::semantic_index"), index_builds + 2);
+    assert_eq!(db.executions_of("workspace_analysis_limit"), 2);
+
+    a.set_source_text_override(&mut db)
+        .to(Some("x <- 1\n".to_string()));
+    assert_eq!(analysis_limit(&db), None);
+}
+
+/// The workspace limit includes files listed by a root and open buffers
+/// outside all roots. Removing either kind of file clears its limit.
+#[test]
+fn test_the_analysis_limit_follows_workspace_membership() {
+    let _allowance = limit_expansion_allowance(3);
+    let mut db = TestDb::new();
+    let files = scripts(&mut db, &[("w/main.R", "y <- 1\n"), ("w/a.R", "x <- 1\n")]);
+    assert_eq!(analysis_limit(&db), None);
+
+    let denied = "h <- function(n) source('a.R')\nh(1)\nh(2)\n";
+    let deny = File::new(
+        &db,
+        file_path("w/deny.R"),
+        FileRevision::zero(),
+        Some(denied.to_string()),
+        None,
+    );
+    let root = db.workspace_roots().roots(&db)[0];
+    let mut members = files.clone();
+    members.push(deny);
+    root.set_scripts(&mut db).to(members);
+    assert_eq!(analysis_limit(&db), expansion_limit("deny.R", "h(2)"));
+
+    root.set_scripts(&mut db).to(files);
+    assert_eq!(analysis_limit(&db), None);
+
+    // Outside the root, `a.R` doesn't resolve. Each call costs only two
+    // units, so `h(2)` can start and `h(3)` is the first refusal.
+    let scratch = File::new(
+        &db,
+        file_path("scratch/deny.R"),
+        FileRevision::zero(),
+        Some(format!("{denied}h(3)\n")),
+        None,
+    );
+    db.orphan_root()
+        .set_files(&mut db)
+        .to(HashSet::from([scratch]));
+    assert_eq!(analysis_limit(&db), expansion_limit("deny.R", "h(3)"));
+
+    db.orphan_root().set_files(&mut db).to(HashSet::new());
+    assert_eq!(analysis_limit(&db), None);
 }

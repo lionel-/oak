@@ -16,6 +16,7 @@ use anyhow::Result;
 use camino::Utf8Path;
 use oak_core::identifier::sym_quote_invalid;
 use oak_db::implied_attach_names;
+use oak_db::workspace_analysis_limit;
 use oak_db::EnvironmentFailureKind;
 use oak_db::File;
 use oak_db::LibraryReadiness;
@@ -1420,6 +1421,13 @@ fn check_symbol_in_scope(
         return false.ok();
     }
 
+    // A missing import in another file could bind `name`. Wait until we'd
+    // warn to check the limit, since the first check can index the whole
+    // workspace. Salsa reuses the result across names and files.
+    if workspace_analysis_limit(context.db).is_some() {
+        return false.ok();
+    }
+
     // No symbol in scope; provide a diagnostic.
     let range = node.range();
     let range = lsp_range_from_tree_sitter_range(
@@ -2045,6 +2053,326 @@ mod tests {
         );
     }
 
+    /// Pad the body of `load()` past the default 32 KiB limit for one call.
+    fn denying(call: &str) -> String {
+        let padding = " ".repeat(33 * 1024);
+        format!("load <- function(f) {{ source(f){padding} }}\n{call}\n")
+    }
+
+    fn buffer_url(name: &str) -> url::Url {
+        url::Url::parse(&format!("file:///w/{name}")).unwrap()
+    }
+
+    /// The buffer is outside all workspace roots.
+    fn open_buffer(state: &mut TestState, name: &str, text: &str) {
+        let path = FilePath::from_url(&buffer_url(name));
+        state.db.upsert_editor(path, text.to_string());
+    }
+
+    /// Use `code@line:column` with zero-based positions for string codes
+    /// and the diagnostic message otherwise.
+    fn buffer_reports(state: &TestState, name: &str) -> Vec<String> {
+        let url = buffer_url(name);
+        let uri: Uri = url.as_str().parse().unwrap();
+        let file = state.db.file_by_path(&FilePath::from_url(&url)).unwrap();
+        state
+            .diagnose(file, &uri)
+            .into_iter()
+            .map(|diagnostic| match diagnostic.code {
+                Some(lsp_types::NumberOrString::String(code)) => format!(
+                    "{code}@{}:{}",
+                    diagnostic.range.start.line, diagnostic.range.start.character
+                ),
+                _ => diagnostic.message,
+            })
+            .collect()
+    }
+
+    /// In both session modes, an unknown name could come from a missed
+    /// import in `a.R`. Syntax errors and the `1 == NA` suggestion don't
+    /// depend on name lookup, so Oak can still report them in either file.
+    #[test]
+    fn analysis_limit_withholds_unknown_names_across_the_workspace() {
+        let library = TempDir::new().unwrap();
+        let independent = "Consider using `is.na()` to check `NA` values.";
+        let states = [
+            TestState::default(),
+            standalone_with_base(library.path(), &["source"]),
+        ];
+        for mut state in states {
+            let a = format!("{}typo_a\n1 == NA\nx <- )\n", denying("load('x.R')"));
+            open_buffer(&mut state, "a.R", &a);
+            open_buffer(&mut state, "b.R", "typo_b\n1 == NA\n");
+            assert_eq!(buffer_reports(&state, "a.R"), [
+                "Syntax error",
+                independent,
+                "analysis-limit@1:0"
+            ]);
+            assert_eq!(buffer_reports(&state, "b.R"), [independent]);
+
+            state.config.enable = false;
+            assert_eq!(buffer_reports(&state, "a.R"), Vec::<String>::new());
+            assert_eq!(buffer_reports(&state, "b.R"), Vec::<String>::new());
+            state.config.enable = true;
+
+            open_buffer(&mut state, "a.R", "x <- 1\n");
+            assert_eq!(buffer_reports(&state, "b.R"), [
+                "No symbol named 'typo_b' in scope.",
+                independent
+            ]);
+        }
+    }
+
+    /// Only a load-time call to `f()` closes the cycle and suppresses the
+    /// warning about `typo_other`. In standalone mode, the unresolved
+    /// `source()` alone suppresses unknown-name warnings in `main.R`
+    /// because it could supply the missing names.
+    #[test]
+    fn deferred_reload_keeps_unknown_names_until_it_runs() {
+        let library = TempDir::new().unwrap();
+        let unknown = |name: &str| format!("No symbol named '{name}' in scope.");
+        // The mock session defines nothing, not even `source()`.
+        let states = [
+            (TestState::default(), vec![
+                unknown("source"),
+                unknown("typo_main"),
+            ]),
+            (standalone_with_base(library.path(), &["source"]), vec![]),
+        ];
+        for (mut state, main) in states {
+            let inert = "f <- function() source('main.R')\ntypo_main\n";
+            let other = [unknown("typo_other")];
+            open_buffer(&mut state, "main.R", inert);
+            open_buffer(&mut state, "other.R", "typo_other\n");
+            assert_eq!(buffer_reports(&state, "main.R"), main);
+            assert_eq!(buffer_reports(&state, "other.R"), other);
+
+            open_buffer(&mut state, "main.R", &format!("{inert}f()\n"));
+            assert_eq!(buffer_reports(&state, "main.R"), ["analysis-limit@0:0"]);
+            assert_eq!(buffer_reports(&state, "other.R"), Vec::<String>::new());
+
+            open_buffer(&mut state, "main.R", inert);
+            assert_eq!(buffer_reports(&state, "main.R"), main);
+            assert_eq!(buffer_reports(&state, "other.R"), other);
+        }
+    }
+
+    /// R finds `x` in all three programs. In the last one, only the hook's
+    /// `source('a.R')` defines it. The unresolved reload suppresses unknown-name
+    /// warnings in `main.R` and its caller `driver.R`, but not in `free.R`.
+    #[test]
+    fn deferred_reload_reports_no_name_the_reload_may_bind() {
+        let programs: [&[(&str, &str)]; 3] = [
+            &[(
+                "main.R",
+                "if (exists('again')) x else local({ again <- TRUE; x <- 2; on.exit(source('main.R', local = TRUE)) })\n",
+            )],
+            &[
+                (
+                    "main.R",
+                    "x\nsetHook('reload', function() { source('a.R'); source('main.R') })\n",
+                ),
+                ("a.R", "x <- 2\n"),
+                ("driver.R", "x <- 1\nsource('main.R')\n"),
+            ],
+            &[
+                (
+                    "main.R",
+                    "setHook('reload', function() { source('a.R'); source('main.R') })\n",
+                ),
+                ("a.R", "x <- 2\n"),
+                (
+                    "driver.R",
+                    "source('main.R')\ngetHook('reload')[[1]]()\nx\n",
+                ),
+            ],
+        ];
+        let base = [
+            "[[", "exists", "getHook", "local", "on.exit", "print", "setHook", "source",
+        ];
+        for program in programs {
+            let library = TempDir::new().unwrap();
+            let workspace = TempDir::new().unwrap();
+            let mut state = standalone_with_base(library.path(), &base);
+            for (name, text) in program.iter().chain(&[("free.R", "typo\n")]) {
+                std::fs::write(workspace.path().join(name), text).unwrap();
+            }
+            set_workspace_paths(&mut state.db, &[workspace.path().to_owned()]);
+            for (name, _) in program {
+                let messages = diagnostic_messages(&state, &workspace.path().join(name));
+                assert_eq!((program, name, messages), (program, name, vec![]));
+            }
+            assert_eq!(
+                diagnostic_messages(&state, &workspace.path().join("free.R")),
+                ["No symbol named 'typo' in scope."]
+            );
+        }
+    }
+
+    /// R finds `x` when the skipped reload supplies it, but with a session
+    /// Oak reports it as unknown: that check uses the session's names and
+    /// doesn't consider unresolved `source()` calls. The result is the same
+    /// for a path no file matches.
+    #[test]
+    fn session_reports_a_name_only_an_unresolved_source_binds() {
+        let base = ["exists", "on.exit", "source"];
+        let unknown = vec!["No symbol named 'x' in scope.".to_string()];
+        let rows = [
+            ("source('main.R', local = TRUE)", vec![], unknown.clone()),
+            ("source('nope.R', local = TRUE)", vec![], unknown.clone()),
+            ("NULL", unknown.clone(), unknown),
+        ];
+        for (call, standalone, session) in rows {
+            let library = TempDir::new().unwrap();
+            let workspace = TempDir::new().unwrap();
+            let path = workspace.path().join("main.R");
+            let code = format!(
+                "if (exists('again')) x else {{\n  f <- function() {{ again <- TRUE; x <- 2; on.exit({call}) }}\n  f()\n}}\n"
+            );
+            std::fs::write(&path, code).unwrap();
+            let mut state = standalone_with_base(library.path(), &base);
+            set_workspace_paths(&mut state.db, &[workspace.path().to_owned()]);
+            assert_eq!(
+                (call, diagnostic_messages(&state, &path)),
+                (call, standalone)
+            );
+
+            state.session_scopes = vec![base.map(String::from).to_vec()];
+            assert_eq!((call, diagnostic_messages(&state, &path)), (call, session));
+        }
+    }
+
+    /// Without a reload, a literal path lets Oak trace `x` back to `driver.R`
+    /// and warn only about `typo`. With `source(p, local = TRUE)`, Oak knows
+    /// that `f()` sources `a.R` but can't tell which names are in scope.
+    /// It withholds both warnings in `a.R` and in `inner.R`, which `a.R`
+    /// sources, even when `a.R` exports nothing.
+    #[test]
+    fn a_file_a_helper_sources_privately_keeps_only_warnings_oak_can_check() {
+        let base = ["exists", "source"];
+        let typo = vec!["No symbol named 'typo' in scope.".to_string()];
+        let load =
+            |path: &str| format!("f <- function(p) source({path}, local = TRUE)\nf('a.R')\n");
+        let reload = |path: &str| {
+            format!(
+                "reload <- function() source('main.R')\nif (exists('again')) {{\n{}}}\n",
+                load(path)
+            )
+        };
+        let plain = "x <- 2\nsource('main.R')\n";
+        let again = "source('main.R')\nagain <- TRUE\nx <- 2\nreload()\n";
+        let rows = [
+            (load("'a.R'"), plain, typo.clone()),
+            (load("p"), plain, vec![]),
+            // A skipped reload suppresses both warnings even with a literal path.
+            (reload("'a.R'"), again, vec![]),
+            (reload("p"), again, vec![]),
+        ];
+        for (main, driver, expected) in rows {
+            for exports in ["", "y <- 1\n"] {
+                let library = TempDir::new().unwrap();
+                let workspace = TempDir::new().unwrap();
+                let mut state = standalone_with_base(library.path(), &base);
+                let a = format!("x\ntypo\nsource('inner.R')\n{exports}");
+                for (name, text) in [
+                    ("main.R", main.as_str()),
+                    ("driver.R", driver),
+                    ("a.R", &a),
+                    ("inner.R", "x\ntypo\n"),
+                    ("other.R", "typo\n"),
+                    ("importer.R", "source('other.R')\ntypo\n"),
+                ] {
+                    std::fs::write(workspace.path().join(name), text).unwrap();
+                }
+                set_workspace_paths(&mut state.db, &[workspace.path().to_owned()]);
+                let messages =
+                    |name: &str| diagnostic_messages(&state, &workspace.path().join(name));
+                for (name, expected) in [
+                    ("a.R", &expected),
+                    ("inner.R", &expected),
+                    ("other.R", &typo),
+                    ("importer.R", &typo),
+                ] {
+                    assert_eq!((&main, name, &messages(name)), (&main, name, expected));
+                }
+            }
+        }
+    }
+
+    /// Each file reports its own limit, but unknown-name warnings resume
+    /// only after the last file clears its limit.
+    #[test]
+    fn analysis_limit_reports_each_denied_file_until_every_denial_clears() {
+        let mut state = TestState::default();
+        open_buffer(&mut state, "a.R", &denying("load('x.R')"));
+        open_buffer(
+            &mut state,
+            "c.R",
+            &format!("y <- 1\n{}", denying("load('z.R')")),
+        );
+        open_buffer(&mut state, "b.R", "typo_b\n");
+        assert_eq!(buffer_reports(&state, "a.R"), ["analysis-limit@1:0"]);
+        assert_eq!(buffer_reports(&state, "c.R"), ["analysis-limit@2:0"]);
+        assert_eq!(buffer_reports(&state, "b.R"), Vec::<String>::new());
+
+        open_buffer(&mut state, "a.R", "typo_a\n");
+        assert_eq!(buffer_reports(&state, "a.R"), Vec::<String>::new());
+        assert_eq!(buffer_reports(&state, "c.R"), ["analysis-limit@2:0"]);
+        assert_eq!(buffer_reports(&state, "b.R"), Vec::<String>::new());
+
+        open_buffer(&mut state, "c.R", "y <- 1\n");
+        assert_eq!(buffer_reports(&state, "a.R"), [
+            "No symbol named 'typo_a' in scope."
+        ]);
+        assert_eq!(buffer_reports(&state, "b.R"), [
+            "No symbol named 'typo_b' in scope."
+        ]);
+    }
+
+    /// A buffer outside the workspace root counts as a workspace file
+    /// only while it's open.
+    #[test]
+    fn analysis_limit_in_an_orphan_buffer_withholds_until_closed() {
+        let mut state = TestState::default();
+        let workspace = TempDir::new().unwrap();
+        let main = workspace.path().join("main.R");
+        std::fs::write(&main, "typo\n").unwrap();
+        set_workspace_paths(&mut state.db, &[workspace.path().to_owned()]);
+        let typo = ["No symbol named 'typo' in scope."];
+        assert_eq!(diagnostic_messages(&state, &main), typo);
+
+        open_buffer(&mut state, "scratch.R", &denying("load('x.R')"));
+        assert_eq!(diagnostic_messages(&state, &main), Vec::<String>::new());
+
+        state
+            .db
+            .close_editor(&FilePath::from_url(&buffer_url("scratch.R")));
+        assert_eq!(diagnostic_messages(&state, &main), typo);
+    }
+
+    /// A missing import in another file can't explain a parse error in
+    /// the package's `NAMESPACE`.
+    #[test]
+    fn analysis_limit_keeps_namespace_errors() {
+        let library = TempDir::new().unwrap();
+        install_package(library.path(), "pkg", &[]);
+        std::fs::write(library.path().join("pkg/NAMESPACE"), "export(").unwrap();
+        let mut state = standalone_with_base(library.path(), &["library"]);
+        open_buffer(&mut state, "a.R", &denying("load('x.R')"));
+        let diagnostics = generate_diagnostics("typo\nlibrary(pkg)\nx == NA\n", &state);
+        let messages: Vec<&str> = diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert_eq!(messages.len(), 2);
+        assert!(messages[0].contains("Failed to parse"));
+        assert_eq!(diagnostics[0].range.start, Position::new(1, 0));
+        assert_eq!(
+            messages[1],
+            "Consider using `is.na()` to check `NA` values."
+        );
+    }
+
     /// At the last occurrence of `name`, return whether lookup found
     /// evidence and how many definitions it resolved. A package export can
     /// count as evidence without a definition.
@@ -2142,8 +2470,9 @@ mod tests {
         std::fs::write(&b, "source('c.R')\nattached()\ntypo\n").unwrap();
         std::fs::write(&c, "source('a.R')\nattached()\ntypo\n").unwrap();
         set_workspace_paths(&mut state.db, &[root.to_owned()]);
-        assert!(diagnostic_messages(&state, &b).is_empty());
-        assert!(diagnostic_messages(&state, &c).is_empty());
+        let rebuilt = ["Oak found a loading cycle and analyzed this file without imports, so it may have missed definitions.\nRename and diagnostics that depend on this analysis are disabled across the workspace."];
+        assert_eq!(diagnostic_messages(&state, &b), rebuilt);
+        assert_eq!(diagnostic_messages(&state, &c), rebuilt);
     }
 
     // `b.R` loads after `a.R`, so only `a.R`'s deferred context walks its

@@ -191,6 +191,9 @@ impl Counts {
             Query::AllWorkspaceLoaderDependencies |
             Query::AllWorkspacePackageDependencies |
             Query::DefaultSearchPathPackages |
+            Query::WorkspaceAnalysisLimit |
+            Query::DeferredReloadGroups |
+            Query::PrivateCallersByTarget |
             Query::SemanticIndex(..) |
             Query::Exports(..) |
             Query::ExportWrites(..) |

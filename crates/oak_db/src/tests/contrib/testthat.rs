@@ -430,8 +430,8 @@ fn test_helper_backward_source_into_setup_cycles() {
     // `setup.R`'s own `library(pkgb)` reads `helper.R`'s `attached_packages`
     // as a support-file predecessor, which cycles back through
     // `helper.R`'s own `source()` resolution. Both files degrade, both
-    // attaches are lost, and both carry the same `SourceCycle` diagnostic
-    // even though `setup.R` has no `source()` call of its own.
+    // attaches are lost, and both carry the same rebuild finding even
+    // though `setup.R` has no `source()` call of its own.
     let mut db = TestDb::new();
     install_packages(&mut db, &["testthat", "base", "pkga", "pkgb"]);
 

@@ -14,13 +14,19 @@ use oak_semantic::semantic_index::SemanticDiagnostic;
 use oak_semantic::semantic_index::UseKind;
 use salsa::Setter;
 
+use crate::analysis_limit::deferred_reload_groups;
+use crate::connected_deferred_reload;
 use crate::file_diagnostics::inherited_shadow_diagnostics;
+use crate::file_source_site::private_callers_by_target;
 use crate::test_path::file_path;
 use crate::testing::install_library;
+use crate::testing::install_packages;
 use crate::tests::resolver::add_stub;
 use crate::tests::source_call_view::definition_line;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
+use crate::workspace_analysis_limit;
+use crate::AnalysisLimitReason;
 use crate::DbInputs;
 use crate::File;
 use crate::FileRevision;
@@ -375,7 +381,7 @@ fn test_an_attach_in_a_helper_exit_hook_reaches_the_code_after_the_call() {
 
 /// A helper that sources the file that calls it closes the same cycle as a
 /// direct `source()` of that file, whether its path is a literal or a
-/// variable of the file frame. Each reports the cycle once.
+/// variable in the file frame. Both forms produce one rebuild finding.
 #[test]
 fn test_a_helper_that_sources_its_caller_closes_a_cycle() {
     for main in [
@@ -392,9 +398,543 @@ fn test_a_helper_that_sources_its_caller_closes_a_cycle() {
             .collect();
         assert_eq!(
             (main, files[0].source_sites(&db).len(), findings),
-            (main, 0, vec!["SourceCycle"])
+            (main, 0, vec!["RebuiltWithoutImports"])
         );
     }
+}
+
+/// Compare one file's index with the workspace limit. `reload` is the text
+/// of the deferred self-reload the index marks. Each site pairs the path
+/// passed to `source()` with the target file name, if resolved.
+#[derive(Debug, PartialEq)]
+struct SelfSource {
+    rebuilt: bool,
+    limit: Option<(String, AnalysisLimitReason)>,
+    reload: Option<String>,
+    sites: Vec<(String, Option<String>)>,
+}
+
+fn self_source(db: &TestDb, file: File) -> SelfSource {
+    let name = |file: File| file.path(db).file_name().unwrap_or_default().to_string();
+    let index = file.semantic_index(db);
+    SelfSource {
+        rebuilt: index.rebuilt_without_imports(),
+        limit: workspace_analysis_limit(db).map(|limit| (name(limit.file), limit.reason)),
+        reload: index
+            .deferred_self_reload()
+            .map(|call| range_text(db, file, call)),
+        sites: file
+            .source_sites(db)
+            .iter()
+            .map(|site| (site.path().to_string(), site.target().map(name)))
+            .collect(),
+    }
+}
+
+fn range_text(db: &TestDb, file: File, range: TextRange) -> String {
+    file.source_text(db)[usize::from(range.start())..usize::from(range.end())].to_string()
+}
+
+fn rebuilt_main() -> Option<(String, AnalysisLimitReason)> {
+    Some((
+        String::from("main.R"),
+        AnalysisLimitReason::RebuiltWithoutImports,
+    ))
+}
+
+/// At the definition of `f()`, Oak records the path without following
+/// it. Only the load-time call to `f()` closes the cycle. Removing the
+/// call clears the workspace limit and restores the reload marker.
+#[test]
+fn test_a_body_that_sources_its_own_file_is_unresolved_until_called() {
+    let inert = "f <- function() source('main.R')\n";
+    let unresolved = SelfSource {
+        rebuilt: false,
+        limit: None,
+        reload: Some(String::from("source('main.R')")),
+        sites: vec![(String::from("main.R"), None)],
+    };
+    let mut db = TestDb::new();
+    let files = scripts(&mut db, &[("w/main.R", inert)]);
+    assert_eq!(self_source(&db, files[0]), unresolved);
+
+    files[0]
+        .set_source_text_override(&mut db)
+        .to(Some(format!("{inert}f()\n")));
+    assert_eq!(self_source(&db, files[0]), SelfSource {
+        rebuilt: true,
+        limit: rebuilt_main(),
+        reload: None,
+        sites: vec![],
+    });
+
+    files[0]
+        .set_source_text_override(&mut db)
+        .to(Some(inert.to_string()));
+    assert_eq!(self_source(&db, files[0]), unresolved);
+}
+
+/// Oak follows the call back to `main.R` even in a conditional branch,
+/// an eager `local()` block or a helper it evaluates at load time.
+#[test]
+fn test_a_load_time_self_source_rebuilds_without_imports() {
+    for main in [
+        "source('main.R')",
+        "local(source('main.R'))",
+        "local({ x <- 1; source('main.R', local = TRUE) })",
+        "if (k) source('main.R')",
+        "f <- function() source('main.R')\nf()",
+        "f <- function() source('main.R')\nlocal({ f() })",
+        "local({ f <- function() source('main.R'); f() })",
+        "f <- function() local({ source('main.R') })\nf()",
+        "f <- function(x) x\nf(source('main.R'))",
+        "f <- function(p) source(p)\nf('main.R')",
+        "g <- function() { f <- function() source('main.R'); f() }\ng()",
+        "g <- function() local({ f <- function() source('main.R'); f() })\ng()",
+    ] {
+        let mut db = TestDb::new();
+        let files = scripts(&mut db, &[("w/main.R", main)]);
+        let rebuilt = SelfSource {
+            rebuilt: true,
+            limit: rebuilt_main(),
+            reload: None,
+            sites: vec![],
+        };
+        assert_eq!((main, self_source(&db, files[0])), (main, rebuilt));
+    }
+}
+
+/// `SourceContext::Deferred` describes the scan, not when R runs the call.
+/// Starting with the first `on.exit()` example, R reloads `main.R` during
+/// the initial load, but Oak skips the reload rather than reporting a cycle.
+#[test]
+fn test_a_deferred_self_source_marks_the_reload_without_a_limit() {
+    let mut mismatches = Vec::new();
+    for main in [
+        "f <- function() source('main.R')",
+        "g <- function() { f <- function() source('main.R'); f() }",
+        "f <- function() source('main.R')\ng <- function() f()",
+        "f <- function() source('main.R')\ng <- function() local({ f() })",
+        "local({ setHook('x', function(...) source('main.R')) })",
+        "f <- function() setHook('x', function(...) source('main.R'))\nf()",
+        "local({ on.exit(source('main.R')) })",
+        "f <- function() on.exit(source('main.R'))\nf()",
+        "f <- function() source('main.R')\ng <- function(a = f()) a\ng()",
+        "lapply(1L, function(i) source('main.R'))",
+        "f <- function() source('main.R')\nlapply(1L, function(i) f())",
+        "f <- function() source('main.R')\ntryCatch(stop(), error = function(e) f())",
+        "(function() source('main.R'))()",
+        "f <- function() source('main.R')\n(function() f())()",
+        "f <- function(...) source('main.R')\nf()",
+        "f <- function() source('main.R')\n(f)()",
+    ] {
+        let mut db = TestDb::new();
+        let files = scripts(&mut db, &[("w/main.R", main)]);
+        let actual = self_source(&db, files[0]);
+        let actual = (actual.rebuilt, actual.limit, actual.reload);
+        let expected = (false, None, Some(String::from("source('main.R')")));
+        if actual != expected {
+            mismatches.push((main, actual));
+        }
+    }
+    assert_eq!(mismatches, Vec::new());
+}
+
+/// Calling `g()` would reload `main.R`. When scanning the uncalled body,
+/// Oak doesn't enter the file-level `f()`, so it misses the value of `p`
+/// and leaves the reload unmarked.
+#[test]
+fn test_a_reload_through_a_parameter_in_an_uncalled_body_is_unmarked() {
+    let main = "f <- function(p) source(p)\ng <- function() f('main.R')\n";
+    let mut db = TestDb::new();
+    let files = scripts(&mut db, &[("w/main.R", main)]);
+    let actual = self_source(&db, files[0]);
+    assert_eq!(
+        (actual.rebuilt, actual.limit, actual.reload),
+        (false, None, None)
+    );
+}
+
+/// The deferred call targets another file, so Oak follows `source('b.R')`
+/// even though R only defines `f()` when loading `main.R`. Indexing `b.R`
+/// requires the exports of `main.R`, so Oak rebuilds both without imports.
+#[test]
+fn test_an_indirect_deferred_cycle_rebuilds_without_imports() {
+    let mut db = TestDb::new();
+    let files = scripts(&mut db, &[
+        ("w/main.R", "f <- function() source('b.R')\n"),
+        ("w/b.R", "source('main.R')\n"),
+    ]);
+    let actual = self_source(&db, files[0]);
+    assert_eq!((actual.rebuilt, actual.limit), (true, rebuilt_main()));
+}
+
+/// Registering the hook doesn't run it, so `x` still comes from `a.R`.
+#[test]
+fn test_a_hook_that_sources_its_own_file_keeps_the_file_imports() {
+    let main = "source('a.R')\nsetHook('x', function(...) source('main.R'))\nx\n";
+    let mut db = TestDb::new();
+    let files = scripts(&mut db, &[("w/main.R", main), ("w/a.R", "x <- 1\n")]);
+    assert_eq!(self_source(&db, files[0]), SelfSource {
+        rebuilt: false,
+        limit: None,
+        reload: Some(String::from("source('main.R')")),
+        sites: vec![
+            (String::from("a.R"), Some(String::from("a.R"))),
+            (String::from("main.R"), None),
+        ],
+    });
+    let Some(read) = main.rfind('x') else {
+        panic!("Missing the read of `x`")
+    };
+    let definitions: Vec<String> = files[0]
+        .resolve_at(&db, TextSize::from(read as u32))
+        .into_iter()
+        .map(|definition| definition_line(&db, definition))
+        .collect();
+    assert_eq!(definitions, ["a.R: x <- 1"]);
+}
+
+/// In packrat's `init.R`, an RStudio hook reloads the file later. Without
+/// a cycle, Oak can resolve `local()` and keep `libDir` out of the file's
+/// exports. Moving `source()` out of the hook creates a loading cycle.
+#[test]
+fn test_packrat_init_reloading_itself_from_a_hook_is_not_a_cycle() {
+    let deferred = "local({\n  libDir <- 'lib'\n  if (interactive()) {\n    setHook('rstudio.sessionInit', function(...) {\n      source('packrat/init.R')\n    })\n    return(invisible(NULL))\n  }\n})\n";
+    let mut db = TestDb::new();
+    let files = scripts(&mut db, &[("w/packrat/init.R", deferred)]);
+    let names: Vec<&str> = files[0]
+        .exports_classified(&db)
+        .iter()
+        .map(|symbol| symbol.name.as_str())
+        .collect();
+    assert_eq!(names, Vec::<&str>::new());
+    assert_eq!(self_source(&db, files[0]), SelfSource {
+        rebuilt: false,
+        limit: None,
+        reload: Some(String::from("source('packrat/init.R')")),
+        sites: vec![(String::from("packrat/init.R"), None)],
+    });
+
+    let eager = "local({\n  if (interactive()) {\n    source('packrat/init.R')\n  }\n})\n";
+    let mut db = TestDb::new();
+    let files = scripts(&mut db, &[("w/packrat/init.R", eager)]);
+    assert_eq!(self_source(&db, files[0]), SelfSource {
+        rebuilt: true,
+        limit: Some((
+            String::from("init.R"),
+            AnalysisLimitReason::RebuiltWithoutImports
+        )),
+        reload: None,
+        sites: vec![],
+    });
+}
+
+#[test]
+fn test_a_body_that_sources_another_file_resolves_it() {
+    let main = "g <- function() source('other.R')\n";
+    let mut db = TestDb::new();
+    let files = scripts(&mut db, &[("w/main.R", main), ("w/other.R", "y <- 1\n")]);
+    assert_eq!(self_source(&db, files[0]), SelfSource {
+        rebuilt: false,
+        limit: None,
+        reload: None,
+        sites: vec![(String::from("other.R"), Some(String::from("other.R")))],
+    });
+}
+
+/// `tar_source()` also accepts a directory. When the deferred call names
+/// its own file, it skips the directory fallback and leaves the path
+/// unresolved, as a reload of the file.
+#[test]
+fn test_a_body_that_tar_sources_its_own_file_is_unresolved() {
+    let deferred = "library(targets)\ng <- function() tar_source('main.R')\n";
+    let mut db = TestDb::new();
+    install_packages(&mut db, &["targets"]);
+    let files = scripts(&mut db, &[("w/main.R", deferred)]);
+    assert_eq!(self_source(&db, files[0]), SelfSource {
+        rebuilt: false,
+        limit: None,
+        reload: Some(String::from("tar_source('main.R')")),
+        sites: vec![(String::from("main.R"), None)],
+    });
+
+    let eager = "library(targets)\ntar_source('main.R')\n";
+    let mut db = TestDb::new();
+    install_packages(&mut db, &["targets"]);
+    let files = scripts(&mut db, &[("w/main.R", eager)]);
+    assert_eq!(self_source(&db, files[0]), SelfSource {
+        rebuilt: true,
+        limit: rebuilt_main(),
+        reload: None,
+        sites: vec![],
+    });
+}
+
+/// Each row pairs a file with the file and call text of the nearest
+/// skipped reload, if any.
+fn reload_groups(db: &TestDb, files: &[File]) -> Vec<(String, Option<(String, String)>)> {
+    let name = |file: File| file.path(db).file_name().unwrap_or_default().to_string();
+    files
+        .iter()
+        .map(|&file| {
+            let reload = connected_deferred_reload(db, file)
+                .map(|reload| (name(reload.file), range_text(db, reload.file, reload.call)));
+            (name(file), reload)
+        })
+        .collect()
+}
+
+fn group_row(file: &str, origin: Option<(&str, &str)>) -> (String, Option<(String, String)>) {
+    (
+        file.to_string(),
+        origin.map(|(origin, call)| (origin.to_string(), call.to_string())),
+    )
+}
+
+const MAIN_RELOAD: Option<(&str, &str)> = Some(("main.R", "source('main.R')"));
+
+#[test]
+fn test_a_deferred_reload_connects_files_by_source_edges_in_both_directions() {
+    let mut db = TestDb::new();
+    let files = scripts(&mut db, &[
+        (
+            "w/main.R",
+            "f <- function() source('main.R')\nsource('a.R')\n",
+        ),
+        ("w/a.R", "x <- 1\n"),
+        ("w/driver.R", "source('main.R')\n"),
+        ("w/top.R", "source('driver.R')\n"),
+        ("w/other.R", "z <- 1\n"),
+        ("w/m2.R", "g <- function() source('m2.R')\nsource('b.R')\n"),
+        ("w/b.R", "y <- 1\n"),
+        ("w/loader.R", "sourceDir('lib')\n"),
+        ("w/lib/m3.R", "h <- function() source('lib/m3.R')\n"),
+        ("w/lib/c.R", "w <- 1\n"),
+    ]);
+    let m2 = Some(("m2.R", "source('m2.R')"));
+    let m3 = Some(("m3.R", "source('lib/m3.R')"));
+    assert_eq!(reload_groups(&db, &files), vec![
+        group_row("main.R", MAIN_RELOAD),
+        group_row("a.R", MAIN_RELOAD),
+        group_row("driver.R", MAIN_RELOAD),
+        group_row("top.R", MAIN_RELOAD),
+        group_row("other.R", None),
+        group_row("m2.R", m2),
+        group_row("b.R", m2),
+        group_row("loader.R", m3),
+        group_row("m3.R", m3),
+        group_row("c.R", m3),
+    ]);
+}
+
+/// Both reloads are one edge from `shared.R`. Path order breaks the tie
+/// in favor of `r1.R`, even if the workspace lists `r2.R` first or lists
+/// every file twice.
+#[test]
+fn test_deferred_reload_groups_do_not_depend_on_workspace_order() {
+    let sources = [
+        (
+            "w/r1.R",
+            "f <- function() source('r1.R')\nsource('shared.R')\n",
+        ),
+        (
+            "w/r2.R",
+            "g <- function() source('r2.R')\nsource('shared.R')\n",
+        ),
+        ("w/shared.R", "x <- 1\n"),
+    ];
+    let expected = vec![
+        group_row("r1.R", Some(("r1.R", "source('r1.R')"))),
+        group_row("r2.R", Some(("r2.R", "source('r2.R')"))),
+        group_row("shared.R", Some(("r1.R", "source('r1.R')"))),
+    ];
+    for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+        let listed: Vec<(&str, &str)> = order.iter().map(|&index| sources[index]).collect();
+        let mut db = TestDb::new();
+        let files = scripts(&mut db, &listed);
+        let answers = |db: &TestDb| {
+            let mut answers = reload_groups(db, &files);
+            answers.sort();
+            answers
+        };
+        assert_eq!((order, answers(&db)), (order, expected.clone()));
+
+        let root = db.workspace_roots().roots(&db)[0];
+        let twice = files.iter().chain(&files).copied().collect();
+        root.set_scripts(&mut db).to(twice);
+        assert_eq!((order, answers(&db)), (order, expected.clone()));
+    }
+}
+
+/// Only evaluating `f('a.R')` reveals the path, so neither `source_targets()`
+/// nor `sourced_by()` links `main.R` to `a.R`. A skipped reload in either
+/// file still blocks rename in both, even when `a.R` is empty.
+#[test]
+fn test_a_private_source_through_a_parameter_connects_the_files() {
+    let reload = |file: &str| format!("r <- function() source('{file}')\n");
+    let load = "f <- function(p) source(p, local = TRUE)\nf('a.R')\nf('a.R')\nf('b.R')\n";
+    for (main, a, call) in [
+        (
+            format!("{}{load}", reload("main.R")),
+            String::new(),
+            "main.R",
+        ),
+        (load.to_string(), reload("a.R"), "a.R"),
+    ] {
+        let mut db = TestDb::new();
+        let files = scripts(&mut db, &[
+            ("w/main.R", main.as_str()),
+            ("w/a.R", a.as_str()),
+            ("w/b.R", ""),
+            ("w/other.R", "source('nope.R')\n"),
+        ]);
+        let source = format!("source('{call}')");
+        let origin = Some((call, source.as_str()));
+        let connected = vec![
+            group_row("main.R", origin),
+            group_row("a.R", origin),
+            group_row("b.R", origin),
+            group_row("other.R", None),
+        ];
+        assert_eq!(reload_groups(&db, &files), connected);
+        assert_eq!(files[0].source_targets(&db), &Vec::<File>::new());
+        assert_eq!(files[1].sourced_by(&db), &Vec::<File>::new());
+
+        let edited = main.replace("f('a.R')\n", "");
+        files[0]
+            .set_source_text_override(&mut db)
+            .to(Some(edited.clone()));
+        let main_group = (call == "main.R").then_some(origin).flatten();
+        assert_eq!(reload_groups(&db, &files), vec![
+            group_row("main.R", main_group),
+            group_row("a.R", (call == "a.R").then_some(origin).flatten()),
+            group_row("b.R", main_group),
+            group_row("other.R", None),
+        ]);
+
+        files[0].set_source_text_override(&mut db).to(Some(main));
+        assert_eq!(reload_groups(&db, &files), connected);
+    }
+}
+
+/// Every row connects `a.R` to the reload in `main.R`. A record for
+/// `source('a.R', local = TRUE)` doesn't cover a separate call to
+/// `source(p, local = TRUE)`, even when `p` is also `'a.R'`.
+///
+/// In the `bquote()` row, the body scan skips the quoted `source()` call.
+/// Only the second call to `f()` reaches it, after `bquote <- identity`.
+#[test]
+fn test_a_private_source_is_observed_unless_its_call_records_it() {
+    let observed: &[&str] = &["a.R"];
+    for (body, targets) in [
+        ("source(p, local = TRUE)", observed),
+        ("local(source(p, local = TRUE))", observed),
+        (
+            "if (k) local <- identity; local(source(p, local = TRUE))",
+            observed,
+        ),
+        (
+            "source('a.R', local = TRUE); source(p, local = TRUE)",
+            observed,
+        ),
+        ("bquote({ source(p, local = TRUE); .(1) })", observed),
+        ("source('a.R', local = TRUE)", &[]),
+        ("q <- 'a.R'; source(q, local = TRUE)", &[]),
+        (
+            "if (k) local <- identity; local(source('a.R', local = TRUE))",
+            &[],
+        ),
+    ] {
+        let main = format!(
+            "r <- function() source('main.R')\n. <- identity\nf <- function(p) {{ {body} }}\nf('a.R')\nbquote <- identity\nf('a.R')\n"
+        );
+        let mut db = TestDb::new();
+        let files = scripts(&mut db, &[("w/main.R", main.as_str()), ("w/a.R", "")]);
+        let names: Vec<String> = files[0]
+            .observed_private_targets(&db)
+            .map(|file| file.path(&db).file_name().unwrap_or_default().to_string())
+            .collect();
+        let expected = targets.iter().map(|name| name.to_string()).collect();
+        assert_eq!((body, names), (body, expected));
+        assert_eq!(reload_groups(&db, &files), vec![
+            group_row("main.R", MAIN_RELOAD),
+            group_row("a.R", MAIN_RELOAD),
+        ]);
+    }
+}
+
+/// Keeping callers in path order and offsets out of the map lets Salsa
+/// reuse results that depend on it when files move in the workspace list
+/// or calls move within a file.
+#[test]
+fn test_private_callers_do_not_depend_on_offsets_or_order() {
+    let load = "f <- function(p) source(p, local = TRUE)\nf('a.R')\n";
+    for order in [[0, 1, 2], [2, 1, 0]] {
+        let sources = [("w/m1.R", load), ("w/m2.R", load), ("w/a.R", "x\n")];
+        let listed: Vec<(&str, &str)> = order.iter().map(|&index| sources[index]).collect();
+        let mut db = TestDb::new();
+        let files = scripts(&mut db, &listed);
+        let names = |db: &TestDb| -> Vec<(String, Vec<String>)> {
+            let name = |file: &File| file.path(db).file_name().unwrap_or_default().to_string();
+            private_callers_by_target(db)
+                .iter()
+                .map(|(target, callers)| (name(target), callers.iter().map(name).collect()))
+                .collect()
+        };
+        let expected = vec![(String::from("a.R"), vec![
+            String::from("m1.R"),
+            String::from("m2.R"),
+        ])];
+        assert_eq!(names(&db), expected);
+        for &file in &files {
+            let moved = format!("# moved\n{}", file.source_text(&db));
+            file.set_source_text_override(&mut db).to(Some(moved));
+        }
+        assert_eq!(names(&db), expected);
+    }
+}
+
+#[test]
+fn test_an_edit_that_adds_then_removes_an_edge_updates_the_group() {
+    let mut db = TestDb::new();
+    let files = scripts(&mut db, &[
+        ("w/main.R", "f <- function() source('main.R')\n"),
+        ("w/other.R", "z <- 1\n"),
+    ]);
+    let other = |db: &TestDb| reload_groups(db, &files[1..]);
+    assert_eq!(other(&db), vec![group_row("other.R", None)]);
+
+    files[1]
+        .set_source_text_override(&mut db)
+        .to(Some(String::from("source('main.R')\nz <- 1\n")));
+    assert_eq!(other(&db), vec![group_row("other.R", MAIN_RELOAD)]);
+
+    files[1]
+        .set_source_text_override(&mut db)
+        .to(Some(String::from("z <- 1\n")));
+    assert_eq!(other(&db), vec![group_row("other.R", None)]);
+}
+
+/// Moving the call changes the range that [`connected_deferred_reload()`]
+/// returns, not the group map. Salsa reuses the map within a revision.
+#[test]
+fn test_an_edit_that_moves_the_reload_keeps_the_groups() {
+    let main = "f <- function() source('main.R')\nsource('a.R')\n";
+    let mut db = TestDb::new();
+    let files = scripts(&mut db, &[("w/main.R", main), ("w/a.R", "x <- 1\n")]);
+    let groups = deferred_reload_groups(&db).clone();
+    assert_eq!(db.executions_of("deferred_reload_groups"), 1);
+    let first = connected_deferred_reload(&db, files[1]).map(|reload| reload.call);
+    assert_eq!(db.executions_of("deferred_reload_groups"), 1);
+
+    files[0]
+        .set_source_text_override(&mut db)
+        .to(Some(format!("# moved\n{main}")));
+    let moved = connected_deferred_reload(&db, files[1]).map(|reload| reload.call);
+    assert_eq!(deferred_reload_groups(&db), &groups);
+    let shift = TextSize::of("# moved\n");
+    assert_eq!(moved, first.map(|call| call + shift));
 }
 
 /// Maximum trimmed body size in bytes per call.

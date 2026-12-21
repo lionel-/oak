@@ -14,14 +14,16 @@
 //!
 //! # Coverage
 //!
-//! `Query` has 29 variants, selected from tracked queries in the Salsa
+//! `Query` has 32 variants, selected from tracked queries in the Salsa
 //! inventory and untracked position-specific methods.
 //! It includes production roots such as `diagnostics()`, `imports()`,
 //! `imports_at()` and `suppliers_at()` at a cursor and at a lazy use,
 //! the untyped probes `resolve_at()`, `resolve_variable_at()` and
 //! `resolve_uses_of()`, `used_packages()`,
 //! `sourced_by()`, and the completion sources `visible_names_at()` and
-//! `Package::names()`, all five workspace aggregates, and
+//! `Package::names()`. The fuzzer exercises all nine workspace aggregates,
+//! including `workspace_analysis_limit()`, `deferred_reload_groups()` and
+//! `private_callers_by_target()`. It also tests
 //! cold entry into the nine queries with `cycle_result` handlers, including
 //! `Package::resolve()`.
 //!

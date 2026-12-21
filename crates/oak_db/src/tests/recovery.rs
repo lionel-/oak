@@ -522,7 +522,7 @@ fn test_base_binds_fires_when_base_source_reaches_a_non_base_super_assignment() 
     ]);
 
     // The `semantic_index()` recoveries in the same cycle already report it to
-    // the user on the file whose `source()` call closes it.
+    // the user as a rebuild of the file containing the `source()` call.
     let kinds: Vec<&str> = files[0].diagnostics(&db).iter().map(finding_kind).collect();
-    assert_eq!(kinds, ["SourceCycle"]);
+    assert_eq!(kinds, ["RebuiltWithoutImports"]);
 }

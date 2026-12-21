@@ -96,6 +96,8 @@ use crate::effects::StaticValue;
 use crate::name_set::NameSet;
 use crate::resolver::ExportFact;
 use crate::resolver::ImportsResolver;
+use crate::resolver::SourceContext;
+use crate::resolver::SourceMiss;
 use crate::resolver::SourceResolution;
 use crate::resolver::WriteKinds;
 use crate::semantic_index::AttachOccurrence;
@@ -738,8 +740,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         result
     }
 
-    /// Only file-level eager flow publishes point-specific candidates.
-    /// Lazy lookup must also consider later writes in enclosing scans.
+    /// The scan treats code at file scope outside lazy regions as running
+    /// while the file loads. Only here does it follow `source()` calls back
+    /// to this file (see [`SourceContext`]) and record which packages may
+    /// be attached at each use. A lazy use can also see later writes in
+    /// enclosing scopes.
     pub(super) fn in_eager_attach_flow(&self) -> bool {
         self.current_scope == ScopeId::from(0) &&
             !self
@@ -1530,10 +1535,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // to report. A directory that holds no scanned R files lands
                 // here too.
                 if targets.is_empty() {
-                    log::trace!(
-                        "Source call at {range:?}: no indexed R file resolved for {:?}",
-                        sourced.path
-                    );
                     unresolved_source = true;
                     entries.push(SourcedFile {
                         path: sourced.path,
@@ -2694,10 +2695,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         );
     }
 
-    /// Resolve one path and bind the names it brings in. A file yields at
-    /// most one target. A directory yields one per R file in load order.
-    /// If the path doesn't resolve, the target list is empty. The flag
-    /// distinguishes a file from a directory with a single target.
+    /// Resolve one path and apply each target's effects in load order.
+    /// A file yields at most one target, a directory one per indexed R
+    /// file. An unresolved path or a deferred reload of the file being
+    /// indexed yields no targets. The flag is `true` for a file and
+    /// `false` for a directory, regardless of the number of targets.
     fn scan_source_call(
         &mut self,
         sourced: &SourcePath,
@@ -2706,24 +2708,48 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         destination: SourceDestination,
         coverage: Option<PathCoverage>,
     ) -> (Vec<SourcedTarget>, bool) {
+        // A function can source its own file without creating a load-time
+        // cycle. Evaluating a helper doesn't imply a load-time call. The
+        // scan can also enter a helper inside an uncalled function.
+        let context = if self.in_eager_attach_flow() {
+            SourceContext::Loading
+        } else {
+            SourceContext::Deferred
+        };
+
         // FileOrDir prefers a file. A directory with only one entry is
-        // still a directory, not a direct call of that file.
+        // still a directory, not a direct call of that file. Only a missing
+        // file falls back to a directory: a deferred reload names this file.
         let (resolutions, is_file) = match sourced.target {
-            SourceTarget::File => (
-                self.resolver
-                    .resolve_source(&sourced.path)
-                    .into_iter()
-                    .collect(),
-                true,
-            ),
             SourceTarget::Dir(walk) => {
                 (self.resolver.resolve_source_dir(&sourced.path, walk), false)
             },
-            SourceTarget::FileOrDir(walk) => match self.resolver.resolve_source(&sourced.path) {
-                Some(resolution) => (vec![resolution], true),
-                None => (self.resolver.resolve_source_dir(&sourced.path, walk), false),
+            SourceTarget::File | SourceTarget::FileOrDir(_) => {
+                match self.resolver.resolve_source(&sourced.path, context) {
+                    Ok(resolution) => (vec![resolution], true),
+                    Err(SourceMiss::DeferredSelf) => {
+                        log::trace!(
+                            "Source call at {source_range:?}: {:?} reloads the file being indexed from deferred code, which isn't followed",
+                            sourced.path
+                        );
+                        self.scan.deferred_self_reload.get_or_insert(source_range);
+                        return (Vec::new(), true);
+                    },
+                    Err(SourceMiss::NotFound) => match sourced.target {
+                        SourceTarget::FileOrDir(walk) => {
+                            (self.resolver.resolve_source_dir(&sourced.path, walk), false)
+                        },
+                        _ => (Vec::new(), true),
+                    },
+                }
             },
         };
+        if resolutions.is_empty() {
+            log::trace!(
+                "Source call at {source_range:?}: no indexed R file resolved for {:?}",
+                sourced.path
+            );
+        }
 
         let targets = resolutions
             .into_iter()

@@ -431,12 +431,12 @@ fn test_workspace_symbol_counts_on_dplyr() {
     }
 
     // Each `archive/<version>/` holds an old project snapshot with its own
-    // `.Rprofile` and a `packrat/init.R`.
+    // `.Rprofile` and `packrat/init.R`. The `local()` block in `init.R`
+    // keeps its definitions out of the workspace symbol list.
     assert_eq!(
         counts,
         BTreeMap::from([
             ("R".to_string(), 874),
-            ("archive".to_string(), 240),
             ("data-raw".to_string(), 25),
             ("inst".to_string(), 10),
             ("revdep".to_string(), 33),

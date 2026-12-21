@@ -156,6 +156,15 @@ pub struct SemanticIndex {
     // Storing skips separately keeps `Use` at 16 bytes.
     observed_skips: Box<[((ScopeId, UseId), ScopeId)]>,
 
+    // See `SemanticIndex::observed_private_sources()`.
+    observed_private_sources: Box<[Url]>,
+
+    // See `SemanticIndex::resource_denial()`.
+    resource_denial: Option<ResourceDenial>,
+
+    // See `SemanticIndex::deferred_self_reload()`.
+    deferred_self_reload: Option<TextRange>,
+
     // See `SemanticIndex::static_reads()`.
     #[cfg(feature = "testing")]
     static_reads: Vec<(TextRange, Value)>,
@@ -238,6 +247,9 @@ impl SemanticIndex {
             also_captured: Box::default(),
             body_global_imports: Box::default(),
             observed_skips: Box::default(),
+            observed_private_sources: Box::default(),
+            resource_denial: None,
+            deferred_self_reload: None,
             #[cfg(feature = "testing")]
             static_reads: Vec::new(),
             #[cfg(feature = "testing")]
@@ -286,6 +298,77 @@ impl SemanticIndex {
             .binary_search_by_key(&(scope, use_id), |(head, _)| *head)
             .ok()?;
         Some(self.observed_skips[position].1)
+    }
+
+    pub(crate) fn with_observed_private_sources(mut self, mut sources: Vec<Url>) -> Self {
+        sources.sort();
+        sources.dedup();
+        self.observed_private_sources = sources.into();
+        self
+    }
+
+    /// Files that `source()` loads into its caller's frame or an untracked
+    /// frame during helper evaluation. A file appears here if at least one
+    /// such call has no [`SemanticCallKind::Source`] record for that file.
+    /// URLs are sorted and unique.
+    ///
+    /// For example, in `f <- function(p) source(p, local = TRUE); f("a.R")`,
+    /// `a.R` runs in the frame of `f()`. The body scan doesn't know the
+    /// value of `p`, so only evaluating `f("a.R")` reveals the path.
+    ///
+    /// The URLs connect files for rename and unknown-name checks. Never use
+    /// them for lookup. They don't say which frame supplies a name in the
+    /// sourced file. For example, if `local()` might be `identity()`, Oak
+    /// can't tell whether the block has its own frame.
+    pub fn observed_private_sources(&self) -> &[Url] {
+        &self.observed_private_sources
+    }
+
+    pub(crate) fn with_resource_denial(mut self, denial: Option<ResourceDenial>) -> Self {
+        self.resource_denial = denial;
+        self
+    }
+
+    pub(crate) fn with_deferred_self_reload(mut self, call: Option<TextRange>) -> Self {
+        self.deferred_self_reload = call;
+        self
+    }
+
+    /// The first helper call the scan refused because of a work limit.
+    /// The scan visits top-level code first, then each lazy body as the
+    /// walk reaches it. Imports that only evaluation would reveal may be
+    /// missing here and in files that use this file's exports.
+    ///
+    /// Lookup, type inference and [`Self::diagnostics()`] use the facts the
+    /// scan collected, not this marker. `oak_db` uses the marker to report
+    /// the refused call and flag the limit for the workspace.
+    pub fn resource_denial(&self) -> Option<ResourceDenial> {
+        self.resource_denial
+    }
+
+    /// The first `source()` call, in scan order, that reloads this file
+    /// from deferred code and that the resolver didn't follow (see
+    /// [`SourceMiss::DeferredSelf`]). When it runs, the reload can restore
+    /// the file's own bindings, which no lookup links to the reads after
+    /// it, and the reloaded code can read definitions made since the first
+    /// load, which no lookup links to its reads. As for
+    /// [`Self::resource_denial()`], the rest of the index doesn't depend on
+    /// this marker. Rename uses it to reject edits in this file and in
+    /// files connected to it by known `source()` calls in either direction.
+    ///
+    /// [`SourceMiss::DeferredSelf`]: crate::SourceMiss::DeferredSelf
+    pub fn deferred_self_reload(&self) -> Option<TextRange> {
+        self.deferred_self_reload
+    }
+
+    /// Whether [`Self::recovered_from_source_cycle()`] marked this index,
+    /// which it does through [`SemanticDiagnostic::SourceCycle`]. Such an
+    /// index was built without cross-file resolution: it follows no
+    /// `source()` call and reads no package, so it can miss definitions
+    /// and package attaches. It still recognizes declared calls such as
+    /// `base::library()`.
+    pub fn rebuilt_without_imports(&self) -> bool {
+        self.diagnostics.contains(&SemanticDiagnostic::SourceCycle)
     }
 
     /// For a file-scope definition, return the function body whose global
@@ -1072,6 +1155,31 @@ impl SemanticIndex {
     }
 }
 
+/// A helper call the scan refused because of a work limit. See
+/// [`SemanticIndex::resource_denial()`].
+///
+/// A nested call can exceed the remaining allowance even if it fits the
+/// full allowance. Omitting the cost and remaining allowance lets the same
+/// refusal compare equal across edits that change either amount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ResourceDenial {
+    /// The range of the refused call, not the helper's definition.
+    pub call: TextRange,
+    pub limit: ResourceLimit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResourceLimit {
+    /// The byte limit for an outer call and all helper bodies it enters,
+    /// including those in its arguments.
+    BodyBytes,
+    /// The file-wide allowance for `source()` operations generated by helpers.
+    Expansion,
+    /// The number of helper bodies one outer call may evaluate at once.
+    /// Recursion is refused without a denial.
+    Depth,
+}
+
 /// Key for looking up an enclosing snapshot. Keyed by the nested scope and the
 /// `UseId` of the free variable in that scope, so consumers do an O(1) lookup
 /// straight from a use without re-walking the ancestor chain. The lookup
@@ -1855,8 +1963,9 @@ pub enum SemanticCallKind {
     /// semantics, not search-path semantics.
     ///
     /// `resolved` is the canonical URL the resolver mapped `path` to,
-    /// or `None` if no resolver was provided or the resolver couldn't
-    /// resolve the path.
+    /// or `None` if no resolver was provided, the resolver couldn't
+    /// resolve the path, or the call is a deferred reload of the file
+    /// being indexed, which the scan doesn't follow.
     Source { path: String, resolved: Option<Url> },
 }
 

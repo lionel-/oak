@@ -17,6 +17,8 @@ use oak_semantic::semantic_index::PathCoverage;
 use oak_semantic::semantic_index::UseKind;
 use oak_semantic::Declaration;
 use oak_semantic::ImportsResolver;
+use oak_semantic::SourceContext;
+use oak_semantic::SourceMiss;
 use oak_semantic::SourceResolution;
 use rustc_hash::FxHashMap;
 use url::Url;
@@ -180,14 +182,21 @@ impl EffectsCache {
 }
 
 impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
-    fn resolve_source(&mut self, path: &str) -> Option<SourceResolution> {
-        let anchor = self.file.anchor_dir(self.db.as_source_db())?;
-        let target_path = resolve_relative_to(&anchor, path)?;
+    fn resolve_source(
+        &mut self,
+        path: &str,
+        context: SourceContext,
+    ) -> Result<SourceResolution, SourceMiss> {
+        let anchor = self
+            .file
+            .anchor_dir(self.db.as_source_db())
+            .ok_or(SourceMiss::NotFound)?;
+        let target_path = resolve_relative_to(&anchor, path).ok_or(SourceMiss::NotFound)?;
         // TODO: a `source()` target outside every workspace root never becomes
         // a `File`, so `file_by_path()` misses it and the names it injects stay
         // invisible. Minting can't happen here, so the work belongs on the
         // write side in `oak_scan`. We should carry the resolved path on the
-        // directive even when no `File` exists (today the miss returns `None`
+        // directive even when no `File` exists (today the miss returns `NotFound`
         // and drops it), then have `oak_scan` enumerate source directives after
         // a scan, mint an `OrphanRoot` `File` from disk for each
         // out-of-workspace target, and iterate for `source()` chains. A file
@@ -195,8 +204,18 @@ impl<'db> ImportsResolver for SalsaImportsResolver<'db> {
         // edit), plus GC to drop the orphan once the directive goes away.
         // TODO(diagnostics): Until we support out-of-workspace sourced files,
         // should we at least lint so user knows that we can't analyse the file?
-        let file = self.db.as_source_db().file_by_path(&target_path)?;
-        Some(self.source_resolution(file))
+        let file = self
+            .db
+            .as_source_db()
+            .file_by_path(&target_path)
+            .ok_or(SourceMiss::NotFound)?;
+        // A `setHook()` callback may reload this script later. Following it
+        // at definition time would make `source_resolution()` query `exports()`
+        // on the file we're indexing and force a rebuild without imports.
+        if context == SourceContext::Deferred && file == self.file {
+            return Err(SourceMiss::DeferredSelf);
+        }
+        Ok(self.source_resolution(file))
     }
 
     fn resolve_source_dir(&mut self, path: &str, walk: DirWalk) -> Vec<SourceResolution> {
@@ -658,8 +677,8 @@ pub(crate) fn base_binds<'db>(db: &'db dyn Db, base: Package, name: Name<'db>) -
 /// `<<-` is not linted as targeting a locked binding.
 ///
 /// This handler returns a `bool` and cannot emit a diagnostic. The cycle is
-/// reported to the user as `SourceCycle` by the `semantic_index()` recoveries
-/// that fire on the files forming it.
+/// reported as an analysis limit on files that `semantic_index()` rebuilds
+/// without imports.
 fn base_binds_cycle_result<'db>(
     db: &'db dyn Db,
     _id: salsa::Id,

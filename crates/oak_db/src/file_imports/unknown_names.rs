@@ -3,7 +3,6 @@
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_package_metadata::namespace::Namespace;
-use oak_semantic::semantic_index::SemanticDiagnostic;
 use rustc_hash::FxHashSet;
 
 use super::attach_calls;
@@ -13,6 +12,7 @@ use super::CollationView;
 use super::FileLoadLayers;
 use super::InheritedLayers;
 use super::LayerPackage;
+use crate::file_source_site::private_callers_by_target;
 use crate::load_context::load_context;
 use crate::load_context::search_path_kind;
 use crate::load_context::LoadKind;
@@ -153,6 +153,9 @@ impl Gate<'_, '_> {
                 self.unfollowed_effects(member);
             }
             if !context.kind.fixes_load_order() {
+                // A name that lookup misses may come from the helper's
+                // frame, even in a file that `target` sources in turn.
+                self.complete &= !private_callers_by_target(db).contains_key(&target);
                 pending.extend(target.sourced_by(db));
             }
         }
@@ -213,9 +216,7 @@ impl Gate<'_, '_> {
             let targets = file.source_targets(db);
             self.complete &= !index.has_dynamic_attach() &&
                 !index.has_dynamic_source() &&
-                !index
-                    .diagnostics()
-                    .contains(&SemanticDiagnostic::SourceCycle) &&
+                !index.rebuilt_without_imports() &&
                 file.source_sites(db)
                     .iter()
                     .all(|site| site.target().is_some()) &&

@@ -7,6 +7,7 @@ use crate::tests::file_imports::shape;
 use crate::tests::lazy_use::append_lazy_use;
 use crate::tests::test_db::workspace_root;
 use crate::tests::test_db::TestDb;
+use crate::AnalysisLimitFinding;
 use crate::DbInputs;
 use crate::DiagnosticFinding;
 use crate::File;
@@ -586,15 +587,17 @@ fn test_backward_source_into_collation_successor_cycles() {
     assert!(a.sourced_by(&db).is_empty());
     assert!(b.sourced_by(&db).is_empty());
 
-    // Both files carry the same `SourceCycle` finding, naming the Shiny app as
-    // the loader, even though `b.R` has no `source()` call of its own: it is
+    // Both rebuild findings name Shiny as the loader. `b.R` is
     // degraded collaterally by the recovery, not because it takes part in
     // mutual sourcing.
     assert_eq!(a.diagnostics(&db).len(), 1);
     assert_eq!(b.diagnostics(&db).len(), 1);
-    assert_eq!(a.diagnostics(&db)[0], DiagnosticFinding::SourceCycle {
-        loader: Some(Loader::ShinyApp),
-    });
+    assert_eq!(
+        a.diagnostics(&db)[0],
+        DiagnosticFinding::AnalysisLimit(AnalysisLimitFinding::RebuiltWithoutImports {
+            loader: Some(Loader::ShinyApp),
+        })
+    );
     assert_eq!(a.diagnostics(&db)[0], b.diagnostics(&db)[0]);
 }
 

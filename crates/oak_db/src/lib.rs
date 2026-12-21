@@ -1,3 +1,4 @@
+mod analysis_limit;
 mod db;
 mod definition;
 mod diagnostic;
@@ -62,6 +63,11 @@ pub mod testing;
 #[cfg(test)]
 mod tests;
 
+pub use analysis_limit::connected_deferred_reload;
+pub use analysis_limit::workspace_analysis_limit;
+pub use analysis_limit::AnalysisLimit;
+pub use analysis_limit::AnalysisLimitReason;
+pub use analysis_limit::DeferredReload;
 pub use db::all_known_files;
 pub use db::all_used_files;
 pub use db::workspace_files;
@@ -74,6 +80,7 @@ pub use db::SourceDb;
 pub use definition::navigation_targets;
 pub use definition::Definition;
 pub use definition::ReplacementTrace;
+pub use diagnostic::AnalysisLimitFinding;
 pub use diagnostic::DiagnosticFinding;
 pub use file::File;
 pub use file_bindings::BindingKind;

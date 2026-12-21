@@ -6,6 +6,7 @@
 //! reports a host publishes. Each report's page is
 //! `docs/diagnostics/<code>.qmd`.
 
+mod analysis_limit;
 mod inherited_shadow;
 mod kind;
 mod semantic;
@@ -14,6 +15,7 @@ mod source_cycle;
 use biome_rowan::TextRange;
 pub use kind::DiagnosticKind;
 pub use kind::Severity;
+use oak_db::workspace_analysis_limit;
 use oak_db::Db;
 use oak_db::DiagnosticFinding;
 use oak_db::File;
@@ -76,15 +78,31 @@ pub struct CheckSettings {
 
 /// The reports to publish for `file`, in the order of its findings.
 ///
+/// If any workspace file has an analysis limit, return only this file's
+/// [`DiagnosticKind::AnalysisLimit`] reports, even with experimental reports
+/// enabled. A missed import can cause a false warning in another file. For
+/// example, missing a change to a path can make `source()` follow the old
+/// path back to the caller and create a cycle that R never encounters.
+///
+/// Only query [`workspace_analysis_limit()`] if the settings leave a report
+/// we might withhold. The query can require indexing the whole workspace.
+///
 /// Untracked: the findings are memoized by `File::diagnostics()`, which is not
 /// keyed on settings, so its memo is shared by every settings combination.
 /// Wording a finding reads at most file and package names.
 pub fn check_file(db: &dyn Db, file: File, settings: &CheckSettings) -> Vec<Diagnostic> {
-    file.diagnostics(db)
+    let mut diagnostics: Vec<Diagnostic> = file
+        .diagnostics(db)
         .iter()
         .map(|finding| report(db, finding))
         .filter(|diagnostic| settings.experimental || !diagnostic.kind().is_experimental())
-        .collect()
+        .collect();
+
+    let withholdable = |diagnostic: &Diagnostic| diagnostic.kind() != DiagnosticKind::AnalysisLimit;
+    if diagnostics.iter().any(withholdable) && workspace_analysis_limit(db).is_some() {
+        diagnostics.retain(|diagnostic| !withholdable(diagnostic));
+    }
+    diagnostics
 }
 
 fn report(db: &dyn Db, finding: &DiagnosticFinding) -> Diagnostic {
@@ -92,5 +110,6 @@ fn report(db: &dyn Db, finding: &DiagnosticFinding) -> Diagnostic {
         DiagnosticFinding::Semantic(diagnostic) => semantic::report(diagnostic),
         DiagnosticFinding::SourceCycle { loader } => source_cycle::report(*loader),
         DiagnosticFinding::InheritedShadow(shadow) => inherited_shadow::report(db, shadow),
+        DiagnosticFinding::AnalysisLimit(finding) => analysis_limit::report(finding),
     }
 }

@@ -89,15 +89,14 @@ fn test_diagnostic_catalogue_codes_are_unique_kebab_case() {
 }
 
 #[test]
-fn test_diagnostic_catalogue_every_kind_is_experimental() {
-    // `docs/diagnostics/index.qmd` says that every diagnostic is experimental.
-    // Reword it when a kind leaves that status.
+fn test_diagnostic_catalogue_only_analysis_limit_is_stable() {
+    // Update `docs/diagnostics/index.qmd` when this list changes.
     let stable: Vec<&str> = DiagnosticKind::ALL
         .iter()
         .filter(|kind| !kind.is_experimental())
         .map(|kind| kind.as_str())
         .collect();
-    assert_eq!(stable, Vec::<&str>::new());
+    assert_eq!(stable, ["analysis-limit"]);
 }
 
 #[test]

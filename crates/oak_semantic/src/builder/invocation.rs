@@ -8,6 +8,10 @@
 //! then sets the caller's flow from the writes the scan tracked for each
 //! name (see [`WriteOrigins`]).
 
+#[cfg(feature = "testing")]
+use std::cell::Cell;
+#[cfg(feature = "testing")]
+use std::marker::PhantomData;
 use std::rc::Rc;
 
 use aether_syntax::AnyRExpression;
@@ -53,6 +57,8 @@ use crate::semantic_index::CalleeSite;
 use crate::semantic_index::CalleeUsage;
 use crate::semantic_index::DefinitionId;
 use crate::semantic_index::PathCoverage;
+use crate::semantic_index::ResourceDenial;
+use crate::semantic_index::ResourceLimit;
 use crate::semantic_index::ScopeId;
 use crate::semantic_index::SourceRank;
 use crate::semantic_index::UseKind;
@@ -87,7 +93,7 @@ pub(super) struct ActiveInvocation {
 /// A helper and all helpers entered while scanning its body share one
 /// record. The walk replays their operations at the outer call.
 pub(super) struct InvocationRecord {
-    ops: Vec<EffectOpKind>,
+    pub(super) ops: Vec<EffectOpKind>,
     origins: WriteOrigins,
     /// The attach occurrences the helper added to the chosen order that are
     /// still in it where the helper returns. Only the part of the order
@@ -286,6 +292,85 @@ pub(super) const HELPER_ALLOWANCE: u32 = 32 * 1024;
 /// included.
 const HELPER_DEPTH: usize = 8;
 
+/// The expansion allowance for one file, in units of [`expansion_charge()`].
+/// [`HELPER_ALLOWANCE`] and [`HELPER_DEPTH`] apply to one outer call. Many
+/// calls to short helpers can still generate many `source()` operations.
+/// Each generated operation that emits a source rank captures the file's
+/// bindings, so memory grows with those operations times the bindings.
+///
+/// All calls and branches share the allowance for the entire build. Once
+/// it runs out, the scan refuses new helper calls but finishes the bodies
+/// it has already entered.
+pub(super) const EXPANSION_ALLOWANCE: u32 = 1024;
+
+pub(super) fn initial_expansion_allowance() -> u32 {
+    #[cfg(feature = "testing")]
+    if let Some(allowance) = TEST_EXPANSION_ALLOWANCE.get() {
+        return allowance;
+    }
+    EXPANSION_ALLOWANCE
+}
+
+#[cfg(feature = "testing")]
+thread_local! {
+    static TEST_EXPANSION_ALLOWANCE: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// Override the expansion allowance for new index builds on this thread
+/// until the guard drops. Use a fresh Salsa database for each allowance
+/// because the override doesn't invalidate cached indexes.
+#[cfg(feature = "testing")]
+pub fn limit_expansion_allowance(allowance: u32) -> ExpansionAllowanceGuard {
+    let previous = TEST_EXPANSION_ALLOWANCE.replace(Some(allowance));
+    ExpansionAllowanceGuard {
+        previous,
+        thread: PhantomData,
+    }
+}
+
+/// Restores the thread's previous allowance on drop. See
+/// [`limit_expansion_allowance()`]. Not `Send`, so it can't be dropped on
+/// another thread and restore that thread's override instead.
+#[cfg(feature = "testing")]
+pub struct ExpansionAllowanceGuard {
+    previous: Option<u32>,
+    thread: PhantomData<*const ()>,
+}
+
+#[cfg(feature = "testing")]
+impl Drop for ExpansionAllowanceGuard {
+    fn drop(&mut self) {
+        TEST_EXPANSION_ALLOWANCE.set(self.previous);
+    }
+}
+
+/// Charge one unit per `source()` group, one per target and one per
+/// exported name. An unresolved path counts as a target. Repeated files
+/// count again, including their exports. A `source()` into a private or
+/// untracked frame costs the same, although the walk replays at most its
+/// attaches.
+fn expansion_charge(files: &[SourcedFile]) -> u32 {
+    let entries = saturating_u32(files.len());
+    files
+        .iter()
+        .filter_map(|file| file.target.as_ref())
+        .fold(entries.saturating_add(1), |charge, target| {
+            charge.saturating_add(saturating_u32(target.exports.len()))
+        })
+}
+
+fn denial_reason(limit: ResourceLimit) -> &'static str {
+    match limit {
+        ResourceLimit::BodyBytes => "its body exceeds what remains of the allowance",
+        ResourceLimit::Expansion => "the file's expansion allowance is spent",
+        ResourceLimit::Depth => "too many helper bodies are being evaluated",
+    }
+}
+
+fn saturating_u32(count: usize) -> u32 {
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
 /// The scan selects the callee at the call head. A write in an argument
 /// can't change which helper this call enters.
 pub(super) enum HelperPlan {
@@ -420,8 +505,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 value: self.take_actual(formal.actual, operands),
             })
             .collect();
-        if !self.charge_body(&body, opened_bytes) {
-            self.refuse_helper(call, "its body exceeds what remains of the allowance");
+        if let Err(limit) = self.charge_body(&body, opened_bytes) {
+            let range = call.syntax().text_trimmed_range();
+            self.scan
+                .resource_denial
+                .get_or_insert(ResourceDenial { call: range, limit });
+            self.refuse_helper(call, denial_reason(limit));
             return Some(FlowValue::unknown());
         }
         let entered = EnteredHelper {
@@ -463,21 +552,48 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         result.with_lookups(skip)
     }
 
-    /// Return whether the allowance covers the body. The outer call reserved
+    /// Return the first limit that rules out entry. The outer call reserved
     /// its body's bytes before scanning its arguments. If no allowance is
     /// open, the body alone exceeded the limit.
-    fn charge_body(&mut self, body: &AnyRExpression, opened_bytes: bool) -> bool {
+    ///
+    /// Check [`EXPANSION_ALLOWANCE`] after the arguments because they can
+    /// spend the last unit before the body runs.
+    ///
+    /// Check [`HELPER_DEPTH`] here too, once the entry has matched its
+    /// formals and its arguments haven't made it unreachable. Of these two
+    /// checks, only recursion rules out entry at planning time: it is a
+    /// limit of the model rather than of work.
+    ///
+    /// Only a call refused here for lack of bytes, expansion units or depth
+    /// can produce a [`ResourceDenial`]. Spending the last unit isn't a
+    /// refusal, and [`HelperPlan::Refused`] never requests an allowance.
+    fn charge_body(
+        &mut self,
+        body: &AnyRExpression,
+        opened_bytes: bool,
+    ) -> Result<(), ResourceLimit> {
         let Some(bytes) = self.scan.helper_bytes else {
-            return false;
+            return Err(ResourceLimit::BodyBytes);
         };
+        if self.scan.expansion_remaining == 0 {
+            return Err(ResourceLimit::Expansion);
+        }
         if opened_bytes {
-            return true;
+            return Ok(());
+        }
+        let active = self
+            .scan
+            .invocation
+            .as_ref()
+            .map_or(0, |invocation| invocation.active.len());
+        if active >= HELPER_DEPTH {
+            return Err(ResourceLimit::Depth);
         }
         let Some(remaining) = bytes.checked_sub(body_cost(body)) else {
-            return false;
+            return Err(ResourceLimit::BodyBytes);
         };
         self.scan.helper_bytes = Some(remaining);
-        true
+        Ok(())
     }
 
     /// Evaluate a helper at a call outside any evaluation, with a record of
@@ -838,10 +954,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// (see [`ResultUse::Replaced`]).
     ///
     /// Refuse an active literal, since the effects of a recursive call
-    /// need a fixed point. Also refuse an entry past [`HELPER_DEPTH`] or a
-    /// match without exactly one value per formal. Defaults and `...` also rule
-    /// out entry. A call or identifier supplies its value when the scan
-    /// visits that argument (see [`Self::read_actual()`]).
+    /// need a fixed point. Also refuse a match without exactly one value per
+    /// formal. Defaults and `...` also rule out entry. [`Self::charge_body()`]
+    /// checks [`HELPER_DEPTH`] after the arguments run. A call or identifier
+    /// supplies its value when the scan visits that argument (see
+    /// [`Self::read_actual()`]).
     pub(super) fn plan_helper_entry(
         &mut self,
         call: &RCall,
@@ -874,7 +991,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 .active
                 .iter()
                 .any(|entry| entry.literal == function.range());
-            if active || invocation.active.len() >= HELPER_DEPTH {
+            if active {
                 return HelperPlan::Refused;
             }
         }
@@ -986,6 +1103,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// active invocation. The walk takes the attach input from the
     /// operation, since the walk never visits the call's own site in the
     /// file's flow.
+    ///
+    /// Only `source()` groups generated by helper evaluation count. Charge
+    /// the whole group after applying its targets, even if it costs more
+    /// than the remaining allowance. The limit applies at the next entry.
     pub(super) fn record_invocation_source(
         &mut self,
         range: TextRange,
@@ -999,6 +1120,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let files = record.source.clone();
         let input = record.operation_input.take();
         let single_file = record.single_file;
+        let charge = expansion_charge(&files);
+        self.scan.expansion_remaining = self.scan.expansion_remaining.saturating_sub(charge);
         let kind = match destination {
             SourceDestination::FileFrame | SourceDestination::DeferredGlobal => {
                 self.observe_imports(range, ObservedFrame::Global, &files);
@@ -1033,6 +1156,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 }
             },
             SourceDestination::Current | SourceDestination::Untracked => {
+                // The body scan may never reach this call. Unlike imports,
+                // the link between files needs only the URL, even if Oak
+                // can't identify the frame or the file defines no names.
+                let private_sources = self.scan.private_sources.entry(range).or_default();
+                for target in files.iter().filter_map(|file| file.target.as_ref()) {
+                    if !private_sources.contains(&target.url) {
+                        private_sources.insert(target.url.clone());
+                    }
+                }
                 let frame = self.current_frame_identity();
                 if let (SourceDestination::Current, Some(frame)) = (destination, frame) {
                     self.observe_imports(range, ObservedFrame::Private(frame), &files);
@@ -1324,5 +1456,25 @@ pub(super) fn evaluated_dependency(import: CalleeImport, call: TextRange) -> Cal
         },
         continuation: import.continuation,
         evaluated_at: Some(call),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::initial_expansion_allowance;
+    use super::limit_expansion_allowance;
+    use super::EXPANSION_ALLOWANCE;
+
+    #[test]
+    fn test_a_lowered_expansion_allowance_ends_with_its_guard() {
+        assert_eq!(initial_expansion_allowance(), EXPANSION_ALLOWANCE);
+        let outer = limit_expansion_allowance(5);
+        assert_eq!(initial_expansion_allowance(), 5);
+        let inner = limit_expansion_allowance(0);
+        assert_eq!(initial_expansion_allowance(), 0);
+        drop(inner);
+        assert_eq!(initial_expansion_allowance(), 5);
+        drop(outer);
+        assert_eq!(initial_expansion_allowance(), EXPANSION_ALLOWANCE);
     }
 }

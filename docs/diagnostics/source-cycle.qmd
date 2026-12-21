@@ -17,11 +17,15 @@ And `helpers.R` loads the analysis:
 source("analysis.R")
 ```
 
-If both calls always run, each starts the other again until R runs out of stack space. Oak reports the cycle at the start of each file involved. It can't identify a single call as the cause.
+If both calls always run, each starts the other again until R runs out of stack space.
 
-A cycle in Oak's analysis doesn't always mean infinite recursion in R. For example, a Shiny app loads its `R/` files automatically. If `R/a.R` also sources `R/b.R`, Oak may need to analyse each file before the other. R may run `R/b.R` twice.
+## Which warning does Oak report?
 
-Oak analyses files in the cycle without relying on definitions from other files. As a result, it can miss definitions that R finds.
+In the common case where Oak finds a cycle while analyzing a file's own code, as in this example, it reports [`analysis-limit`](analysis-limit.qmd) instead of `source-cycle`. Oak analyzes the file without imports, so it may miss definitions that other files use.
+
+Oak reports `source-cycle` when it finds a cycle only while checking which packages earlier files attach. For example, a package or Shiny app may load other `R/` files before this one. Oak ignores the packages those files attach but still follows this file's own `source()` calls. The warning appears at the start of each affected file because Oak can't identify a single call as the cause.
+
+A cycle in Oak's analysis doesn't always mean infinite recursion in R. If you source a file that a package, a Shiny app or testthat loads automatically, R may run that file twice and stop.
 
 ## What to check
 
@@ -39,3 +43,7 @@ If you remove an explicit `source()` call, check that the definitions you need a
 ## When Oak stays quiet
 
 Oak reports only files in the cycle. A third file that sources `analysis.R` doesn't get this warning unless the chain leads back to that file too.
+
+When Oak treats a call to `source()` as deferred and the path names the file itself, it skips the reload and reports neither warning. For example, defining a function that reloads its own file doesn't create a cycle. Oak still blocks renames that touch that file or others connected to it by known `source()` calls (see [`analysis-limit`](analysis-limit.qmd)).
+
+If any workspace file has an [`analysis-limit`](analysis-limit.qmd) warning, Oak withholds `source-cycle` throughout the workspace.

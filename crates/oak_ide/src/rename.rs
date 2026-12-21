@@ -2,7 +2,10 @@ use anyhow::anyhow;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_core::identifier::RName;
+use oak_db::connected_deferred_reload;
 use oak_db::navigation_targets;
+use oak_db::workspace_analysis_limit;
+use oak_db::AnalysisLimitReason;
 use oak_db::Db;
 use oak_db::Definition;
 use oak_db::File;
@@ -25,8 +28,11 @@ use crate::RenameEdit;
 /// Returns `Ok(None)` when the cursor isn't on something we can rename (a
 /// non-identifier, a `pkg::sym` namespace access, or a `$`/`@` member name),
 /// so the client simply offers no rename. Returns `Err` when the cursor is on
-/// a symbol we can't safely edit. Check the cursor's alternatives here;
-/// execution checks the uses linked to them as well.
+/// a symbol whose possible bindings we can't all edit, when any workspace
+/// file has an analysis limit (see [`workspace_analysis_limit()`]), or
+/// when a skipped reload blocks edits in the cursor's file (see
+/// [`connected_deferred_reload()`]). [`rename()`] also checks linked uses
+/// and every file it would edit.
 pub fn prepare_rename(
     db: &dyn Db,
     file: File,
@@ -59,6 +65,13 @@ pub fn prepare_rename(
 /// Rename can't update argument names such as `p` in `h(p = 0)`. It refuses
 /// if a parameter is linked to a binding in another scope. Within one scope
 /// it renames the parameter, which can break calls that pass it by name.
+///
+/// An analysis limit in any workspace file blocks rename. Check
+/// [`workspace_analysis_limit()`] again because an edit after
+/// [`prepare_rename()`] can introduce a limit.
+///
+/// Refuse the whole rename if a skipped reload blocks edits in the cursor's
+/// file or any file the rename would edit (see [`connected_deferred_reload()`]).
 pub fn rename(
     db: &dyn Db,
     file: File,
@@ -77,6 +90,12 @@ pub fn rename(
         return Err(anyhow!(
             "Can't rename: symbol has no binding in the workspace."
         ));
+    }
+
+    // A package namespace can link a definition in the cursor's file to a
+    // use in a file that reloads itself, even without a `source()` edge.
+    for site in &sites {
+        check_deferred_reload(db, site.file)?;
     }
 
     // Check every linked site, not just the cursor. Renaming a binding
@@ -184,6 +203,8 @@ fn renamable_at<'db>(
         };
         editable_delimiter(db, variable.name, def.file(db), name_range)?;
     }
+    check_analysis_limit(db)?;
+    check_deferred_reload(db, file)?;
 
     let mut definitions = trace.replacements;
     definitions.extend(trace.origins);
@@ -193,6 +214,43 @@ fn renamable_at<'db>(
         cursor: variable.cursor,
         definitions,
     }))
+}
+
+/// A missed import can hide the link between a binding in one file and
+/// a use in another. Checking only files already linked to the cursor
+/// could leave that use unchanged or rename it with the wrong binding.
+fn check_analysis_limit(db: &dyn Db) -> anyhow::Result<()> {
+    let Some(limit) = workspace_analysis_limit(db) else {
+        return Ok(());
+    };
+    match limit.reason {
+        AnalysisLimitReason::Denied(denial) => {
+            let location = site_location(db, limit.file, Some(denial.call));
+            Err(anyhow!(
+                "Can't rename: Oak reached a helper evaluation limit at {location} and may have missed definitions."
+            ))
+        },
+        AnalysisLimitReason::RebuiltWithoutImports => {
+            let location = site_location(db, limit.file, None);
+            Err(anyhow!(
+                "Can't rename: Oak found a loading cycle and analyzed {location} without imports. It may have missed definitions."
+            ))
+        },
+    }
+}
+
+/// A reload can restore a binding that another file overwrote or read a
+/// binding created since the first load. If Oak skips the reload, rename
+/// can miss the link between a binding and its uses.
+fn check_deferred_reload(db: &dyn Db, file: File) -> anyhow::Result<()> {
+    let Some(reload) = connected_deferred_reload(db, file) else {
+        return Ok(());
+    };
+    let file = site_location(db, file, None);
+    let location = site_location(db, reload.file, Some(reload.call));
+    Err(anyhow!(
+        "Can't rename: the edit touches {file}, which can be affected by a reload at {location} that Oak skipped. Oak may have missed what the reload changes and which definitions the reloaded code reads."
+    ))
 }
 
 /// Check only the cursor or a use that has joined the rename closure.

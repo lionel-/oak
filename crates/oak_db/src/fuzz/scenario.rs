@@ -95,6 +95,9 @@ pub(crate) enum Query {
     AllWorkspaceLoaderDependencies,
     AllWorkspacePackageDependencies,
     DefaultSearchPathPackages,
+    WorkspaceAnalysisLimit,
+    DeferredReloadGroups,
+    PrivateCallersByTarget,
     SemanticIndex(FileId),
     Exports(FileId),
     #[serde(alias = "SourcedWrites")]
@@ -310,6 +313,9 @@ impl Query {
             Query::AllWorkspaceLoaderDependencies |
             Query::AllWorkspacePackageDependencies |
             Query::DefaultSearchPathPackages |
+            Query::WorkspaceAnalysisLimit |
+            Query::DeferredReloadGroups |
+            Query::PrivateCallersByTarget |
             Query::PackageNames(..) |
             Query::PackageResolve(..) => None,
         }
@@ -344,6 +350,9 @@ impl Query {
             Query::AllWorkspaceLoaderDependencies |
             Query::AllWorkspacePackageDependencies |
             Query::DefaultSearchPathPackages |
+            Query::WorkspaceAnalysisLimit |
+            Query::DeferredReloadGroups |
+            Query::PrivateCallersByTarget |
             Query::PackageNames(..) |
             Query::PackageResolve(..) => None,
         }
@@ -392,6 +401,9 @@ impl Query {
                 "all_workspace_package_dependencies".to_string()
             },
             Query::DefaultSearchPathPackages => "default_search_path_packages".to_string(),
+            Query::WorkspaceAnalysisLimit => "workspace_analysis_limit".to_string(),
+            Query::DeferredReloadGroups => "deferred_reload_groups".to_string(),
+            Query::PrivateCallersByTarget => "private_callers_by_target".to_string(),
             Query::SemanticIndex(file) => format!("semantic_index[{}]", file.0),
             Query::Exports(file) => format!("exports[{}]", file.0),
             Query::ExportWrites(file) => format!("export_writes[{}]", file.0),

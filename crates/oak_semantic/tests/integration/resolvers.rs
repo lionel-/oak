@@ -16,6 +16,8 @@ use oak_semantic::value::Value;
 use oak_semantic::ExportFact;
 use oak_semantic::ExportWrites;
 use oak_semantic::ImportsResolver;
+use oak_semantic::SourceContext;
+use oak_semantic::SourceMiss;
 use oak_semantic::SourceResolution;
 use url::Url;
 
@@ -157,8 +159,12 @@ impl TestImportsResolver {
 }
 
 impl ImportsResolver for TestImportsResolver {
-    fn resolve_source(&mut self, path: &str) -> Option<SourceResolution> {
-        self.sources.get(path).cloned()
+    fn resolve_source(
+        &mut self,
+        path: &str,
+        _context: SourceContext,
+    ) -> Result<SourceResolution, SourceMiss> {
+        self.sources.get(path).cloned().ok_or(SourceMiss::NotFound)
     }
 
     fn resolve_source_dir(&mut self, path: &str, walk: DirWalk) -> Vec<SourceResolution> {
@@ -289,8 +295,12 @@ pub fn source_report(
 pub struct MissingPackageResolver;
 
 impl ImportsResolver for MissingPackageResolver {
-    fn resolve_source(&mut self, _path: &str) -> Option<SourceResolution> {
-        None
+    fn resolve_source(
+        &mut self,
+        _path: &str,
+        _context: SourceContext,
+    ) -> Result<SourceResolution, SourceMiss> {
+        Err(SourceMiss::NotFound)
     }
 
     fn resolve_effects(&mut self, name: &str, _: UseKind, _: &[String]) -> ImportedEffects {

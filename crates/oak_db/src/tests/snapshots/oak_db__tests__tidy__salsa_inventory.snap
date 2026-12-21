@@ -98,6 +98,9 @@ scope.rs: struct Scope<'db> [debug]
   kind: ScopeKind [tracked, returns(copy)]
 
 == tracked queries ==
+analysis_limit.rs: fn File::analysis_limit_reason(self, db: &dyn Db) -> Option<AnalysisLimitReason> [returns(copy)]
+analysis_limit.rs: fn deferred_reload_groups(db: &dyn Db) -> FxHashMap<File, File> [returns(ref)]
+analysis_limit.rs: fn workspace_analysis_limit(db: &dyn Db) -> Option<AnalysisLimit> [returns(copy)]
 db.rs: fn all_known_files(db: &dyn SourceDb) -> Vec<File> [returns(ref)]
 db.rs: fn all_used_files(db: &dyn Db) -> Vec<File> [returns(ref)]
 db.rs: fn live_roots_query(db: &dyn SourceDb) -> Vec<LiveRoot> [returns(ref)]
@@ -159,6 +162,7 @@ file_source_site.rs: fn File::source_targets(self, db: &dyn Db) -> Vec<File> [re
 file_source_site.rs: fn File::sourced_by(self, db: &dyn Db) -> Vec<File> [returns(ref)]
 file_source_site.rs: fn File::sourced_by_at_top_level(self, db: &dyn Db) -> Vec<File> [returns(ref)]
 file_source_site.rs: fn File::top_level_source_targets(self, db: &dyn Db) -> Vec<File> [returns(ref)]
+file_source_site.rs: fn private_callers_by_target(db: &dyn Db) -> FxHashMap<File, Vec<File>> [returns(ref)]
 file_source_site.rs: fn sourcing_files_by_target(db: &dyn Db) -> FxHashMap<File, Vec<File>> [returns(ref)]
 file_source_site.rs: fn top_level_sourcing_files_by_target(db: &dyn Db) -> FxHashMap<File, Vec<File>> [returns(ref)]
 function.rs: fn Definition<'db>::function(self, db: &'db dyn Db) -> Option<FunctionId<'db>> [returns(copy)]

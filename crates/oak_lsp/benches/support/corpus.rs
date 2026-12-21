@@ -131,6 +131,16 @@ impl Fixtures {
 /// no editor buffers open. Benchmarks that need session scopes must supply
 /// them.
 pub fn corpus_harness(fixtures: &Fixtures, cache: &SourceCache) -> anyhow::Result<LspHarness> {
+    let db = corpus_db(fixtures, cache)?;
+
+    let mut world = LspHarness::new(db);
+    world.set_workspace_folders(vec![fixtures.workspace_folder()]);
+
+    Ok(world)
+}
+
+/// A database with the fixture imports installed and the corpus scanned.
+pub fn corpus_db(fixtures: &Fixtures, cache: &SourceCache) -> anyhow::Result<OakDatabase> {
     if !fixtures.dplyr().is_dir() {
         return Err(missing_fixture("the dplyr checkout"));
     }
@@ -140,10 +150,7 @@ pub fn corpus_harness(fixtures: &Fixtures, cache: &SourceCache) -> anyhow::Resul
     register_fixture_imports(&mut db, cache)?;
     scan_workspace(&mut db, fixtures.dplyr());
 
-    let mut world = LspHarness::new(db);
-    world.set_workspace_folders(vec![fixtures.workspace_folder()]);
-
-    Ok(world)
+    Ok(db)
 }
 
 /// The fixture library registers each import as installed. Its sources come

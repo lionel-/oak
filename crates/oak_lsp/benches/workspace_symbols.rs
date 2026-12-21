@@ -59,7 +59,7 @@ const NEW_DEFINITION: &str = "mutate_bench <- function() NULL\n";
 const EXPECTED_QUERY_SYMBOLS: usize = 29;
 
 /// `test_workspace_symbol_counts_on_dplyr()` breaks this down by folder.
-const EXPECTED_ALL_SYMBOLS: usize = 1878;
+const EXPECTED_ALL_SYMBOLS: usize = 1638;
 
 #[derive(Clone, Copy)]
 enum Query {

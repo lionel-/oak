@@ -99,6 +99,8 @@ use aether_r_process::r_executable;
 use aether_r_process::run_text;
 use aether_r_process::RunOptions;
 use anyhow::anyhow;
+use biome_rowan::TextSize;
+use corpus::corpus_db;
 use corpus::corpus_harness;
 use corpus::document_versions;
 use corpus::end_session;
@@ -115,10 +117,14 @@ use criterion::BenchmarkGroup;
 use criterion::Criterion;
 use criterion::SamplingMode;
 use oak_core::is_r_file;
+use oak_db::connected_deferred_reload;
+use oak_db::workspace_analysis_limit;
+use oak_db::workspace_files;
 use oak_db::DbInputs;
 use oak_db::Name;
 use oak_db::OakDatabase;
 use oak_db::SourceDb;
+use oak_ide::rename;
 use oak_lsp::harness::LspHarness;
 use oak_lsp::harness::LspSession;
 use oak_scan::DbScan;
@@ -260,6 +266,9 @@ const EXPECTED_ALL_DIAGNOSTIC_COUNTS: &[DiagnosticCountByPath<'static>] = &[
     ("src-dbi.R", None, 2),
 ];
 
+/// The scan includes R files under `archive/`, not just package sources.
+const CORPUS_R_FILES: usize = 219;
+
 fn main() {
     let fixtures = Fixtures::new();
 
@@ -283,6 +292,7 @@ fn main() {
     assert_undefined_symbol_reported(&mut world, &fixtures);
     drop(world);
     assert_session_reports_undefined_symbol(&runtime, &fixtures, &cache);
+    assert_archived_reloads_stay_local(&fixtures, &cache);
 
     if let Err(err) = fixtures.write_script_fixtures() {
         panic!("Failed to write the script fixtures: {err:?}");
@@ -1256,6 +1266,52 @@ fn assert_all_accepted(relative_paths: &[String], accepted: &[Vec<Diagnostic>]) 
         diagnostic_counts_by_path(&per_file),
         EXPECTED_ALL_DIAGNOSTIC_COUNTS
     );
+}
+
+/// In twelve archived projects, an RStudio hook reloads `packrat/init.R`.
+/// No known `source()` calls connect those files to the package sources,
+/// so the reloads don't block renaming `mutate_cols()` in `R/`.
+#[track_caller]
+fn assert_archived_reloads_stay_local(fixtures: &Fixtures, cache: &SourceCache) {
+    let db = match corpus_db(fixtures, cache) {
+        Ok(db) => db,
+        Err(err) => panic!("Failed to build the corpus database: {err:?}"),
+    };
+    assert_eq!(workspace_analysis_limit(&db), None);
+
+    let root = fixtures.dplyr();
+    let mut r_files = 0;
+    let mut reloading = Vec::new();
+    for &file in workspace_files(&db) {
+        let Some(path) = file
+            .path(&db)
+            .as_path()
+            .and_then(|path| path.as_std_path().strip_prefix(&root).ok())
+        else {
+            panic!("{:?} is outside the corpus", file.path(&db))
+        };
+        r_files += usize::from(is_r_file(path));
+        if connected_deferred_reload(&db, file).is_some() {
+            reloading.push(path);
+        }
+    }
+    assert_eq!(r_files, CORPUS_R_FILES);
+    assert_eq!(reloading.len(), 12);
+    assert!(reloading
+        .iter()
+        .all(|path| path.starts_with("archive") && path.ends_with("packrat/init.R")));
+
+    let Some(target) = db.file_by_path(&fixtures.workspace_path(TARGET)) else {
+        panic!("Missing {TARGET}")
+    };
+    let Some(offset) = target.source_text(&db).find("mutate_cols <- function") else {
+        panic!("Missing `mutate_cols()`")
+    };
+    let edits = match rename(&db, target, TextSize::from(offset as u32), "renamed_cols") {
+        Ok(edits) => edits,
+        Err(err) => panic!("Failed to rename `mutate_cols()`: {err:?}"),
+    };
+    assert_eq!(edits.len(), 4);
 }
 
 /// The session counterpart of [`assert_undefined_symbol_reported()`]. It

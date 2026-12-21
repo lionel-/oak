@@ -227,7 +227,7 @@ impl Probe {
             .filter(|&&file| {
                 self.diagnostics(file)
                     .iter()
-                    .any(|kind| kind == "SourceCycle")
+                    .any(|kind| kind == "SourceCycle" || kind == "RebuiltWithoutImports")
             })
             .count()
     }

@@ -60,8 +60,13 @@ use biome_rowan::WalkEvent;
 pub(crate) use callee::resolve_qualified_effects;
 use effects::writer_argument;
 use effects::writes_names;
+use invocation::initial_expansion_allowance;
+#[cfg(feature = "testing")]
+pub use invocation::limit_expansion_allowance;
 use invocation::ActiveInvocation;
 use invocation::CallObservations;
+#[cfg(feature = "testing")]
+pub use invocation::ExpansionAllowanceGuard;
 use invocation::HELPER_ALLOWANCE;
 use oak_core::string::decode_string;
 use oak_core::syntax_ext::assignment_target_root;
@@ -86,6 +91,7 @@ pub(crate) use scan::KnownFunction;
 use scan::OpenScope;
 pub(crate) use scan::WrittenScope;
 use smallvec::SmallVec;
+use url::Url;
 
 use crate::declaration::Declaration;
 use crate::effects::source_dir_idiom;
@@ -117,10 +123,12 @@ use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
 use crate::semantic_index::NamespaceAccess;
 use crate::semantic_index::NamespaceAccessKind;
+use crate::semantic_index::ResourceDenial;
 use crate::semantic_index::Scope;
 use crate::semantic_index::ScopeId;
 use crate::semantic_index::ScopeKind;
 use crate::semantic_index::SemanticCall;
+use crate::semantic_index::SemanticCallKind;
 use crate::semantic_index::SemanticIndex;
 use crate::semantic_index::SymbolFlags;
 use crate::semantic_index::SymbolId;
@@ -350,7 +358,25 @@ struct ScanState {
     // increase before the body ends means the scan may have missed effects,
     // so the result is unknown. The count never rolls back, but a call
     // planned after a refusal can still have an exact result.
+    // Refusing the call that opened the allowance also counts. Any enclosing
+    // helper then has a body too large to enter anyway.
     helper_refusals: u32,
+    // What remains of the file's expansion allowance for the whole build
+    // (see `EXPANSION_ALLOWANCE`). Nothing refunds it.
+    expansion_remaining: u32,
+    // The first call refused by a work limit (see
+    // `SemanticIndex::resource_denial()`). Branch joins and loop exits
+    // restore only bindings and attaches, so neither this field nor
+    // `expansion_remaining` is rolled back.
+    resource_denial: Option<ResourceDenial>,
+    // The first deferred reload of this file that the resolver didn't
+    // follow (see `SemanticIndex::deferred_self_reload()`). Never rolled
+    // back, as for `resource_denial`.
+    deferred_self_reload: Option<TextRange>,
+    // Files that `source()` loads into its caller's frame or an untracked
+    // frame during helper evaluation, keyed by the `source()` call's range.
+    // Branch joins and loop exits must keep files seen on any path.
+    private_sources: FxHashMap<TextRange, FxHashSet<Url>>,
     // When lookup skips a non-function to reach a helper,
     // `consume_entry_skip()` checks whether this count changed while the
     // body ran. A change means the choice of helper may affect bindings
@@ -468,6 +494,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 suspended_writes: Vec::new(),
                 helper_bytes: None,
                 helper_refusals: 0,
+                expansion_remaining: initial_expansion_allowance(),
+                resource_denial: None,
+                deferred_self_reload: None,
+                private_sources: FxHashMap::default(),
                 escaping_effects: 0,
             },
             walk: WalkState {
@@ -636,6 +666,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let mut records = self.records;
         let dependencies = records.take_sorted_dependencies();
 
+        let private_sources =
+            unrecorded_private_sources(self.scan.private_sources, &self.walk.semantic_calls);
+
         for (scope, regions) in self.walk.captures {
             self.scopes[scope].captures = CapturedRegions::new(regions);
         }
@@ -664,7 +697,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         )
         .with_also_captured(self.walk.also_captured)
         .with_body_global_imports(self.walk.body_global_imports)
-        .with_observed_skips(self.walk.observed_skips);
+        .with_observed_skips(self.walk.observed_skips)
+        .with_observed_private_sources(private_sources)
+        .with_resource_denial(self.scan.resource_denial)
+        .with_deferred_self_reload(self.scan.deferred_self_reload);
         #[cfg(feature = "testing")]
         let index = index
             .with_static_reads(records.static_reads)
@@ -1346,6 +1382,31 @@ fn is_super_assignment(bin: &RBinaryExpression) -> bool {
     )
 }
 
+/// A [`SemanticCallKind::Source`] record must match both the file and the
+/// call. One call can source several files, and two calls can source the
+/// same file into different frames.
+fn unrecorded_private_sources(
+    mut observed: FxHashMap<TextRange, FxHashSet<Url>>,
+    calls: &[SemanticCall],
+) -> Vec<Url> {
+    if observed.is_empty() {
+        return Vec::new();
+    }
+    for call in calls {
+        let SemanticCallKind::Source {
+            resolved: Some(url),
+            ..
+        } = call.kind()
+        else {
+            continue;
+        };
+        if let Some(urls) = observed.get_mut(&call.range()) {
+            urls.remove(url);
+        }
+    }
+    observed.into_values().flatten().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::ops::Range;
@@ -1366,6 +1427,7 @@ mod tests {
     use super::control::Scan;
     use super::control::Walk;
     use super::frame_writes;
+    use super::invocation::EffectOpKind;
     use super::super_targets;
     use super::writer_argument;
     use super::CallHead;
@@ -1375,8 +1437,11 @@ mod tests {
     use crate::effects::JoinedUses;
     use crate::effects::LookupFrames;
     use crate::resolver::ImportedEffects;
+    use crate::resolver::SourceContext;
+    use crate::resolver::SourceMiss;
     use crate::semantic_index::CalleeSite;
     use crate::semantic_index::CalleeUsage;
+    use crate::semantic_index::ResourceLimit;
     use crate::semantic_index::ScopeId;
     use crate::semantic_index::SemanticCallKind;
     use crate::semantic_index::SemanticDiagnostic;
@@ -1643,6 +1708,122 @@ mod tests {
         }
     }
 
+    /// With `EmptySources`, each `h()` costs two units for one operation
+    /// and one target with no exports. Six units admit three calls. The
+    /// walk must not assign source ranks to the two calls the scan refused.
+    #[test]
+    fn test_the_walk_publishes_only_the_operations_the_scan_admitted() {
+        const CALLS: usize = 5;
+        let source = format!(
+            "h <- function() if (flag) source('a.R'){}",
+            "; h()".repeat(CALLS)
+        );
+        let calls: Vec<TextRange> = source
+            .match_indices("h()")
+            .map(|(start, _)| TextRange::at(TextSize::from(start as u32), TextSize::of("h()")))
+            .collect();
+        let tree = parse(&source, RParserOptions::default()).tree();
+
+        for (allowance, expected) in [(None, [1; CALLS]), (Some(6), [1, 1, 1, 0, 0])] {
+            let mut builder =
+                SemanticIndexBuilder::new(tree.syntax().text_trimmed_range(), EmptySources);
+            if let Some(allowance) = allowance {
+                builder.scan.expansion_remaining = allowance;
+            }
+            builder.scan.super_targets = super_targets::collect(&tree, &builder.resolver);
+            builder.scan_file(&tree.statements());
+            let recorded: Vec<usize> = calls
+                .iter()
+                .map(|call| {
+                    builder
+                        .records
+                        .call_records
+                        .get(call)
+                        .and_then(|record| record.invocation.as_ref())
+                        .map_or(0, |invocation| {
+                            invocation
+                                .ops
+                                .iter()
+                                .filter(|op| matches!(op, EffectOpKind::Source { .. }))
+                                .count()
+                        })
+                })
+                .collect();
+            assert_eq!((allowance, recorded.as_slice()), (allowance, &expected[..]));
+
+            builder.walk_statement_list(&tree.statements());
+            let index = builder.finish();
+            let published: Vec<usize> = calls
+                .iter()
+                .map(|call| {
+                    index
+                        .semantic_calls()
+                        .iter()
+                        .filter(|semantic_call| {
+                            matches!(semantic_call.kind(), SemanticCallKind::Source { .. }) &&
+                                semantic_call.offset() == call.start() &&
+                                semantic_call.source_operation().is_some()
+                        })
+                        .count()
+                })
+                .collect();
+            assert_eq!(published, recorded);
+        }
+    }
+
+    /// Return the first refused call's text and the limit it hit. `None`
+    /// for either allowance keeps that limit at its default.
+    fn resource_denial(
+        source: &str,
+        bytes: Option<u32>,
+        expansion: Option<u32>,
+    ) -> Option<(&str, ResourceLimit)> {
+        let tree = parse(source, RParserOptions::default()).tree();
+        let mut builder =
+            SemanticIndexBuilder::new(tree.syntax().text_trimmed_range(), EmptySources);
+        if let Some(bytes) = bytes {
+            builder.scan.helper_allowance = bytes;
+        }
+        if let Some(expansion) = expansion {
+            builder.scan.expansion_remaining = expansion;
+        }
+        builder.scan.super_targets = super_targets::collect(&tree, &builder.resolver);
+        builder.scan_file(&tree.statements());
+        builder.walk_statement_list(&tree.statements());
+        let denial = builder.finish().resource_denial()?;
+        Some((&source[denial.call], denial.limit))
+    }
+
+    /// Each body here is `{ source('a.R') }` (17 bytes) or `{ x }` and
+    /// `{ g() }` (5 and 7 bytes). An oversized owner is refused for its own
+    /// body, a shared entry by what the owner's arguments have left and
+    /// a nested entry by what its evaluation has left.
+    #[test]
+    fn test_a_byte_limit_records_the_refused_call() {
+        let g = "g <- function() { source('a.R') }";
+        assert_eq!(
+            resource_denial(&format!("{g}; g()"), Some(16), None),
+            Some(("g()", ResourceLimit::BodyBytes))
+        );
+        assert_eq!(resource_denial(&format!("{g}; g()"), Some(17), None), None);
+        assert_eq!(
+            resource_denial(
+                &format!("{g}; f <- function(x) {{ x }}; f(g())"),
+                Some(20),
+                None
+            ),
+            Some(("g()", ResourceLimit::BodyBytes))
+        );
+        assert_eq!(
+            resource_denial(
+                &format!("{g}; f <- function() {{ g() }}; f()"),
+                Some(20),
+                None
+            ),
+            Some(("g()", ResourceLimit::BodyBytes))
+        );
+    }
+
     /// The 20-byte allowance fits either `g()` (17 bytes) or `f()` (5 bytes),
     /// but not both. Only `g()` records an operation. The space in `g( )`
     /// distinguishes the second call from the first.
@@ -1650,19 +1831,36 @@ mod tests {
     fn test_an_outer_call_opens_and_closes_its_own_allowance() {
         let helpers = "g <- function() { source('a.R') }; f <- function(x) { x }; \
                        big <- function(x, y) { x; y; 'a longer body' }; ";
-        let cases: [(&str, &[&str]); 6] = [
+        type Case<'a> = (&'a str, &'a [&'a str], Option<(&'a str, ResourceLimit)>);
+        let cases: [Case; 6] = [
             // The body of `big()` alone exceeds the limit, so its arguments
             // get separate allowances. In `f(g())`, the two calls share one.
-            ("big(g(), g( ))", &["g()", "g( )"]),
-            ("big(f(g()), g( ))", &["g( )"]),
+            (
+                "big(g(), g( ))",
+                &["g()", "g( )"],
+                Some(("big(g(), g( ))", ResourceLimit::BodyBytes)),
+            ),
+            (
+                "big(f(g()), g( ))",
+                &["g( )"],
+                Some(("g()", ResourceLimit::BodyBytes)),
+            ),
             // The next outer call gets all 20 bytes, even after a refusal.
-            ("f(1); g()", &["g()"]),
-            ("f(g()); g( )", &["g( )"]),
-            ("big(1, 2); g()", &["g()"]),
+            ("f(1); g()", &["g()"], None),
+            (
+                "f(g()); g( )",
+                &["g( )"],
+                Some(("g()", ResourceLimit::BodyBytes)),
+            ),
+            (
+                "big(1, 2); g()",
+                &["g()"],
+                Some(("big(1, 2)", ResourceLimit::BodyBytes)),
+            ),
             // The missing argument rules out `f()` before it reserves bytes.
-            ("f(); g()", &["g()"]),
+            ("f(); g()", &["g()"], None),
         ];
-        for (calls, recorded) in cases {
+        for (calls, recorded, denied) in cases {
             let source = format!("{helpers}{calls}");
             let tree = parse(&source, RParserOptions::default()).tree();
             let mut builder =
@@ -1680,7 +1878,144 @@ mod tests {
             ranges.sort_by_key(|range| range.start());
             let actual: Vec<_> = ranges.into_iter().map(|range| &source[range]).collect();
             assert_eq!((calls, actual.as_slice()), (calls, recorded));
+            assert_eq!(
+                (calls, resource_denial(&source, Some(20), None)),
+                (calls, denied)
+            );
         }
+    }
+
+    /// `h(1)` spends the last two units. The first refusal is `h(2)`,
+    /// whether it appears at top level, in an argument or in a helper body.
+    #[test]
+    fn test_a_spent_expansion_allowance_records_the_refused_call() {
+        let h = "h <- function(n) source('a.R')";
+        assert_eq!(resource_denial(&format!("{h}; h(1)"), None, Some(2)), None);
+        assert_eq!(
+            resource_denial(&format!("{h}; h(1); h(2)"), None, Some(2)),
+            Some(("h(2)", ResourceLimit::Expansion))
+        );
+        assert_eq!(
+            resource_denial(
+                &format!("{h}; f <- function(x, y) x; f(h(1), h(2))"),
+                None,
+                Some(2)
+            ),
+            Some(("h(2)", ResourceLimit::Expansion))
+        );
+        assert_eq!(
+            resource_denial(
+                &format!("{h}; f <- function() {{ h(1); h(2) }}; f()"),
+                None,
+                Some(2)
+            ),
+            Some(("h(2)", ResourceLimit::Expansion))
+        );
+    }
+
+    /// Oak checks bytes first for an outer call and expansion first for a
+    /// nested call. In the last two rows, `g()` spends two expansion units
+    /// and `f()` leaves 15 bytes for `g( )`, which needs 17. Oak reports
+    /// the byte limit for `g( )` only if an expansion unit remains.
+    #[test]
+    fn test_a_call_over_two_limits_records_the_one_checked_first() {
+        let helpers = "g <- function() { source('a.R') }; f <- function(x) { x }; ";
+        let rows = [
+            ("g()", 16, 0, Some(("g()", ResourceLimit::BodyBytes))),
+            ("f(g())", 20, 0, Some(("g()", ResourceLimit::Expansion))),
+            ("g()", 20, 2, None),
+            (
+                "g(); f(g( ))",
+                20,
+                2,
+                Some(("g( )", ResourceLimit::Expansion)),
+            ),
+            (
+                "g(); f(g( ))",
+                20,
+                3,
+                Some(("g( )", ResourceLimit::BodyBytes)),
+            ),
+        ];
+        for (calls, bytes, expansion, expected) in rows {
+            let source = format!("{helpers}{calls}");
+            let denial = resource_denial(&source, Some(bytes), Some(expansion));
+            assert_eq!(
+                (calls, bytes, expansion, denial),
+                (calls, bytes, expansion, expected)
+            );
+        }
+    }
+
+    /// Recursion stops evaluation without a resource denial. Calls with
+    /// unmatched arguments or an unknown callee never request expansion
+    /// units, even when none remain.
+    #[test]
+    fn test_refusals_that_are_not_about_work_record_nothing() {
+        let cases = [
+            ("f <- function(n) f(n); f(1)".to_string(), None),
+            ("f <- function(x) source(x); f()".to_string(), Some(0)),
+            (
+                "f <- function(x) source(x); f('a.R', 'b.R')".to_string(),
+                Some(0),
+            ),
+            ("g(1)".to_string(), Some(0)),
+        ];
+        for (source, expansion) in cases {
+            let denial = resource_denial(&source, None, expansion);
+            assert_eq!((source.as_str(), denial), (source.as_str(), None));
+        }
+    }
+
+    /// `h1()` through `h8()` are active when `h8()` calls `h9()`, so the
+    /// ninth entry is refused once it has matched its formals and its
+    /// arguments have run. An entry that can't match its formals, or a
+    /// call that can't be reached, is never refused for depth. In
+    /// `h9(h10())` the argument runs first, so `h10()` is the refused call.
+    #[test]
+    fn test_the_depth_limit_records_the_refused_call() {
+        let chain = |last: &str| -> String {
+            let calls: String = (1..=7)
+                .map(|level| format!("h{level} <- function() h{}(); ", level + 1))
+                .collect();
+            format!("{calls}h8 <- function() {last}; ")
+        };
+        let cases = [
+            (chain("source('a.R')") + "h1()", None),
+            (
+                chain("h9()") + "h9 <- function() source('a.R'); h1()",
+                Some(("h9()", ResourceLimit::Depth)),
+            ),
+            (
+                chain("h9(1)") + "h9 <- function() source('a.R'); h1()",
+                None,
+            ),
+            (
+                chain("{ return(NULL); h9() }") + "h9 <- function() source('a.R'); h1()",
+                None,
+            ),
+            (
+                chain("h9(h10())") + "h9 <- function(x) x; h10 <- function() 1; h1()",
+                Some(("h10()", ResourceLimit::Depth)),
+            ),
+        ];
+        for (source, expected) in cases {
+            let denial = resource_denial(&source, None, None);
+            assert_eq!((source.as_str(), denial), (source.as_str(), expected));
+        }
+    }
+
+    #[test]
+    fn test_the_first_denial_in_scan_order_wins() {
+        let helpers = "big <- function(n) { source('a.R') }; h <- function(n) source('a.R')";
+        assert_eq!(
+            resource_denial(&format!("{helpers}; big(1); h(1); h(2)"), Some(15), Some(2)),
+            Some(("big(1)", ResourceLimit::BodyBytes))
+        );
+        assert_eq!(
+            resource_denial(&format!("{helpers}; h(1); h(2); big(1)"), Some(15), Some(2)),
+            Some(("h(2)", ResourceLimit::Expansion))
+        );
     }
 
     /// The scan and walk must agree on whether a disputed return can leave
@@ -1723,8 +2058,12 @@ mod tests {
     struct BaseImports;
 
     impl ImportsResolver for BaseImports {
-        fn resolve_source(&mut self, _path: &str) -> Option<SourceResolution> {
-            None
+        fn resolve_source(
+            &mut self,
+            _path: &str,
+            _context: SourceContext,
+        ) -> Result<SourceResolution, SourceMiss> {
+            Err(SourceMiss::NotFound)
         }
 
         fn resolve_effects(&mut self, name: &str, _: UseKind, _: &[String]) -> ImportedEffects {
@@ -1742,9 +2081,13 @@ mod tests {
     struct EmptySources;
 
     impl ImportsResolver for EmptySources {
-        fn resolve_source(&mut self, path: &str) -> Option<SourceResolution> {
-            let url = Url::parse(&format!("file:///{path}")).ok()?;
-            Some(SourceResolution {
+        fn resolve_source(
+            &mut self,
+            path: &str,
+            _context: SourceContext,
+        ) -> Result<SourceResolution, SourceMiss> {
+            let url = Url::parse(&format!("file:///{path}")).map_err(|_| SourceMiss::NotFound)?;
+            Ok(SourceResolution {
                 url,
                 exports: Vec::new(),
                 packages: Vec::new(),

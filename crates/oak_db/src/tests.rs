@@ -53,11 +53,13 @@ mod workspace;
 
 use oak_semantic::semantic_index::SemanticDiagnostic;
 
+use crate::AnalysisLimitFinding;
 use crate::DiagnosticFinding;
 
 /// The variant that names a finding, for tests that assert which findings a
 /// file has rather than their facts. A semantic record goes by its own
-/// variant, so both sources of a source cycle read `"SourceCycle"`.
+/// variant. Tests distinguish an index rebuild (`"RebuiltWithoutImports"`)
+/// from recovery of the cross-file layers alone (`"SourceCycle"`).
 pub(crate) fn finding_kind(finding: &DiagnosticFinding) -> &'static str {
     match finding {
         DiagnosticFinding::Semantic(diagnostic) => match diagnostic {
@@ -70,5 +72,9 @@ pub(crate) fn finding_kind(finding: &DiagnosticFinding) -> &'static str {
         },
         DiagnosticFinding::SourceCycle { .. } => "SourceCycle",
         DiagnosticFinding::InheritedShadow(_) => "InheritedShadow",
+        DiagnosticFinding::AnalysisLimit(AnalysisLimitFinding::Denied { .. }) => "AnalysisLimit",
+        DiagnosticFinding::AnalysisLimit(AnalysisLimitFinding::RebuiltWithoutImports {
+            ..
+        }) => "RebuiltWithoutImports",
     }
 }

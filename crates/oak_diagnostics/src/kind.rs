@@ -9,6 +9,7 @@ pub enum DiagnosticKind {
     UninstalledPackage,
     SourceCycle,
     InheritedShadow,
+    AnalysisLimit,
 }
 
 impl DiagnosticKind {
@@ -16,7 +17,7 @@ impl DiagnosticKind {
     /// `docs/diagnostics/`. The catalogue tests in `oak_diagnostics` check the
     /// pages against this list and this list against the enum's declared
     /// variants.
-    pub const ALL: [DiagnosticKind; 7] = [
+    pub const ALL: [DiagnosticKind; 8] = [
         DiagnosticKind::AmbiguousCalleeResolution,
         DiagnosticKind::AmbiguousAttachOrder,
         DiagnosticKind::AmbiguousSuperAssignment,
@@ -24,6 +25,7 @@ impl DiagnosticKind {
         DiagnosticKind::UninstalledPackage,
         DiagnosticKind::SourceCycle,
         DiagnosticKind::InheritedShadow,
+        DiagnosticKind::AnalysisLimit,
     ];
 
     /// The stable string an LSP consumer reports as the diagnostic `code`.
@@ -37,6 +39,7 @@ impl DiagnosticKind {
             DiagnosticKind::UninstalledPackage => "uninstalled-package",
             DiagnosticKind::SourceCycle => "source-cycle",
             DiagnosticKind::InheritedShadow => "inherited-shadow",
+            DiagnosticKind::AnalysisLimit => "analysis-limit",
         }
     }
 
@@ -49,6 +52,7 @@ impl DiagnosticKind {
             DiagnosticKind::UninstalledPackage => Severity::Warning,
             DiagnosticKind::SourceCycle => Severity::Warning,
             DiagnosticKind::InheritedShadow => Severity::Info,
+            DiagnosticKind::AnalysisLimit => Severity::Warning,
         }
     }
 
@@ -61,6 +65,7 @@ impl DiagnosticKind {
             DiagnosticKind::UninstalledPackage => true,
             DiagnosticKind::SourceCycle => true,
             DiagnosticKind::InheritedShadow => true,
+            DiagnosticKind::AnalysisLimit => false,
         }
     }
 }

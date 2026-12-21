@@ -15,4 +15,4 @@ Look up the code shown next to a message in your editor. Each page explains what
 
 Some messages point to a likely error, such as a package R can't find. Others explain a choice Oak made. For example, if two packages export `select()`, Oak may need to pick one to show you its arguments even when the order in which you attach the packages depends on a condition.
 
-All the diagnostics listed here are experimental. To see them, turn on [`oak.diagnostics.experimental.enabled`](../configuration.qmd#oak.diagnostics.experimental.enabled). Oak also reports syntax errors and unknown names without a diagnostic code. Without R, Oak checks only syntax.
+You don't need to enable experimental diagnostics to see [`analysis-limit`](analysis-limit.qmd). To see the other diagnostics listed here, turn on [`oak.diagnostics.experimental.enabled`](../configuration.qmd#oak.diagnostics.experimental.enabled). Oak also reports syntax errors and unknown names without a diagnostic code. Without R, Oak checks only syntax.

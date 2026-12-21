@@ -32,6 +32,8 @@ use crate::fuzz::spec::SCRIPT_ROOT;
 use crate::test_path::file_path;
 #[cfg(test)]
 use crate::test_path::path_name;
+#[cfg(test)]
+use crate::AnalysisLimitFinding;
 use crate::DbInputs;
 #[cfg(test)]
 use crate::DiagnosticFinding;
@@ -378,6 +380,15 @@ impl World {
             Query::DefaultSearchPathPackages => {
                 let _ = crate::workspace::default_search_path_packages(db);
             },
+            Query::WorkspaceAnalysisLimit => {
+                let _ = crate::workspace_analysis_limit(db);
+            },
+            Query::DeferredReloadGroups => {
+                let _ = crate::analysis_limit::deferred_reload_groups(db);
+            },
+            Query::PrivateCallersByTarget => {
+                let _ = crate::file_source_site::private_callers_by_target(db);
+            },
             Query::SemanticIndex(id) => {
                 let _ = self.file(*id).semantic_index(db);
             },
@@ -608,12 +619,19 @@ impl World {
         self.spec.ids().any(|id| self.source_cycle_reported(id))
     }
 
+    /// A cycle can appear in the file's findings as a layer recovery or
+    /// an index rebuild, even if the host withholds the report.
     #[cfg(test)]
     pub(crate) fn source_cycle_reported(&self, id: FileId) -> bool {
-        self.file(id)
-            .diagnostics(&self.db)
-            .iter()
-            .any(|finding| matches!(finding, DiagnosticFinding::SourceCycle { .. }))
+        self.file(id).diagnostics(&self.db).iter().any(|finding| {
+            matches!(
+                finding,
+                DiagnosticFinding::SourceCycle { .. } |
+                    DiagnosticFinding::AnalysisLimit(
+                        AnalysisLimitFinding::RebuiltWithoutImports { .. }
+                    )
+            )
+        })
     }
 
     #[cfg(test)]

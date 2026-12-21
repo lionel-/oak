@@ -403,8 +403,8 @@ fn test_diagnostic_uninstalled_package_unconditional() {
 #[test]
 fn test_diagnostic_source_cycle() {
     // `a.R` and `b.R` source each other, which R can't run. The recovery that
-    // breaks the salsa cycle is the only place that knows, so the diagnostic is
-    // raised there and anchored at the start of the file: under
+    // breaks the Salsa cycle rebuilds the file without imports. The
+    // `analysis-limit` report points to the start of the file because under
     // `NoopImportsResolver` a bare `source()` isn't recognized as effectful, so
     // there's no recorded call to point at.
     let mut db = TestDb::new();
@@ -1131,7 +1131,7 @@ fn test_diagnostic_source_cycle_through_a_path_read_from_a_binding() {
     for file in [a, b] {
         let diagnostics = file.reports(&db);
         assert_eq!(diagnostics.len(), 1);
-        assert_eq!(diagnostics[0].kind(), DiagnosticKind::SourceCycle);
+        assert_eq!(diagnostics[0].kind(), DiagnosticKind::AnalysisLimit);
     }
 }
 
@@ -1186,7 +1186,7 @@ fn cyclic_pair(db: &mut TestDb, a_source: &str, b_source: &str) -> (File, File) 
 #[test]
 fn test_diagnostic_source_cycle_with_three_participants() {
     // `a.R` -> `b.R` -> `c.R` -> `a.R`. Recovery isn't special-cased to
-    // pairs: every file on the ring gets its own `SourceCycle` diagnostic.
+    // pairs. Oak rebuilds and reports each file in the cycle.
     let mut db = TestDb::new();
     let root = workspace_root(&db, "w");
     let a_source = "source(\"b.R\")\n";
@@ -1233,8 +1233,7 @@ const TESTTHAT_BACK_EDGE_SOURCING: &str = "library(pkga)\nsource(\"pkg/tests/tes
 
 #[test]
 fn test_diagnostic_source_cycle_shiny_autoload_sourcing_file() {
-    // `R/a.R` is the file that actually writes the `source()` call, so the
-    // "mutual `source()` calls" wording is at least half true here.
+    // `R/a.R` sources `R/b.R`, which Shiny also loads automatically.
     let mut db = TestDb::new();
     let (a, _b) = shiny_back_edge(&mut db);
 
@@ -1244,8 +1243,7 @@ fn test_diagnostic_source_cycle_shiny_autoload_sourcing_file() {
 #[test]
 fn test_diagnostic_source_cycle_shiny_autoload_successor() {
     // `R/b.R` contains no `source()` call at all. It is degraded because
-    // `FallbackImmediate` hands every cycle participant its fallback, so the
-    // message's premise is simply false for this file.
+    // `FallbackImmediate` applies to every participant in the cycle.
     let mut db = TestDb::new();
     let (_a, b) = shiny_back_edge(&mut db);
 

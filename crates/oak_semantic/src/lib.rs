@@ -21,6 +21,8 @@ pub use resolver::ExportFact;
 pub use resolver::ExportWrites;
 pub use resolver::ImportsResolver;
 pub use resolver::NoopImportsResolver;
+pub use resolver::SourceContext;
+pub use resolver::SourceMiss;
 pub use resolver::SourceResolution;
 pub use resolver::WriteKinds;
 pub use semantic_index::DefinitionId;
