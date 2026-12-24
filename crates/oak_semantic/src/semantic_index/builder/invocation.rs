@@ -12,17 +12,15 @@
 use std::cell::Cell;
 #[cfg(feature = "testing")]
 use std::marker::PhantomData;
-use std::rc::Rc;
 
 use aether_syntax::AnyRExpression;
 use aether_syntax::RCall;
 use aether_syntax::RFunctionDefinition;
 use biome_rowan::AstNode;
-use biome_rowan::AstSeparatedList;
 use biome_rowan::TextRange;
-use indexmap::IndexMap;
-use indexmap::IndexSet;
-use rustc_hash::FxBuildHasher;
+pub(super) use observe::CallObservations;
+pub(super) use observe::ObservedFrame;
+pub(super) use observe::ObservedImport;
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 use url::Url;
@@ -39,28 +37,20 @@ use super::scan::ResultUse;
 use super::scan::VisitedOperands;
 use super::walk::EmittedExports;
 use super::walk::EmittedFile;
-use super::walk::ImportOwner;
 use super::CallHead;
 use super::KnownFunction;
 use super::SemanticIndexBuilder;
 use crate::effects::CalleeResolution;
-use crate::effects::DroppedAttach;
 use crate::effects::EvaluatedLookup;
 use crate::effects::FrameReads;
 use crate::effects::Lookups;
-use crate::effects::ObservedCallee;
 use crate::resolver::ImportsResolver;
 use crate::semantic_index::AttachOccurrence;
-use crate::semantic_index::AttachRegion;
 use crate::semantic_index::CalleeDependency;
 use crate::semantic_index::CalleeSite;
 use crate::semantic_index::CalleeUsage;
-use crate::semantic_index::DefinitionId;
-use crate::semantic_index::PathCoverage;
 use crate::semantic_index::ResourceDenial;
 use crate::semantic_index::ResourceLimit;
-use crate::semantic_index::ScopeId;
-use crate::semantic_index::SourceRank;
 use crate::semantic_index::UseKind;
 use crate::signature::map_formals;
 use crate::signature::match_arguments;
@@ -69,12 +59,10 @@ use crate::use_def_map::HelperWriteId;
 use crate::use_def_map::HelperWrites;
 use crate::use_def_map::WriteFlow;
 use crate::use_def_map::WriteOrigins;
-use crate::use_def_map::WritePosition;
 use crate::use_def_map::WriteRank;
 use crate::value_eval::CalleeImport;
 
-type FxIndexMap<K, V> = IndexMap<K, V, FxBuildHasher>;
-type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
+mod observe;
 
 /// The evaluation the scan is running, with its scratch state. Nothing here
 /// outlives the evaluation except what [`InvocationRecord`] keeps.
@@ -94,7 +82,7 @@ pub(super) struct ActiveInvocation {
 /// record. The walk replays their operations at the outer call.
 pub(super) struct InvocationRecord {
     pub(super) ops: Vec<EffectOpKind>,
-    origins: WriteOrigins,
+    pub(super) origins: WriteOrigins,
     /// The attach occurrences the helper added to the chosen order that are
     /// still in it where the helper returns. Only the part of the order
     /// after body entry is kept: the order at entry is a prefix of the
@@ -103,7 +91,7 @@ pub(super) struct InvocationRecord {
     /// only on some paths. Where an inner branch ended is a body offset,
     /// which means nothing at the outer call, so its region becomes
     /// unknown.
-    chosen_at_exit: FxHashSet<AttachOccurrence>,
+    pub(super) chosen_at_exit: FxHashSet<AttachOccurrence>,
 }
 
 impl InvocationRecord {
@@ -143,97 +131,6 @@ struct ConsumedLookups {
     produced_outside: Vec<CalleeImport>,
 }
 
-/// Callees and imports observed across evaluations of one call in a
-/// helper's body.
-#[derive(Default)]
-pub(super) struct CallObservations {
-    /// Each distinct callee that evaluations selected at a call with
-    /// arguments, in the order first selected. The body's own scan matches
-    /// each against the written call, so the first that accepts the call
-    /// supplies the representative treatment.
-    pub(super) callees: Vec<ObservedCallee>,
-    /// Dropped attaches in the body that challenged an observed callee and
-    /// supply a declaration. An attach can explain an ambiguity in the
-    /// body's own scan only if that scan also considers the function it
-    /// supplies (see [`CalleeResolution::explain_attach_dispute()`]).
-    pub(super) witnesses: Vec<DroppedAttach>,
-    /// The files that evaluations sourced at this call into the global
-    /// frame or into a frame with a written identity, each once per frame,
-    /// in the order first sourced. At a call that entered a helper, the
-    /// files whose global imports reach that helper's exit, in the order
-    /// first seen there, with the names that reach it in some evaluation.
-    /// The body's own scan adds them as possible imports (see
-    /// `scan_observed_imports()`).
-    pub(super) imports: FxIndexMap<ObservedFile, Rc<FxIndexSet<String>>>,
-}
-
-impl CallObservations {
-    fn add_callee(&mut self, callee: ObservedCallee) {
-        if !self.callees.iter().any(|seen| seen.is_same_choice(&callee)) {
-            self.callees.push(callee);
-        }
-    }
-}
-
-/// At a given call, the same file counts once per destination frame.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(super) struct ObservedFile {
-    pub(super) frame: ObservedFrame,
-    pub(super) url: Url,
-}
-
-/// The names imported from one file, in the order first observed. At a
-/// helper call, a name counts only if it reaches the helper's exit in at
-/// least one evaluation.
-pub(super) struct ObservedImport {
-    pub(super) file: ObservedFile,
-    pub(super) names: Rc<FxIndexSet<String>>,
-}
-
-impl ObservedImport {
-    /// Omit names the body's own scan already imports from this file into
-    /// the global frame. Keep private imports even if the same name also
-    /// reaches the global frame. Return `None` if no names remain.
-    pub(super) fn without_global(
-        file: &ObservedFile,
-        names: &Rc<FxIndexSet<String>>,
-        imported: &FxHashSet<(&Url, &str)>,
-    ) -> Option<Self> {
-        let replaced = |name: &String| {
-            file.frame == ObservedFrame::Global && imported.contains(&(&file.url, name.as_str()))
-        };
-        let names = if names.iter().any(replaced) {
-            Rc::new(
-                names
-                    .iter()
-                    .filter(|name| !replaced(name))
-                    .cloned()
-                    .collect(),
-            )
-        } else {
-            Rc::clone(names)
-        };
-        (!names.is_empty()).then(|| Self {
-            file: file.clone(),
-            names,
-        })
-    }
-}
-
-/// The frame an evaluation sourced an observed file into, as the body's
-/// own scan can place it.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum ObservedFrame {
-    /// At the helper call, the import goes to the script's file frame
-    /// ([`SourceDestination::FileFrame`]) or the calling body's global view
-    /// ([`SourceDestination::DeferredGlobal`]). The helper's own scan
-    /// places it in the helper's global view in either case.
-    Global,
-    /// The frame with this written identity (see
-    /// `current_frame_identity()`).
-    Private(TextRange),
-}
-
 pub(super) enum EffectOpKind {
     /// One attach for `library()`, or all the attaches in load order for
     /// `source()` into a private or untracked frame. Replay forwards these
@@ -266,16 +163,6 @@ pub(super) enum EffectOpKind {
         name: String,
         range: TextRange,
     },
-}
-
-/// What [`SemanticIndexBuilder::emit_source_operation()`] needs to emit a
-/// `source()` of a helper at its call.
-pub(super) struct SourceReplay<'a> {
-    /// The attaches still in effect when the helper returns.
-    pub(super) chosen_at_exit: &'a FxHashSet<AttachOccurrence>,
-    pub(super) in_loop: bool,
-    /// Maps each import's [`HelperWriteId`] to the definition the walk creates.
-    pub(super) writes: &'a mut WriteOrigins,
 }
 
 /// Maximum total bytes of trimmed helper bodies for one outer call,
@@ -707,52 +594,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         result.into_helper_result(interrupted)
     }
 
-    /// A global import reaches every enclosing body being evaluated. In
-    /// `f <- function(x) { g(x); source(p) }`, the written `g(x)` hides what
-    /// `g()` sourced from `f`'s own scan. So keep, at `call`, the global
-    /// imports of the body that may supply their name where the body
-    /// returns, for the enclosing body's own scan of that call (see
-    /// `scan_observed_imports()`). The outermost call needs none, since the
-    /// walk replays its record. Imports made before `body_start` can still
-    /// reach the exit, but they don't belong to `call`.
-    ///
-    /// Keep only the names that reach the exit. In `source('a.R');
-    /// source('b.R')`, `b.R` replaces `a.R`'s `y`, which must not come back
-    /// at the written call. Different evaluations of one call may end with
-    /// different names of the same file, so a site keeps the union.
-    fn observe_exit_imports(&mut self, call: TextRange, body_start: WritePosition) {
-        if self.scan.cursor.dead {
-            return;
-        }
-        let Some(invocation) = &self.scan.invocation else {
-            return;
-        };
-        if invocation.active.is_empty() {
-            return;
-        }
-        let imports = invocation
-            .writes
-            .imports_reaching(&self.scan.bound_so_far.writes, body_start);
-        let mut by_file: FxIndexMap<&Url, FxIndexSet<&str>> = FxIndexMap::default();
-        for (url, name) in imports {
-            by_file.entry(url).or_default().insert(name);
-        }
-        if by_file.is_empty() {
-            return;
-        }
-        let observations = self.scan.observed_calls.entry(call).or_default();
-        for (url, names) in by_file {
-            let file = ObservedFile {
-                frame: ObservedFrame::Global,
-                url: url.clone(),
-            };
-            let kept = observations.imports.entry(file).or_default();
-            if names.iter().any(|name| !kept.contains(*name)) {
-                Rc::make_mut(kept).extend(names.into_iter().map(String::from));
-            }
-        }
-    }
-
     /// A refusal makes every enclosing helper's result unknown, whether
     /// its body is active or its arguments are still running (see
     /// `ScanState::helper_refusals`). Keep earlier effects, the refused
@@ -869,68 +710,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             continuation: resolution.continuation,
             evaluated_at: Some(evaluation.call),
         });
-    }
-
-    /// Save the callee that this evaluation selected at `call` for argument
-    /// matching in the body's own scan, unless an earlier evaluation
-    /// selected the same one. A call without arguments has no treatment to
-    /// compare and no argument lookups, so only its attach witnesses count.
-    pub(super) fn observe_call(&mut self, call: &RCall, resolution: &CalleeResolution) {
-        let Some(body) = self
-            .scan
-            .invocation
-            .as_ref()
-            .and_then(|invocation| invocation.active.last())
-            .map(|entry| entry.body)
-        else {
-            return;
-        };
-        if self.scan.cursor.dead {
-            return;
-        }
-        let has_arguments = call
-            .arguments()
-            .is_ok_and(|arguments| arguments.items().len() != 0);
-        let callees = has_arguments.then(|| resolution.observed_callees());
-        let mut witnesses = resolution
-            .attach_witnesses_within(body)
-            .filter(|attach| attach.declaration.is_some())
-            .peekable();
-        if callees.is_none() && witnesses.peek().is_none() {
-            return;
-        }
-        let observations = self
-            .scan
-            .observed_calls
-            .entry(call.syntax().text_trimmed_range())
-            .or_default();
-        for callee in callees.into_iter().flatten() {
-            observations.add_callee(callee);
-        }
-        for attach in witnesses {
-            let known = observations.witnesses.iter().any(|seen| {
-                seen.attach_range == attach.attach_range && seen.package == attach.package
-            });
-            if !known {
-                observations.witnesses.push(attach.clone());
-            }
-        }
-    }
-
-    /// Save that this evaluation ran `block`, the argument of `quoted` that
-    /// an enclosing `eval()` evaluates in the caller's frame. The body's own
-    /// scan joins it with the other callees at `quoted`, as it would an
-    /// ordinary callee that evaluates the argument. `directly_returned_expr()`
-    /// already resolved `quoted`'s head and consumed its skip.
-    pub(super) fn observe_evaluated_block(&mut self, quoted: &RCall, block: TextRange) {
-        if self.scan.invocation.is_none() || self.scan.cursor.dead {
-            return;
-        }
-        self.scan
-            .observed_calls
-            .entry(quoted.syntax().text_trimmed_range())
-            .or_default()
-            .add_callee(ObservedCallee::EvaluatedBlock { block });
     }
 
     /// Only a live bare call that selects one function literal can enter
@@ -1194,177 +973,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             },
         };
         self.record_invocation_op(|| kind);
-    }
-
-    /// Keep the files that a `source()` at `range` in the helper's body
-    /// sourced into `frame`, for the body's own scan of that call. Each
-    /// file is kept once per call and frame, even when this call sources
-    /// it twice, as `c("a.R", "a.R")` does. A global import also reaches
-    /// the enclosing bodies being evaluated, which keep it at their calls
-    /// when the helper returns (see `observe_exit_imports()`).
-    fn observe_imports(&mut self, range: TextRange, frame: ObservedFrame, files: &[SourcedFile]) {
-        let observations = self.scan.observed_calls.entry(range).or_default();
-        for target in files.iter().filter_map(|file| file.target.as_ref()) {
-            let file = ObservedFile {
-                frame,
-                url: target.url.clone(),
-            };
-            observations.imports.entry(file).or_insert_with(|| {
-                let names = target.exports.iter().map(|(name, _)| name.clone());
-                Rc::new(names.collect())
-            });
-        }
-    }
-
-    /// Emit at `call` the operations the scan recorded for the helper it
-    /// evaluated there, then set the caller's flow from the writes that
-    /// reach the helper's exit and each ranked `source()`.
-    ///
-    /// The emitted imports publish their definitions once each, in
-    /// operation order, but leave the flow as it was before the call. So
-    /// the rows recorded at the ranked calls still hold the caller's
-    /// bindings from before the call, and the projection sets both the rows
-    /// and the flow after the call from those.
-    pub(super) fn replay_invocation(&mut self, call: &RCall, record: InvocationRecord) {
-        let InvocationRecord {
-            ops,
-            mut origins,
-            chosen_at_exit,
-        } = record;
-        let owner = self.invocation_owner();
-        let mut ranks: Vec<(SourceRank, WriteRank)> = Vec::new();
-        let range = call.syntax().text_trimmed_range();
-        for kind in ops {
-            match kind {
-                EffectOpKind::Attach(attaches) => {
-                    for attach in attaches {
-                        let region =
-                            self.replayed_attach_region(attach.occurrence, &chosen_at_exit);
-                        self.push_attach(attach, region, range);
-                    }
-                },
-                EffectOpKind::Source {
-                    files,
-                    input,
-                    single_file,
-                    destination,
-                    in_loop,
-                    rank,
-                } => {
-                    stdext::soft_assert!(self.import_owner(Some(destination)) == owner);
-                    let replay = SourceReplay {
-                        chosen_at_exit: &chosen_at_exit,
-                        in_loop,
-                        writes: &mut origins,
-                    };
-                    let emitted = self.emit_source_operation(
-                        call,
-                        files,
-                        single_file,
-                        owner,
-                        input,
-                        Some(replay),
-                    );
-                    match (emitted, rank) {
-                        (Some(emitted), Some(rank)) => ranks.push((emitted, rank)),
-                        (None, None) => {},
-                        _ => stdext::debug_panic!(
-                            "The walk and the evaluation disagree on whether a `source()` at {range:?} is ranked"
-                        ),
-                    }
-                },
-                EffectOpKind::DeferredWrite { write, name, range } => {
-                    let definition = self.deferred_write_definition(&name, range);
-                    origins.bind_deferred(write, definition);
-                },
-            }
-        }
-        origins.assert_complete();
-
-        // Dead code records index entries only, so the flow stays as it is.
-        if self.walk.cursor.dead {
-            return;
-        }
-        self.project_writes(owner, &origins, &ranks);
-    }
-
-    /// The frame whose flow the helper's writes change at the call, from
-    /// where the call is: the file scope at load time, or the global view
-    /// of the calling body. Every global `source()` of the evaluation
-    /// imports into it.
-    fn invocation_owner(&self) -> ImportOwner {
-        let destination = match self.enclosing_lazy_scope(self.current_scope) {
-            None => SourceDestination::FileFrame,
-            Some(_) => SourceDestination::DeferredGlobal,
-        };
-        self.import_owner(Some(destination))
-    }
-
-    /// Set the flow of each name the helper writes after the call, and at
-    /// each `source()` the call ranked, from the writes the evaluation
-    /// tracked. Only file scope ranks `source()` calls, and a body's global
-    /// view has none. Both owners take the file scope's symbols.
-    fn project_writes(
-        &mut self,
-        owner: ImportOwner,
-        origins: &WriteOrigins,
-        ranks: &[(SourceRank, WriteRank)],
-    ) {
-        let file = ScopeId::from(0);
-        let symbols = &self.walk.symbol_tables[file];
-        match owner {
-            ImportOwner::Scope(scope) if scope == file => {
-                origins.project_into_flow(&mut self.walk.use_def_maps[file], symbols, ranks);
-            },
-            ImportOwner::Scope(scope) => {
-                stdext::debug_panic!("A helper call writes to {scope:?}, not to file scope");
-            },
-            ImportOwner::BodyGlobals(body) => {
-                stdext::soft_assert!(ranks.is_empty());
-                let Some(view) = self.walk.global_views.get_mut(&body) else {
-                    return;
-                };
-                origins.project_into_view(view, symbols);
-            },
-        }
-    }
-
-    /// The definition of the `<<-` to `name` at `range`. Indexing the
-    /// helper's body recorded it in the file frame as a deferred write,
-    /// which an ordered write or an import may since have replaced. The
-    /// call makes it possible again after the writes that precede it in the
-    /// helper. A `<<-` that targets another frame has no deferred write in
-    /// the file frame, so it has no definition here.
-    ///
-    /// A call inside a function body leaves the file frame's flow alone,
-    /// since that flow stands at the body's definition.
-    fn deferred_write_definition(&self, name: &str, range: TextRange) -> Option<DefinitionId> {
-        if self.enclosing_lazy_scope(self.current_scope).is_some() {
-            return None;
-        }
-        let file = ScopeId::from(0);
-        let symbol = self.walk.symbol_tables[file].id(name)?;
-        let definitions = &self.walk.definitions[file];
-        self.walk.use_def_maps[file]
-            .deferred_writes(symbol)
-            .iter()
-            .copied()
-            .find(|&def_id| definitions[def_id].range == range)
-    }
-
-    /// Treat an attach in the chosen order at the helper's exit as an
-    /// attach at the outer call. Other attaches have no known region there.
-    /// Replay needs no coverage argument because `record_attach()` adds
-    /// only fully covered attaches to the chosen order.
-    pub(super) fn replayed_attach_region(
-        &self,
-        occurrence: AttachOccurrence,
-        chosen_at_exit: &FxHashSet<AttachOccurrence>,
-    ) -> AttachRegion {
-        if !chosen_at_exit.contains(&occurrence) {
-            return AttachRegion::Unknown;
-        }
-        self.attach_region(occurrence, Some(PathCoverage::Full))
     }
 }
 
