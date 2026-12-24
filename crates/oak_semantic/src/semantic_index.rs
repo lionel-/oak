@@ -138,10 +138,8 @@ pub struct SemanticIndex {
     final_bindings: IndexVec<SymbolId, Bindings>,
 
     // What a file sourcing this one learns besides the exported names. See
-    // `export_writes()` and `export_values()`.
-    export_writes: ExportWrites,
-    export_values: FxHashMap<String, ExportFact<Value>>,
-    export_callees: FxHashMap<String, ExportFact<CalleeKind>>,
+    // `export_writes()`, `export_values()` and `export_callee()`.
+    sourced_report: SourcedReport,
     independent_skips: FxHashMap<(ScopeId, DefinitionId), CalleeKind>,
 
     source_calls: SourceCallBindings,
@@ -177,111 +175,24 @@ pub struct SemanticIndex {
 }
 
 impl SemanticIndex {
-    pub(crate) fn new(
-        scopes: IndexVec<ScopeId, Scope>,
-        symbol_tables: IndexVec<ScopeId, Arc<SymbolTable>>,
-        definitions: IndexVec<ScopeId, IndexVec<DefinitionId, Definition>>,
-        uses: IndexVec<ScopeId, IndexVec<UseId, Use>>,
-        use_def_maps: IndexVec<ScopeId, Arc<UseDefMap>>,
-        enclosing_snapshots: FxHashMap<
-            EnclosingSnapshotKey,
-            SmallVec<[(ScopeId, EnclosingSnapshotId); 1]>,
-        >,
-        semantic_calls: Vec<SemanticCall>,
-        attach_candidates: CandidateSlots,
-        has_dynamic_attach: bool,
-        has_dynamic_source: bool,
-        callee_dependencies: Vec<CalleeDependency>,
-        namespace_accesses: Vec<NamespaceAccess>,
-        diagnostics: Vec<SemanticDiagnostic>,
-        final_bindings: IndexVec<SymbolId, Bindings>,
-        export_writes: ExportWrites,
-        export_values: FxHashMap<String, ExportFact<Value>>,
-        export_callees: FxHashMap<String, ExportFact<CalleeKind>>,
-        independent_skips: FxHashMap<(ScopeId, DefinitionId), CalleeKind>,
-        source_calls: SourceCallBindings,
-        source_operations: SourceOperations,
-    ) -> Self {
-        let has_attaches = semantic_calls
-            .iter()
-            .any(|call| matches!(call.kind, SemanticCallKind::Attach { .. }));
-        let partial_attach_slots = (has_attaches &&
-            (!attach_candidates.is_empty() ||
-                source_operations.has_possible() ||
-                semantic_calls.iter().any(|call| {
-                    matches!(call.kind, SemanticCallKind::Attach {
-                        region: AttachRegion::Unknown | AttachRegion::Conditional { .. },
-                        ..
-                    })
-                })))
-        .then(|| {
-            semantic_calls
-                .iter()
-                .enumerate()
-                .filter_map(|(slot, call)| {
-                    matches!(call.kind, SemanticCallKind::Attach { .. }).then_some(slot)
-                })
-                .collect()
-        });
-        Self {
-            has_attaches,
-            partial_attach_slots,
-            scopes,
-            symbol_tables,
-            definitions,
-            uses: uses.into_iter().map(Arc::new).collect(),
-            use_def_maps,
-            enclosing_snapshots,
-            semantic_calls,
-            attach_candidates,
-            has_dynamic_attach,
-            has_dynamic_source,
-            callee_dependencies,
-            namespace_accesses,
-            diagnostics,
-            final_bindings,
-            export_writes,
-            export_values,
-            export_callees,
-            independent_skips,
-            source_calls,
-            source_operations,
-            also_captured: Box::default(),
-            body_global_imports: Box::default(),
-            observed_skips: Box::default(),
-            observed_private_sources: Box::default(),
-            resource_denial: None,
-            deferred_self_reload: None,
-            #[cfg(feature = "testing")]
-            static_reads: Vec::new(),
-            #[cfg(feature = "testing")]
-            retained_exit_attaches: 0,
-        }
-    }
-
-    pub(crate) fn with_also_captured(mut self, mut ranges: Vec<TextRange>) -> Self {
+    fn normalize_also_captured(mut ranges: Vec<TextRange>) -> Box<[TextRange]> {
         ranges.sort_unstable_by_key(|range| (range.start(), range.end()));
         ranges.dedup();
-        self.also_captured = ranges.into();
-        self
+        ranges.into()
     }
 
-    pub(crate) fn with_body_global_imports(
-        mut self,
+    fn normalize_body_global_imports(
         mut imports: Vec<(DefinitionId, ScopeId)>,
-    ) -> Self {
+    ) -> Box<[(DefinitionId, ScopeId)]> {
         imports.sort_unstable();
-        self.body_global_imports = imports.into();
-        self
+        imports.into()
     }
 
-    pub(crate) fn with_observed_skips(
-        mut self,
+    fn normalize_observed_skips(
         mut skips: Vec<((ScopeId, UseId), ScopeId)>,
-    ) -> Self {
+    ) -> Box<[((ScopeId, UseId), ScopeId)]> {
         skips.sort_unstable();
-        self.observed_skips = skips.into();
-        self
+        skips.into()
     }
 
     /// The outermost scope where the scan skipped a non-function at this
@@ -302,11 +213,10 @@ impl SemanticIndex {
         Some(self.observed_skips[position].1)
     }
 
-    pub(crate) fn with_observed_private_sources(mut self, mut sources: Vec<Url>) -> Self {
+    fn normalize_observed_private_sources(mut sources: Vec<Url>) -> Box<[Url]> {
         sources.sort();
         sources.dedup();
-        self.observed_private_sources = sources.into();
-        self
+        sources.into()
     }
 
     /// Files that `source()` loads into its caller's frame or an untracked
@@ -324,16 +234,6 @@ impl SemanticIndex {
     /// can't tell whether the block has its own frame.
     pub fn observed_private_sources(&self) -> &[Url] {
         &self.observed_private_sources
-    }
-
-    pub(crate) fn with_resource_denial(mut self, denial: Option<ResourceDenial>) -> Self {
-        self.resource_denial = denial;
-        self
-    }
-
-    pub(crate) fn with_deferred_self_reload(mut self, call: Option<TextRange>) -> Self {
-        self.deferred_self_reload = call;
-        self
     }
 
     /// The first helper call the scan refused because of a work limit.
@@ -415,23 +315,11 @@ impl SemanticIndex {
             .unwrap_or_default()
     }
 
-    #[cfg(feature = "testing")]
-    pub(crate) fn with_retained_exit_attaches(mut self, count: usize) -> Self {
-        self.retained_exit_attaches = count;
-        self
-    }
-
     /// The attach occurrences that helper evaluations kept for replay, summed
     /// over the evaluations whose effects the walk replays.
     #[cfg(feature = "testing")]
     pub fn retained_exit_attaches(&self) -> usize {
         self.retained_exit_attaches
-    }
-
-    #[cfg(feature = "testing")]
-    pub(crate) fn with_static_reads(mut self, static_reads: Vec<(TextRange, Value)>) -> Self {
-        self.static_reads = static_reads;
-        self
     }
 
     /// Identifier ranges and values read by the scan's static evaluator, in
@@ -457,9 +345,7 @@ impl SemanticIndex {
     /// unknown writes and no constants to files that source this one.
     pub fn recovered_from_source_cycle(self) -> Self {
         let mut index = self.with_diagnostic(SemanticDiagnostic::SourceCycle);
-        index.export_writes = ExportWrites::unknown();
-        index.export_values = FxHashMap::default();
-        index.export_callees.clear();
+        index.sourced_report = SourcedReport::unknown();
         index.independent_skips.clear();
         index
     }
@@ -601,7 +487,7 @@ impl SemanticIndex {
 
     /// Possible writes this file reports to its caller in addition to its exported definitions.
     pub fn export_writes(&self) -> &ExportWrites {
-        &self.export_writes
+        &self.sourced_report.writes
     }
 
     /// The constants exports hold at the end of the file, for use by a file
@@ -617,7 +503,7 @@ impl SemanticIndex {
     /// A constant may hold only when the file's frame is global (see
     /// [`ExportFact::requires_global_frame`]).
     pub fn export_values(&self) -> &FxHashMap<String, ExportFact<Value>> {
-        &self.export_values
+        &self.sourced_report.values
     }
 
     /// What `name` can supply as a callee at the end of the file. If the
@@ -626,7 +512,11 @@ impl SemanticIndex {
     /// not skip the binding. As for [`Self::export_values()`], the kind may
     /// hold only when the file's frame is global.
     pub fn export_callee(&self, name: &str) -> ExportFact<CalleeKind> {
-        self.export_callees.get(name).copied().unwrap_or_default()
+        self.sourced_report
+            .callees
+            .get(name)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Returns file-scope definitions bound to `name` without building
@@ -722,6 +612,39 @@ impl SemanticIndex {
     /// Whether a position-specific lookup can need more than the visible attaches.
     pub fn has_partial_attaches(&self) -> bool {
         self.partial_attach_slots.is_some()
+    }
+
+    /// Whether `semantic_calls` has any `Attach` call, and the slots of all of
+    /// them in ascending order. The slots are `None` if no lookup needs more
+    /// than the visible attaches (see [`Self::has_partial_attaches()`]), as in
+    /// a file without `Attach` calls.
+    fn index_attaches(
+        semantic_calls: &[SemanticCall],
+        attach_candidates: &CandidateSlots,
+        source_operations: &SourceOperations,
+    ) -> (bool, Option<Vec<usize>>) {
+        let has_attaches = semantic_calls
+            .iter()
+            .any(|call| matches!(call.kind, SemanticCallKind::Attach { .. }));
+        let partial_attach_slots = (has_attaches &&
+            (!attach_candidates.is_empty() ||
+                source_operations.has_possible() ||
+                semantic_calls.iter().any(|call| {
+                    matches!(call.kind, SemanticCallKind::Attach {
+                        region: AttachRegion::Unknown | AttachRegion::Conditional { .. },
+                        ..
+                    })
+                })))
+        .then(|| {
+            semantic_calls
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, call)| {
+                    matches!(call.kind, SemanticCallKind::Attach { .. }).then_some(slot)
+                })
+                .collect()
+        });
+        (has_attaches, partial_attach_slots)
     }
 
     /// Replaying many pinned views must not scan all the source calls for
@@ -1154,6 +1077,32 @@ impl SemanticIndex {
                     (ancestor_scope, bindings)
                 })
             })
+    }
+}
+
+/// The possible writes, constants and callee kinds this file reports to a
+/// file sourcing it. The constants and callee kinds leave out names that
+/// `writes` says may change after the file ends.
+///
+/// An index rebuilt to break a `source()` cycle doesn't see what the files it
+/// sources write. Its constants and callee kinds could describe values those
+/// files overwrite, so recovery must replace all three fields together.
+#[derive(Debug)]
+#[cfg_attr(feature = "testing", derive(PartialEq, Eq))]
+struct SourcedReport {
+    writes: ExportWrites,
+    values: FxHashMap<String, ExportFact<Value>>,
+    callees: FxHashMap<String, ExportFact<CalleeKind>>,
+}
+
+impl SourcedReport {
+    /// The report of a file whose index can't tell what it writes.
+    fn unknown() -> Self {
+        Self {
+            writes: ExportWrites::unknown(),
+            values: FxHashMap::default(),
+            callees: FxHashMap::default(),
+        }
     }
 }
 

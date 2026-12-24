@@ -104,7 +104,6 @@ use crate::effects::JoinedUses;
 use crate::effects::LookupFrames;
 use crate::effects::ResolvedArgumentEffect;
 use crate::name_set::NameSet;
-use crate::resolver::ExportFact;
 use crate::resolver::ExportWrites;
 use crate::resolver::ImportsResolver;
 use crate::resolver::WriteKinds;
@@ -130,6 +129,7 @@ use crate::semantic_index::ScopeKind;
 use crate::semantic_index::SemanticCall;
 use crate::semantic_index::SemanticCallKind;
 use crate::semantic_index::SemanticIndex;
+use crate::semantic_index::SourcedReport;
 use crate::semantic_index::SymbolFlags;
 use crate::semantic_index::SymbolId;
 use crate::semantic_index::SymbolTableBuilder;
@@ -143,7 +143,6 @@ use crate::use_def_map::Bindings;
 use crate::use_def_map::GlobalProjections;
 use crate::use_def_map::GlobalView;
 use crate::use_def_map::UseDefMapBuilder;
-use crate::value::Value;
 
 mod attaches;
 mod body_names;
@@ -622,8 +621,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.walk.use_def_maps[scope].first_published(symbol)
     }
 
-    // The test-only static reads require a binding before returning the index.
-    #[cfg_attr(not(feature = "testing"), allow(clippy::let_and_return))]
     fn finish(mut self) -> SemanticIndex {
         self.scopes[ScopeId::from(0)].descendants.end = self.scopes.next_id();
 
@@ -640,8 +637,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let file_final_bindings = self.walk.use_def_maps[ScopeId::from(0)]
             .final_bindings()
             .clone();
-        let (export_writes, export_values, export_callees) =
-            self.sourced_report(&file_final_bindings);
+        let sourced_report = self.sourced_report(&file_final_bindings);
         let source_operations = self.publish_source_operations();
         let attach_candidates = publish_attach_candidates(
             std::mem::take(&mut self.records.attach_candidates),
@@ -673,39 +669,48 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             self.scopes[scope].captures = CapturedRegions::new(regions);
         }
 
-        let index = SemanticIndex::new(
-            self.scopes,
+        let (has_attaches, partial_attach_slots) = SemanticIndex::index_attaches(
+            &self.walk.semantic_calls,
+            &attach_candidates,
+            &source_operations,
+        );
+
+        SemanticIndex {
+            scopes: self.scopes,
             symbol_tables,
-            self.walk.definitions,
-            self.walk.uses,
+            definitions: self.walk.definitions,
+            uses: self.walk.uses.into_iter().map(Arc::new).collect(),
             use_def_maps,
-            self.walk.enclosing_snapshots,
-            self.walk.semantic_calls,
+            enclosing_snapshots: self.walk.enclosing_snapshots,
+            semantic_calls: self.walk.semantic_calls,
+            has_attaches,
+            partial_attach_slots,
             attach_candidates,
-            records.has_dynamic_attach,
-            records.has_dynamic_source,
-            dependencies,
-            self.walk.namespace_accesses,
-            records.diagnostics,
-            file_final_bindings,
-            export_writes,
-            export_values,
-            export_callees,
-            self.walk.independent_skips,
+            has_dynamic_attach: records.has_dynamic_attach,
+            has_dynamic_source: records.has_dynamic_source,
+            callee_dependencies: dependencies,
+            namespace_accesses: self.walk.namespace_accesses,
+            diagnostics: records.diagnostics,
+            final_bindings: file_final_bindings,
+            sourced_report,
+            independent_skips: self.walk.independent_skips,
             source_calls,
             source_operations,
-        )
-        .with_also_captured(self.walk.also_captured)
-        .with_body_global_imports(self.walk.body_global_imports)
-        .with_observed_skips(self.walk.observed_skips)
-        .with_observed_private_sources(private_sources)
-        .with_resource_denial(self.scan.resource_denial)
-        .with_deferred_self_reload(self.scan.deferred_self_reload);
-        #[cfg(feature = "testing")]
-        let index = index
-            .with_static_reads(records.static_reads)
-            .with_retained_exit_attaches(records.retained_exit_attaches);
-        index
+            also_captured: SemanticIndex::normalize_also_captured(self.walk.also_captured),
+            body_global_imports: SemanticIndex::normalize_body_global_imports(
+                self.walk.body_global_imports,
+            ),
+            observed_skips: SemanticIndex::normalize_observed_skips(self.walk.observed_skips),
+            observed_private_sources: SemanticIndex::normalize_observed_private_sources(
+                private_sources,
+            ),
+            resource_denial: self.scan.resource_denial,
+            deferred_self_reload: self.scan.deferred_self_reload,
+            #[cfg(feature = "testing")]
+            static_reads: records.static_reads,
+            #[cfg(feature = "testing")]
+            retained_exit_attaches: records.retained_exit_attaches,
+        }
     }
 
     /// Only attaches the walk emits enter the chosen order, so every selected
@@ -761,10 +766,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///
     /// Constants and callee kinds keep whether they require the file's frame
     /// to be global (see [`ExportFact::requires_global_frame`]).
-    fn sourced_report(
-        &mut self,
-        final_bindings: &IndexVec<SymbolId, Bindings>,
-    ) -> (ExportWrites, ExportFacts<Value>, ExportFacts<CalleeKind>) {
+    ///
+    /// [`ExportFact::requires_global_frame`]: crate::resolver::ExportFact::requires_global_frame
+    fn sourced_report(&mut self, final_bindings: &IndexVec<SymbolId, Bindings>) -> SourcedReport {
         let FileExit {
             writes: mut non_exported_targets,
             values,
@@ -792,7 +796,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         writes.add_targets(WriteKinds::GLOBAL, global_writes);
         writes.add_targets(WriteKinds::UNPLACED, unplaced_writes);
 
-        let export_values = values
+        let values = values
             .into_iter()
             .filter(|(name, _)| {
                 !writes.may_write_after_exit(name) &&
@@ -801,11 +805,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .filter_map(|(name, value)| Some((name, value.into_export_fact()?)))
             .collect();
         callees.retain(|name, _| !writes.may_write_after_exit(name));
-        (writes, export_values, callees)
+        SourcedReport {
+            writes,
+            values,
+            callees,
+        }
     }
 }
-
-type ExportFacts<T> = FxHashMap<String, ExportFact<T>>;
 
 /// One call can attach the same package twice at the same range, yet only
 /// one evaluation may be a candidate at a given use. Its `Attach` slot

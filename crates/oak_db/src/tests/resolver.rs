@@ -4363,6 +4363,41 @@ fn test_recovery_withholds_a_sourced_scalar_proof() {
 }
 
 #[test]
+fn test_recovery_withholds_a_constant() {
+    for (sourced, expected) in [("x <- 1", true), ("source('a.R')", false)] {
+        let mut db = TestDb::new();
+        let (_, files) = setup_workspace(&mut db, &[
+            ("a.R", "source('b.R'); p <- 'c.R'"),
+            ("b.R", sourced),
+        ]);
+        let index = files[0].semantic_index(&db);
+        assert!(index.export_is_bound("p"));
+        assert_eq!(index.export_values().contains_key("p"), expected);
+        assert_eq!(files[0].export_values(&db).contains_key("p"), expected);
+    }
+}
+
+#[test]
+fn test_recovery_withholds_an_independent_skip() {
+    for (sourced, expected) in [
+        ("x <- 1", CalleeKind::NonFunction),
+        ("source('a.R')", CalleeKind::Unknown),
+    ] {
+        let mut db = TestDb::new();
+        let (_, files) = setup_workspace(&mut db, &[
+            ("a.R", "source('b.R'); c <- 1; c(2)"),
+            ("b.R", sourced),
+        ]);
+        let index = files[0].semantic_index(&db);
+        let [(scope, call, _)] = index.uses_of("c")[..] else {
+            panic!("Expected one use of c")
+        };
+        let bindings = index.use_def_map(scope).bindings_at_use(call);
+        assert_eq!(index.binding_kind(scope, bindings), expected);
+    }
+}
+
+#[test]
 fn test_helper_export_path() {
     let mut db = TestDb::new();
     let (_, files) = setup_workspace(&mut db, &[

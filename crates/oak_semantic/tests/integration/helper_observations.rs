@@ -10,6 +10,7 @@ use oak_semantic::semantic_index::SemanticCallKind;
 use oak_semantic::semantic_index::SemanticDiagnostic;
 use oak_semantic::semantic_index::SemanticIndex;
 use oak_semantic::semantic_index::UseKind;
+use oak_semantic::ScopeId;
 
 use crate::common::build_with;
 use crate::common::index_with_base;
@@ -526,4 +527,21 @@ fn test_the_quote_head_of_an_evaluated_expression_records_its_skip() {
     assert_eq!(direct.len(), 1);
     assert!(direct[0].is_some());
     assert_eq!(evaluated, direct);
+}
+
+/// The index records each call's own scope as its skip. The walk adds these
+/// records from the innermost function outwards, but `observed_skip()` needs
+/// them in scope order.
+#[test]
+fn test_calls_in_nested_functions_keep_their_skips() {
+    let index = index_with_base(
+        "c <- 1; f <- function() { c <- 1; g <- function() { c <- 1; c(1) }; c(2) }; c(3)",
+    );
+    let skips: Vec<_> = index
+        .uses_of("c")
+        .into_iter()
+        .map(|(scope, site, _)| (scope, index.observed_skip(scope, site)))
+        .collect();
+    let own = [0, 1, 2].map(|id| (ScopeId::from(id), Some(ScopeId::from(id))));
+    assert_eq!(skips, own);
 }
