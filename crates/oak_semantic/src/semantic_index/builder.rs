@@ -160,8 +160,8 @@ mod walk;
 /// information supplied by `resolver`. See [`ImportsResolver`] for the
 /// available impls.
 ///
-/// See the module docs for the scan/walk split. The scan
-/// ([`scan_expression`]) runs first over each scope, then the walk
+/// The private `semantic_index::builder` module documents the scan/walk split.
+/// The scan ([`scan_expression`]) runs first over each scope, then the walk
 /// ([`walk_expression`]) reuses its decisions and pushes NSE scopes inline.
 ///
 /// [`scan_expression`]: SemanticIndexBuilder::scan_expression

@@ -6128,9 +6128,9 @@ mod tests {
     use super::TrackedFrame;
     use super::UseKind;
     use super::WrittenScope;
-    use crate::builder::body_names::tests::first_function;
-    use crate::builder::super_targets;
-    use crate::builder::SemanticIndexBuilder;
+    use crate::semantic_index::builder::body_names::tests::first_function;
+    use crate::semantic_index::builder::super_targets;
+    use crate::semantic_index::builder::SemanticIndexBuilder;
     use crate::stubs::bundled_declarations;
     use crate::value::Value;
     use crate::NoopImportsResolver;

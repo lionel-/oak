@@ -1,4 +1,7 @@
-pub mod builder;
+/// Builds the [`SemanticIndex`](semantic_index::SemanticIndex) for one R file.
+pub mod builder {
+    pub use crate::semantic_index::builder::*;
+}
 pub mod declaration;
 pub mod effects;
 #[cfg(feature = "testing")]

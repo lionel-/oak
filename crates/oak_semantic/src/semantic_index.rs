@@ -35,6 +35,8 @@ use crate::use_def_map::SourceCallBindings;
 use crate::use_def_map::UseDefMap;
 use crate::value::Value;
 
+pub(super) mod builder;
+
 // File-local scope identifier
 define_index!(ScopeId);
 

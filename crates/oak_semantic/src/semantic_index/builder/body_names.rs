@@ -86,7 +86,7 @@ pub(super) mod tests {
     use super::BodyNames;
 
     /// The first function definition in `source`.
-    pub(in crate::builder) fn first_function(source: &str) -> RSyntaxNode {
+    pub(in crate::semantic_index::builder) fn first_function(source: &str) -> RSyntaxNode {
         let root = parse(source, RParserOptions::default()).tree();
         let function = root
             .syntax()
