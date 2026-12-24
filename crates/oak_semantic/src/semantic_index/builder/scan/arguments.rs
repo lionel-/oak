@@ -38,7 +38,7 @@ use crate::semantic_index::builder::control::Evaluation;
 use crate::semantic_index::builder::control::LoopVisitor;
 use crate::semantic_index::builder::control::Scan;
 use crate::semantic_index::builder::control::Transfer;
-use crate::semantic_index::builder::effects::EffectSelection;
+use crate::semantic_index::builder::effects_resolve::EffectSelection;
 use crate::semantic_index::builder::records::Actual;
 use crate::semantic_index::builder::records::ArgumentEffects;
 use crate::semantic_index::builder::written_names::frame_writes;

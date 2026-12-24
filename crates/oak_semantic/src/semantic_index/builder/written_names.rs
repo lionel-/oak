@@ -14,8 +14,8 @@ use oak_core::syntax_ext::RBinaryExpressionExt;
 use oak_core::syntax_ext::RCallExt;
 
 use super::callee::resolve_qualified_effects;
-use super::effects::writer_argument;
-use super::effects::writes_names;
+use super::effects_resolve::writer_argument;
+use super::effects_resolve::writes_names;
 use super::head::assignment_root;
 use super::head::call_head;
 use super::head::for_variable_name;

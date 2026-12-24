@@ -49,7 +49,7 @@ use super::control::Cursor;
 use super::control::Evaluation;
 use super::control::LoopVisitor;
 use super::control::Scan;
-use super::effects::EffectSelection;
+use super::effects_resolve::EffectSelection;
 use super::head::for_variable_name;
 use super::records::Actual;
 use super::written_names::frame_writes;

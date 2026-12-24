@@ -112,7 +112,7 @@ mod attaches;
 mod body_names;
 mod callee;
 mod control;
-mod effects;
+mod effects_resolve;
 mod head;
 mod invocation;
 mod records;

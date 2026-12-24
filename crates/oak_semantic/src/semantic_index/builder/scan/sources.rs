@@ -23,7 +23,7 @@ use crate::resolver::SourceContext;
 use crate::resolver::SourceMiss;
 use crate::resolver::SourceResolution;
 use crate::resolver::WriteKinds;
-use crate::semantic_index::builder::effects::LocalCompetitor;
+use crate::semantic_index::builder::effects_resolve::LocalCompetitor;
 use crate::semantic_index::builder::invocation::ObservedFrame;
 use crate::semantic_index::builder::invocation::ObservedImport;
 use crate::semantic_index::builder::records::AttachedPackage;

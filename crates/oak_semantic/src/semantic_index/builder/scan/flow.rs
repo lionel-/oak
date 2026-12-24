@@ -16,7 +16,7 @@ use crate::name_set::NameSet;
 use crate::semantic_index::builder::attaches::FlowAttaches;
 use crate::semantic_index::builder::body_names::BodyNames;
 use crate::semantic_index::builder::control::Snapshot;
-use crate::semantic_index::builder::effects::DeferredCall;
+use crate::semantic_index::builder::effects_resolve::DeferredCall;
 use crate::semantic_index::CalleeKind;
 use crate::semantic_index::FrameCoverage;
 use crate::semantic_index::ScopeKind;
