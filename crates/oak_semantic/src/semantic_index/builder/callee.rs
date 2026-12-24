@@ -5,9 +5,9 @@ use aether_syntax::RCall;
 use biome_rowan::AstSeparatedList;
 use oak_core::syntax_ext::strip_parentheses;
 
-use super::bare_declarations;
-use super::bare_head;
 use super::call_head;
+use super::head::bare_head;
+use super::written_names::bare_declarations;
 use super::AttachStatus;
 use super::CallHead;
 use super::FileAttach;

@@ -18,9 +18,9 @@ use oak_core::syntax_ext::RBinaryExpressionExt;
 use super::control::Cursor;
 use super::control::LoopVisitor;
 use super::control::Snapshot;
-use super::insert_call_super_targets;
-use super::insert_target_root;
-use super::is_super_assignment;
+use super::head::is_super_assignment;
+use super::written_names::insert_call_super_targets;
+use super::written_names::insert_target_root;
 use crate::name_set::NameSet;
 use crate::resolver::ImportsResolver;
 

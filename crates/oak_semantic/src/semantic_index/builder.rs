@@ -32,34 +32,18 @@
 //! The walk builds more precise structures, such as
 //! the use-def map, where conditionality is recorded as `may_be_unbound`.
 
-use std::borrow::Cow;
 use std::iter;
-use std::ops::Deref;
 use std::sync::Arc;
 
-use aether_syntax::AnyRExpression;
-use aether_syntax::AnyRForVariable;
-use aether_syntax::AnyRSelector;
-use aether_syntax::AnyRValue;
-use aether_syntax::RBinaryExpression;
-use aether_syntax::RCall;
-use aether_syntax::RFunctionDefinition;
-use aether_syntax::RIdentifier;
-use aether_syntax::RNamespaceExpression;
 use aether_syntax::RRoot;
-use aether_syntax::RStringValue;
-use aether_syntax::RSyntaxKind;
 use attaches::ChosenChains;
 use attaches::FlowAttaches;
 use attaches::OperationInput;
 use biome_rowan::AstNode;
 use biome_rowan::TextRange;
-use biome_rowan::TextSize;
-use biome_rowan::TokenText;
-use biome_rowan::WalkEvent;
 pub(crate) use callee::resolve_qualified_effects;
-use effects::writer_argument;
-use effects::writes_names;
+pub(crate) use head::call_head;
+pub(crate) use head::CallHead;
 use invocation::initial_expansion_allowance;
 #[cfg(feature = "testing")]
 pub use invocation::limit_expansion_allowance;
@@ -68,21 +52,13 @@ use invocation::CallObservations;
 #[cfg(feature = "testing")]
 pub use invocation::ExpansionAllowanceGuard;
 use invocation::HELPER_ALLOWANCE;
-use oak_core::string::decode_string;
-use oak_core::syntax_ext::assignment_target_root;
-use oak_core::syntax_ext::strip_parentheses;
-use oak_core::syntax_ext::RBinaryExpressionExt;
-use oak_core::syntax_ext::RCallExt;
-use oak_core::syntax_ext::RIdentifierExt;
 use oak_index_vec::Idx;
 use oak_index_vec::IndexVec;
 use records::SiteRecords;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
-use scan::ArgumentEffects;
 use scan::AttachStatus;
 use scan::BindingSites;
-use scan::CallRecord;
 use scan::DeferredBody;
 use scan::FileAttach;
 use scan::FileExit;
@@ -93,16 +69,7 @@ pub(crate) use scan::WrittenScope;
 use smallvec::SmallVec;
 use url::Url;
 
-use crate::declaration::Declaration;
-use crate::effects::source_dir_idiom;
-use crate::effects::ArgumentUse;
-use crate::effects::CallMatch;
-use crate::effects::DeclarationTable;
 use crate::effects::EffectSite;
-use crate::effects::EnclosingWrite;
-use crate::effects::JoinedUses;
-use crate::effects::LookupFrames;
-use crate::effects::ResolvedArgumentEffect;
 use crate::name_set::NameSet;
 use crate::resolver::ExportWrites;
 use crate::resolver::ImportsResolver;
@@ -118,10 +85,7 @@ use crate::semantic_index::Definition;
 use crate::semantic_index::DefinitionId;
 use crate::semantic_index::EnclosingSnapshotId;
 use crate::semantic_index::EnclosingSnapshotKey;
-use crate::semantic_index::EvalEnv;
-use crate::semantic_index::EvalTiming;
 use crate::semantic_index::NamespaceAccess;
-use crate::semantic_index::NamespaceAccessKind;
 use crate::semantic_index::ResourceDenial;
 use crate::semantic_index::Scope;
 use crate::semantic_index::ScopeId;
@@ -149,11 +113,13 @@ mod body_names;
 mod callee;
 mod control;
 mod effects;
+mod head;
 mod invocation;
 mod records;
 mod scan;
 mod super_targets;
 mod walk;
+mod written_names;
 
 /// Build a [`SemanticIndex`] from a parsed R file with cross-file
 /// information supplied by `resolver`. See [`ImportsResolver`] for the
@@ -863,531 +829,6 @@ fn emitted_slots(
         .collect()
 }
 
-/// Extract the binding name and range from an assignment target expression.
-/// Returns `None` for complex targets (`x$foo`, `x[1]`, etc.) that don't
-/// represent simple name bindings.
-fn assignment_name(target: &AnyRExpression) -> Option<(String, TextRange)> {
-    match target {
-        AnyRExpression::RIdentifier(ident) => {
-            let name = ident.name_text();
-            let range = ident.syntax().text_trimmed_range();
-            Some((name, range))
-        },
-        // `"x" <- 1` is equivalent to `x <- 1` in R
-        AnyRExpression::AnyRValue(AnyRValue::RStringValue(s)) => {
-            let name = s.inner_string_text().ok()?.to_string();
-            let range = s.syntax().text_trimmed_range();
-            Some((name, range))
-        },
-        _ => None,
-    }
-}
-
-/// Decode the binding name from [`assignment_target_root()`], including
-/// string targets. Returns `None` if the root is missing, is not a name, or
-/// cannot be decoded. Backtick names with escapes are undecodable here
-/// because `name_text()` strips their delimiters but does not decode escapes.
-fn assignment_root(target: &AnyRExpression) -> Option<String> {
-    match assignment_target_root(target)? {
-        AnyRExpression::RIdentifier(ident) => {
-            let name = ident.name_text();
-            (!name.contains('\\')).then_some(name)
-        },
-        AnyRExpression::AnyRValue(AnyRValue::RStringValue(s)) => {
-            decode_string(s.value().ok()?.text_trimmed())
-        },
-        _ => None,
-    }
-}
-
-/// Return the identifier bound by a replacement write, or `None` if the
-/// index records no binding. For `x$a <- v` and `names(x)[2] <- v`, the root
-/// is `x`. The scan and walk share this rule so their bindings agree. Callers
-/// exclude `<<-` forms, which record no binding.
-///
-/// Consumers resolve preceding bindings through the root's use, so the
-/// walk must record that use while evaluating the target and store it, with
-/// its scope, in the definition. String roots such as `"x"[1] <- v` are
-/// errors in R. Each call on the path to the root must
-/// evaluate its first argument in the current frame, either as an ordinary
-/// argument or through eager `evalq()`. `quote(x)[1] <- v` hides the root,
-/// while `local(x)[1] <- v` evaluates it in a child scope.
-///
-/// Inspect `target` after the scan records its argument effects and before
-/// the walk consumes them in `take_call_record()`.
-fn replacement_root(
-    target: &AnyRExpression,
-    call_records: &FxHashMap<TextRange, CallRecord>,
-) -> Option<RIdentifier> {
-    let AnyRExpression::RIdentifier(root) = assignment_target_root(target)? else {
-        return None;
-    };
-    for node in root.syntax().ancestors() {
-        if let Some(call) = RCall::cast_ref(&node) {
-            if !evaluates_first_argument_here(&call, call_records) {
-                return None;
-            }
-        }
-        if &node == target.syntax() {
-            break;
-        }
-    }
-    Some(root)
-}
-
-fn evaluates_first_argument_here(
-    call: &RCall,
-    call_records: &FxHashMap<TextRange, CallRecord>,
-) -> bool {
-    let effect = call_records
-        .get(&call.syntax().text_trimmed_range())
-        .and_then(|record| match &record.arguments {
-            ArgumentEffects::Ordinary => None,
-            ArgumentEffects::Scanned(actuals) => actuals.first(),
-            ArgumentEffects::Walked => {
-                stdext::debug_panic!("Replacement target inspected after the walk");
-                None
-            },
-        })
-        .and_then(|actual| actual.effect.as_ref());
-    matches!(
-        effect,
-        None | Some(ResolvedArgumentEffect::EvalQ {
-            env: EvalEnv::Current,
-            timing: EvalTiming::Eager,
-        })
-    )
-}
-
-/// Add the names `call` may bind in an enclosing frame to `targets`. A
-/// bare callee counts the assign declarations of every package that
-/// declares its name, since this prepass runs before any callee is resolved.
-fn insert_call_super_targets(targets: &mut NameSet, call: &RCall, resolver: &dyn ImportsResolver) {
-    let head = call_head(call);
-    match &head {
-        CallHead::Undecodable => targets.mark_incomplete(),
-        CallHead::Dynamic => {},
-        _ if head.assignment_operator() == Some(AssignmentOperator::Super) => {
-            insert_target_root(targets, call.argument_value(0).as_ref());
-        },
-        CallHead::Bare { name: function, .. } => {
-            for declaration in resolver.declarations().lookup_any(function) {
-                insert_enclosing_write(targets, declaration, call, resolver);
-            }
-        },
-        CallHead::Qualified {
-            package,
-            function,
-            access,
-        } => {
-            if let Some(declaration) = resolve_qualified_effects(
-                resolver,
-                package,
-                function,
-                *access,
-                Declaration::has_assign,
-            )
-            .candidate()
-            {
-                insert_enclosing_write(targets, declaration, call, resolver);
-            }
-        },
-    }
-}
-
-fn insert_target_root(targets: &mut NameSet, target: Option<&AnyRExpression>) {
-    match target.and_then(assignment_root) {
-        Some(name) => targets.insert(&name),
-        None => targets.mark_incomplete(),
-    }
-}
-
-fn insert_enclosing_write(
-    targets: &mut NameSet,
-    declaration: &Declaration,
-    call: &RCall,
-    resolver: &dyn ImportsResolver,
-) {
-    if !declaration.has_assign() {
-        return;
-    }
-    match CallMatch::new(declaration, call).enclosing_write(resolver) {
-        EnclosingWrite::None => {},
-        EnclosingWrite::Name(name) => targets.insert(&name),
-        EnclosingWrite::Unknown => targets.mark_incomplete(),
-    }
-}
-
-/// The names evaluating `expr` in a frame may bind there, read from its
-/// syntax alone: the roots of its assignment targets, including those of
-/// direct calls to assignment operators and of binding operators such as
-/// `%<>%`), loop variables and literal targets of annotated writers. A
-/// write without a known target covers every name.
-/// Function bodies run in frames of their own and are skipped.
-fn frame_writes(expr: &AnyRExpression, resolver: &dyn ImportsResolver) -> NameSet {
-    let mut writes = NameSet::default();
-    let mut preorder = expr.syntax().preorder();
-    while let Some(event) = preorder.next() {
-        let WalkEvent::Enter(node) = event else {
-            continue;
-        };
-        if RFunctionDefinition::can_cast(node.kind()) {
-            preorder.skip_subtree();
-        } else if let Some(stmt) = aether_syntax::RForStatement::cast_ref(&node) {
-            match stmt.variable().ok().as_ref().and_then(for_variable_name) {
-                Some(name) => writes.insert(&name),
-                None => writes.mark_incomplete(),
-            }
-        } else if let Some(bin) = RBinaryExpression::cast_ref(&node) {
-            insert_operator_writes(&mut writes, &bin, resolver.declarations());
-        } else if let Some(call) = RCall::cast_ref(&node) {
-            insert_call_writes(&mut writes, &call, resolver);
-        }
-    }
-    writes
-}
-
-fn insert_operator_writes(
-    writes: &mut NameSet,
-    bin: &RBinaryExpression,
-    declarations: &DeclarationTable,
-) {
-    if bin.is_assignment() {
-        let target = if bin.is_right_assignment() {
-            bin.right()
-        } else {
-            bin.left()
-        };
-        insert_target_root(writes, target.ok().as_ref());
-        return;
-    }
-    let Ok(op) = bin.operator() else {
-        return;
-    };
-    let binds = matches!(op.kind(), RSyntaxKind::SPECIAL | RSyntaxKind::WALRUS) &&
-        declarations
-            .lookup_any(op.text_trimmed())
-            .any(Declaration::has_assign);
-    if binds {
-        insert_target_root(writes, bin.left().ok().as_ref());
-    }
-}
-
-fn insert_call_writes(writes: &mut NameSet, call: &RCall, resolver: &dyn ImportsResolver) {
-    let head = call_head(call);
-    if head.assignment_operator().is_some() {
-        insert_target_root(writes, call.argument_value(0).as_ref());
-        return;
-    }
-    let mut declared_write = |declaration: &Declaration| {
-        if declaration.has_source() || declaration.has_eval() {
-            writes.mark_incomplete();
-        } else if declaration.has_assign() {
-            match CallMatch::new(declaration, call).literal_target() {
-                Some(name) => writes.insert(&name),
-                None => writes.mark_incomplete(),
-            }
-        }
-    };
-    match &head {
-        CallHead::Bare { name, .. } => {
-            for declaration in bare_declarations(resolver, name) {
-                declared_write(&declaration);
-            }
-        },
-        CallHead::Qualified {
-            package,
-            function,
-            access,
-        } => {
-            if let Some(declaration) =
-                resolve_qualified_effects(resolver, package, function, *access, |declaration| {
-                    declaration.writes_names() || declaration.has_eval()
-                })
-                .candidate()
-            {
-                declared_write(declaration);
-            }
-        },
-        CallHead::Undecodable => writes.mark_incomplete(),
-        CallHead::Dynamic => {},
-    }
-    let declarations = head.argument_declarations(resolver.declarations());
-    // The writer check reads only the probed uses, whatever their frame.
-    let uses = JoinedUses::new(
-        call,
-        declarations.into_iter().map(Some),
-        &mut LookupFrames::unknown(),
-    );
-    if writer_argument(call, uses.probed(), |head| match head {
-        CallHead::Bare { name, .. } => {
-            bare_declarations(resolver, &name).any(|declaration| writes_names(&declaration))
-        },
-        CallHead::Qualified {
-            package,
-            function,
-            access,
-        } => resolve_qualified_effects(resolver, &package, &function, access, writes_names)
-            .candidate()
-            .is_some_and(writes_names),
-        CallHead::Undecodable => true,
-        CallHead::Dynamic => false,
-    }) {
-        writes.mark_incomplete();
-    }
-}
-
-/// Without a resolved binding, consider every package's handler for this
-/// name and the `sourceDir()` idiom.
-fn bare_declarations<'a>(
-    resolver: &'a dyn ImportsResolver,
-    name: &str,
-) -> impl Iterator<Item = Cow<'a, Declaration>> {
-    let idiom = source_dir_idiom(name).map(|idiom| Cow::Owned(Declaration::clone(&idiom)));
-    resolver
-        .declarations()
-        .lookup_any(name)
-        .map(Cow::Borrowed)
-        .chain(idiom)
-}
-
-/// An assignment operator called directly as a function.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum AssignmentOperator {
-    /// `<-` or `=`.
-    Local,
-    /// `<<-`.
-    Super,
-}
-
-impl AssignmentOperator {
-    fn from_name(name: &str) -> Option<AssignmentOperator> {
-        match name {
-            "<-" | "=" => Some(AssignmentOperator::Local),
-            "<<-" => Some(AssignmentOperator::Super),
-            _ => None,
-        }
-    }
-}
-
-/// How a call or function-valued argument names a function.
-pub(crate) enum CallHead {
-    /// `f()` and `"f"()` look for a function. `(f)()` reads the value of
-    /// `f` at the inner identifier.
-    Bare {
-        name: HeadName,
-        range: TextRange,
-        kind: UseKind,
-    },
-    /// `pkg::name` or `pkg:::name`, possibly in parentheses.
-    Qualified {
-        package: HeadName,
-        function: HeadName,
-        access: NamespaceAccessKind,
-    },
-    /// A name whose spelling the scan can't decode, such as the escaped
-    /// backtick name `` `\x61ssign` ``. It may name any function.
-    Undecodable,
-    /// Any other callee expression, such as `f()()` or `x$f`.
-    Dynamic,
-}
-
-impl CallHead {
-    /// The syntax-only writer check has no search path, so it considers all
-    /// packages for a bare name. For a qualified name it checks only the
-    /// named package's declarations, without following re-exports.
-    fn argument_declarations<'a>(
-        &self,
-        table: &'a DeclarationTable,
-    ) -> SmallVec<[&'a Declaration; 1]> {
-        let (function, package) = match self {
-            Self::Bare { name, .. } => (name, None),
-            Self::Qualified {
-                package, function, ..
-            } => (function, Some(&**package)),
-            Self::Undecodable | Self::Dynamic => return SmallVec::new(),
-        };
-        table
-            .lookup_argument_uses(function)
-            .filter(|(owner, _)| package.is_none_or(|package| package == *owner))
-            .map(|(_, declaration)| declaration.as_ref())
-            .collect()
-    }
-
-    /// R evaluates `` `<<-`(x, v) `` as `x <<- v`.
-    fn assignment_operator(&self) -> Option<AssignmentOperator> {
-        match self {
-            CallHead::Bare { name: function, .. } | CallHead::Qualified { function, .. } => {
-                AssignmentOperator::from_name(function)
-            },
-            CallHead::Undecodable | CallHead::Dynamic => None,
-        }
-    }
-}
-
-/// A decoded callee name. It borrows the token's text when the spelling
-/// needs no decoding, so recognizing a call's head doesn't allocate.
-pub(crate) enum HeadName {
-    Token(TokenText),
-    Decoded(String),
-}
-
-impl Deref for HeadName {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        match self {
-            HeadName::Token(text) => text,
-            HeadName::Decoded(name) => name,
-        }
-    }
-}
-
-/// What a name's spelling decodes to.
-enum Spelling {
-    Name(HeadName),
-    Undecodable,
-}
-
-pub(crate) fn call_head(call: &RCall) -> CallHead {
-    match call.function() {
-        Ok(func) => function_head(func),
-        Err(_) => CallHead::Dynamic,
-    }
-}
-
-/// Only a direct identifier or string names a callee. Parentheses turn
-/// an identifier into a value read and a string into data.
-pub(super) fn function_head(expr: AnyRExpression) -> CallHead {
-    if matches!(expr, AnyRExpression::RParenthesizedExpression(_)) {
-        return named_head(strip_parentheses(expr), UseKind::Value);
-    }
-    named_head(expr, UseKind::Function)
-}
-
-fn named_head(expr: AnyRExpression, kind: UseKind) -> CallHead {
-    match &expr {
-        AnyRExpression::RNamespaceExpression(namespace) => qualified_head(namespace),
-        AnyRExpression::AnyRValue(AnyRValue::RStringValue(_)) if kind == UseKind::Value => {
-            CallHead::Dynamic
-        },
-        _ => bare_head(&expr, kind),
-    }
-}
-
-impl From<ArgumentUse> for CallHead {
-    fn from(usage: ArgumentUse) -> Self {
-        // Unlike an ordinary value read, `Get` reads the name in a string.
-        bare_head(&usage.site, usage.kind)
-    }
-}
-
-fn bare_head(expr: &AnyRExpression, kind: UseKind) -> CallHead {
-    let spelling = match expr {
-        AnyRExpression::RIdentifier(ident) => identifier_spelling(ident),
-        AnyRExpression::AnyRValue(AnyRValue::RStringValue(string)) => string_spelling(string),
-        _ => None,
-    };
-    match spelling {
-        Some(Spelling::Name(name)) => CallHead::Bare {
-            name,
-            range: expr.syntax().text_trimmed_range(),
-            kind,
-        },
-        Some(Spelling::Undecodable) => CallHead::Undecodable,
-        None => CallHead::Dynamic,
-    }
-}
-
-fn qualified_head(ns_expr: &RNamespaceExpression) -> CallHead {
-    let package = ns_expr
-        .left()
-        .ok()
-        .and_then(|left| selector_spelling(&left));
-    let function = ns_expr
-        .right()
-        .ok()
-        .and_then(|right| selector_spelling(&right));
-    match (package, function) {
-        (Some(Spelling::Name(package)), Some(Spelling::Name(function))) => {
-            let Some(access) = namespace_access_kind(ns_expr) else {
-                return CallHead::Dynamic;
-            };
-            CallHead::Qualified {
-                package,
-                function,
-                access,
-            }
-        },
-        (Some(Spelling::Undecodable), _) | (_, Some(Spelling::Undecodable)) => {
-            CallHead::Undecodable
-        },
-        _ => CallHead::Dynamic,
-    }
-}
-
-fn namespace_access_kind(expr: &RNamespaceExpression) -> Option<NamespaceAccessKind> {
-    match expr.operator().ok()?.kind() {
-        RSyntaxKind::COLON2 => Some(NamespaceAccessKind::Export),
-        RSyntaxKind::COLON3 => Some(NamespaceAccessKind::Internal),
-        _ => None,
-    }
-}
-
-fn selector_spelling(selector: &AnyRSelector) -> Option<Spelling> {
-    match selector {
-        AnyRSelector::RIdentifier(ident) => identifier_spelling(ident),
-        AnyRSelector::RStringValue(s) => string_spelling(s),
-        AnyRSelector::RDots(_) | AnyRSelector::RDotDotI(_) | AnyRSelector::RBogusSelector(_) => {
-            None
-        },
-    }
-}
-
-/// The identifier's text without the backticks that quote it. A name with
-/// an escape is undecodable, as in [`assignment_root()`].
-fn identifier_spelling(ident: &RIdentifier) -> Option<Spelling> {
-    let text = ident.name_token().ok()?.token_text_trimmed();
-    let quoted = text.len() >= TextSize::from(2) && text.starts_with('`') && text.ends_with('`');
-    let text = if quoted {
-        let inner = TextRange::new(TextSize::from(1), text.len() - TextSize::from(1));
-        text.slice(inner)
-    } else {
-        text
-    };
-    if text.contains('\\') {
-        return Some(Spelling::Undecodable);
-    }
-    Some(Spelling::Name(HeadName::Token(text)))
-}
-
-fn string_spelling(s: &RStringValue) -> Option<Spelling> {
-    let token = s.value().ok()?;
-    Some(match decode_string(token.text_trimmed()) {
-        Some(name) => Spelling::Name(HeadName::Decoded(name)),
-        None => Spelling::Undecodable,
-    })
-}
-
-fn for_variable_name(variable: &AnyRForVariable) -> Option<String> {
-    match variable {
-        AnyRForVariable::RIdentifier(ident) => Some(ident.name_text()),
-        AnyRForVariable::RDots(_) => Some(String::from("...")),
-        AnyRForVariable::RDotDotI(ddi) => Some(ddi.syntax().text_trimmed().to_string()),
-        AnyRForVariable::RBogusForVariable(_) => None,
-    }
-}
-
-fn is_super_assignment(bin: &RBinaryExpression) -> bool {
-    let Ok(op) = bin.operator() else {
-        return false;
-    };
-    matches!(
-        op.kind(),
-        RSyntaxKind::SUPER_ASSIGN | RSyntaxKind::SUPER_ASSIGN_RIGHT
-    )
-}
-
 /// A [`SemanticCallKind::Source`] record must match both the file and the
 /// call. One call can source several files, and two calls can source the
 /// same file into different frames.
@@ -1419,29 +860,21 @@ mod tests {
 
     use aether_parser::parse;
     use aether_parser::RParserOptions;
-    use aether_syntax::AnyRExpression;
-    use aether_syntax::RCall;
     use aether_syntax::RFunctionDefinition;
     use biome_rowan::AstNode;
     use biome_rowan::TextRange;
     use biome_rowan::TextSize;
     use url::Url;
 
-    use super::call_head;
     use super::control::LoopVisitor;
     use super::control::ReturnBoundary;
     use super::control::Scan;
     use super::control::Walk;
-    use super::frame_writes;
     use super::invocation::EffectOpKind;
     use super::super_targets;
-    use super::writer_argument;
-    use super::CallHead;
     use super::SemanticIndexBuilder;
     use crate::effects::CalleeOrigin;
     use crate::effects::DeclarationTable;
-    use crate::effects::JoinedUses;
-    use crate::effects::LookupFrames;
     use crate::resolver::ImportedEffects;
     use crate::resolver::SourceContext;
     use crate::resolver::SourceMiss;
@@ -1453,53 +886,9 @@ mod tests {
     use crate::semantic_index::SemanticDiagnostic;
     use crate::semantic_index::UseKind;
     use crate::stubs::bundled_declarations;
-    use crate::stubs::parse_stub;
     use crate::ExportWrites;
     use crate::ImportsResolver;
-    use crate::NoopImportsResolver;
     use crate::SourceResolution;
-
-    #[test]
-    fn writer_probe_visits_each_use_once() {
-        let stub = |statements: &str| {
-            let code = format!("probe <- function(x, y, z) declare(oak({{ {statements} }}))");
-            let stub = parse_stub(&parse(&code, RParserOptions::default()).tree());
-            assert!(stub.diagnostics().is_empty());
-            stub
-        };
-        let first = stub("Get(.(x)); MatchFun(.(y))");
-        let second = stub("if (.(is.character(x))) GetFunction(.(x)); MatchFun(.(y)); Get(.(z))");
-        let table = DeclarationTable::new([("a", &first), ("b", &second)]);
-        let parsed = parse(
-            r#"probe(z = "last", y = sym, x = "first")"#,
-            RParserOptions::default(),
-        );
-        let Some(call) = parsed.tree().syntax().descendants().find_map(RCall::cast) else {
-            panic!("Missing call")
-        };
-        let mut probes = Vec::new();
-        let declarations = call_head(&call).argument_declarations(&table);
-        let uses = JoinedUses::new(
-            &call,
-            declarations.into_iter().map(Some),
-            &mut LookupFrames::unknown(),
-        );
-        assert!(!writer_argument(&call, uses.probed(), |head| {
-            let CallHead::Bare { name, kind, .. } = head else {
-                panic!("Expected a bare name")
-            };
-            probes.push((name.to_string(), kind));
-            false
-        }));
-        probes.sort_by_key(|(name, kind)| (name.clone(), *kind == UseKind::Function));
-        assert_eq!(probes, [
-            (String::from("first"), UseKind::Value),
-            (String::from("first"), UseKind::Function),
-            (String::from("last"), UseKind::Value),
-            (String::from("sym"), UseKind::Value),
-            (String::from("sym"), UseKind::Function),
-        ]);
-    }
 
     #[test]
     fn test_undeclared_local_lookup() {
@@ -1536,19 +925,6 @@ mod tests {
         assert_eq!(&source[Range::<usize>::from(value.range())], "(c)('a.R')");
         assert_eq!(value.name(), "c");
         assert!(!value.continuation().shared().covered());
-    }
-
-    #[test]
-    fn test_frame_writes_suspect_the_source_dir_idiom_as_an_argument() {
-        for call in ["lapply(dirs, sourceDir)", r#"lapply(dirs, "sourceDir")"#] {
-            let tree = parse(call, RParserOptions::default()).tree();
-            let Some(node) = tree.syntax().descendants().find_map(RCall::cast) else {
-                panic!("Missing call")
-            };
-            let expr = AnyRExpression::RCall(node);
-            let resolver = NoopImportsResolver::new(bundled_declarations());
-            assert!(frame_writes(&expr, &resolver).is_incomplete(), "{call}");
-        }
     }
 
     #[test]

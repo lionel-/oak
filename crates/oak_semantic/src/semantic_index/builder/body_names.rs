@@ -1,5 +1,5 @@
 //! The names a lazy body can ask the scan about (see
-//! [`InheritedBindings`](super::scan::InheritedBindings)).
+//! `scan::flow::InheritedBindings`).
 
 use aether_syntax::RSyntaxKind;
 use aether_syntax::RSyntaxNode;

@@ -5,13 +5,21 @@ use std::mem;
 
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
+pub(super) use call::replacement_root;
+pub(super) use call::Actual;
+pub(super) use call::ArgumentEffects;
+pub(super) use call::AttachedPackage;
+pub(super) use call::CallRecord;
+pub(super) use call::PublishedLookup;
+pub(super) use call::SourceDestination;
+pub(super) use call::SourcedFile;
+pub(super) use call::SourcedTarget;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
 use super::scan::BindingSites;
 use super::scan::BodyScan;
-use super::scan::CallRecord;
 use crate::effects::CalleeImport;
 use crate::effects::FrameReads;
 use crate::semantic_index::AmbiguityReason;
@@ -26,6 +34,8 @@ use crate::semantic_index::ScopedUseId;
 use crate::semantic_index::SemanticDiagnostic;
 #[cfg(feature = "testing")]
 use crate::value::Value;
+
+mod call;
 
 /// What the scan and walk decided about written sites, for the walk, a later
 /// scan of a written unit and `finish()` to consume: records keyed by a

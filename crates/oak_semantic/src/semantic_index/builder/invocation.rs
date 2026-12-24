@@ -28,14 +28,14 @@ use smallvec::SmallVec;
 use url::Url;
 
 use super::attaches::OperationInput;
+use super::records::AttachedPackage;
+use super::records::SourceDestination;
+use super::records::SourcedFile;
 use super::scan::frame_identity;
 use super::scan::ActualValue;
-use super::scan::AttachedPackage;
 use super::scan::BoundFormal;
 use super::scan::FlowValue;
 use super::scan::ResultUse;
-use super::scan::SourceDestination;
-use super::scan::SourcedFile;
 use super::scan::VisitedOperands;
 use super::walk::EmittedExports;
 use super::walk::EmittedFile;

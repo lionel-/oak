@@ -9,15 +9,15 @@ use oak_core::syntax_ext::strip_parentheses;
 
 use super::control::LoopVisitor;
 use super::control::Scan;
-use super::frame_writes;
+use super::head::named_head;
 use super::invocation::evaluated_dependency;
 use super::invocation::CallObservations;
-use super::named_head;
 use super::scan::evaluated_block_arguments;
 use super::scan::BackEdge;
 use super::scan::FlowState;
 use super::scan::ScanBindings;
 use super::scan::WrittenScope;
+use super::written_names::frame_writes;
 use super::CallHead;
 use super::SemanticIndexBuilder;
 use crate::declaration::Declaration;
