@@ -1667,6 +1667,38 @@ fn lookup_words_alone_do_not_select_handlers_or_report_shadows() {
     }
 }
 
+/// The callee lookup continues outside the file in both programs. A local
+/// `lapply` that isn't a function covers the name, but R skips it, so it
+/// doesn't end the path.
+#[test]
+fn test_argument_lookups_record_where_the_callee_lookup_continues() {
+    for (code, covered) in [
+        ("lapply <- 1; lapply(y, 't')", true),
+        ("lapply(y, 't')", false),
+    ] {
+        let index = index_with_base(code);
+        let dependencies: Vec<_> = index
+            .callee_dependencies()
+            .iter()
+            .map(|dependency| {
+                let frame = dependency.continuation().shared();
+                (
+                    dependency.name(),
+                    dependency.usage(),
+                    frame.covered(),
+                    frame.ends_path(),
+                )
+            })
+            .collect();
+        assert_eq!(dependencies, [(
+            "lapply",
+            CalleeUsage::Lookups,
+            covered,
+            false
+        )]);
+    }
+}
+
 #[test]
 fn lookup_operations_follow_the_resolved_callee() {
     // These calls affect the file's write summary only at top level. Inside
@@ -2679,6 +2711,89 @@ fn test_a_call_that_returns_early_makes_its_own_write_first() {
         .map(|(scope, id)| &code[Range::from(index.definitions(scope)[id].range())])
         .collect();
     assert_eq!(reaching, ["'p'"]);
+}
+
+/// `leave()` evaluates `repeat {}`, which ends the path before `leave()`
+/// can return early. The scan still matched the call as a live transfer, so
+/// a sourcing file that masks `leave()` can change what runs.
+#[test]
+fn test_a_transfer_counts_when_the_arguments_end_the_path() {
+    let index = index_with_leave("library(leaving); evalq({ leave(repeat {}, 1) })");
+    let dependencies: Vec<_> = index
+        .callee_dependencies()
+        .iter()
+        .map(|dependency| (dependency.name(), dependency.usage()))
+        .collect();
+    assert_eq!(dependencies, [
+        ("library", CalleeUsage::Effects),
+        ("leave", CalleeUsage::Effects),
+    ]);
+}
+
+/// The index records `leave()` twice: once as evaluated at `h()`, where a
+/// sourcing file may mask it, and once for the scan of the body itself.
+#[test]
+fn test_a_transfer_in_a_helper_counts_when_the_arguments_end_the_path() {
+    let code = "library(leaving); h <- function() leave(repeat {}, 1); h()";
+    let index = index_with_leave(code);
+    let dependencies: Vec<_> = index
+        .callee_dependencies()
+        .iter()
+        .map(|dependency| {
+            let evaluated_at = dependency
+                .evaluated_at()
+                .map(|range| &code[Range::from(range)]);
+            (dependency.name(), dependency.usage(), evaluated_at)
+        })
+        .collect();
+    assert_eq!(dependencies, [
+        ("library", CalleeUsage::Effects, None),
+        ("leave", CalleeUsage::Effects, Some("h()")),
+        ("leave", CalleeUsage::Effects, None),
+    ]);
+}
+
+/// Index `code` with a package `leaving`, whose `leave()` evaluates its
+/// first argument in the caller's frame and then makes the enclosing
+/// function or evaluated body return early.
+fn index_with_leave(code: &str) -> SemanticIndex {
+    let Some(base) = stubs::text("base") else {
+        panic!("Missing base stub")
+    };
+    let base = parse_stub(&parse(base, RParserOptions::default()).tree());
+    let source = "leave <- function(expr, value) declare(oak({
+        Eval(.(substitute(expr)), envir = .(parent.frame()))
+        ReturnEarly(.(value))
+    }))";
+    let leaving = parse_stub(&parse(source, RParserOptions::default()).tree());
+    assert_eq!(leaving.diagnostics(), []);
+    let table = DeclarationTable::new([("base", &base), ("leaving", &leaving)]);
+    build_with(code, TableResolver(&table))
+}
+
+/// A sourcing file that masks `return()` changes what runs only if the call
+/// is live and has a function or evaluated body to leave.
+#[test]
+fn test_only_a_live_return_with_a_target_is_a_dependency() {
+    for (code, expected) in [
+        (
+            "f <- function() { return(1); return(2) }",
+            &["return(1)"][..],
+        ),
+        ("return(1)", &[][..]),
+    ] {
+        let index = index_with_base(code);
+        let dependencies: Vec<_> = index
+            .callee_dependencies()
+            .iter()
+            .map(|dependency| (&code[Range::from(dependency.range())], dependency.usage()))
+            .collect();
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|call| (*call, CalleeUsage::Effects))
+            .collect();
+        assert_eq!(dependencies, expected);
+    }
 }
 
 #[test]

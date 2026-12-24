@@ -1,5 +1,6 @@
-//! What the scan decides about one written call. The walk consumes the record,
-//! and the scan also reads parts of it back.
+//! What the scan decides about one written call. The walk consumes the record.
+//! The scan reads back only the argument decisions of calls it has finished
+//! (see [`replacement_root()`]).
 
 use aether_syntax::AnyRExpression;
 use aether_syntax::RArgumentList;
@@ -79,13 +80,24 @@ pub(in crate::semantic_index::builder) struct CallRecord {
 }
 
 impl CallRecord {
-    /// Whether this call's decision relied on its callee's own effects: an
-    /// attach, a `source()`, or a transfer of control. A sourcing file that
-    /// masks the callee can undo each: if it masks `return()` with an
-    /// ordinary function, code the scan treated as unreachable may run.
     pub(in crate::semantic_index::builder) fn consumes_effects(&self) -> bool {
-        self.attach.is_some() || !self.source.is_empty() || self.transfers_control
+        consumes_effects(self.attach.is_some(), &self.source, self.transfers_control)
     }
+}
+
+/// Whether a call's decision relied on its callee's own effects: an
+/// attach, a `source()`, or a transfer of control. A sourcing file that
+/// masks the callee can undo each: if it masks `return()` with an
+/// ordinary function, code the scan treated as unreachable may run.
+///
+/// The walk asks this of a finished [`CallRecord`]. The scan asks it while
+/// the call's facts are still local, for `record_effect_dependency()`.
+pub(in crate::semantic_index::builder) fn consumes_effects(
+    attached: bool,
+    source: &[SourcedFile],
+    transfers_control: bool,
+) -> bool {
+    attached || !source.is_empty() || transfers_control
 }
 
 /// A function lookup at an argument with proven placement, from
@@ -133,7 +145,6 @@ pub(in crate::semantic_index::builder) enum SourceDestination {
 /// One entry per file, with the original `source()` path. Files from the
 /// same directory share that path. If no file resolves, the scan keeps one
 /// entry with `target` set to `None` for diagnostics.
-#[derive(Clone)]
 pub(in crate::semantic_index::builder) struct SourcedFile {
     pub(in crate::semantic_index::builder) coverage: Option<PathCoverage>,
     pub(in crate::semantic_index::builder) path: String,
@@ -144,7 +155,6 @@ pub(in crate::semantic_index::builder) struct SourcedFile {
 /// the file's constants and write summary.
 ///
 /// [`SourceResolution`]: crate::resolver::SourceResolution
-#[derive(Clone)]
 pub(in crate::semantic_index::builder) struct SourcedTarget {
     pub(in crate::semantic_index::builder) url: Url,
     /// Each export's coverage at the `source()` call, not at the end of the

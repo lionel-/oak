@@ -23,11 +23,14 @@ use crate::resolver::SourceContext;
 use crate::resolver::SourceMiss;
 use crate::resolver::SourceResolution;
 use crate::resolver::WriteKinds;
+use crate::semantic_index::builder::attaches::OperationInput;
 use crate::semantic_index::builder::effects_resolve::LocalCompetitor;
+use crate::semantic_index::builder::invocation::InvocationRecord;
 use crate::semantic_index::builder::invocation::ObservedFrame;
 use crate::semantic_index::builder::invocation::ObservedImport;
 use crate::semantic_index::builder::records::AttachedPackage;
 use crate::semantic_index::builder::records::SourceDestination;
+use crate::semantic_index::builder::records::SourcedFile;
 use crate::semantic_index::builder::records::SourcedTarget;
 use crate::semantic_index::builder::SemanticIndexBuilder;
 use crate::semantic_index::AttachSite;
@@ -96,12 +99,64 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         Some(resolved)
     }
 
+    /// Resolve the paths of one `source()` call and keep each with its
+    /// resolution. The walk emits one `Source` semantic call per file from
+    /// them. [`Self::scan_source_call()`] applies what each file writes as it
+    /// goes, so a later callee in this scope sees the sourced names.
+    pub(super) fn scan_sources(
+        &mut self,
+        source: SourceEffect,
+        range: TextRange,
+        coverage: Option<PathCoverage>,
+    ) -> ScannedSource {
+        let SourceEffect { paths, env } = source;
+        let destination = self.source_destination(env);
+        // Attaches in the arguments reach the sourced files but not
+        // the call head. Keep this input separate from the candidates
+        // at the head's offset, and exclude the targets' own effects.
+        let input = self
+            .in_eager_attach_flow()
+            .then(|| self.scan.attached_so_far.operation_input());
+        let single_path = paths.len() == 1;
+        let mut single_file = false;
+        let mut files = Vec::new();
+        for sourced in paths {
+            let (targets, is_file) =
+                self.scan_source_call(&sourced, range, env, destination, coverage);
+            single_file = single_path && is_file;
+
+            // Nothing resolved, so keep the path as written for a consumer
+            // to report. A directory that holds no scanned R files lands
+            // here too.
+            if targets.is_empty() {
+                files.push(SourcedFile {
+                    path: sourced.path,
+                    coverage,
+                    target: None,
+                });
+                continue;
+            }
+
+            files.extend(targets.into_iter().map(|target| SourcedFile {
+                path: sourced.path.clone(),
+                coverage,
+                target: Some(target),
+            }));
+        }
+        ScannedSource {
+            destination,
+            files,
+            input,
+            single_file,
+        }
+    }
+
     /// Resolve one path and apply each target's effects in load order.
     /// A file yields at most one target, a directory one per indexed R
     /// file. An unresolved path or a deferred reload of the file being
     /// indexed yields no targets. The flag is `true` for a file and
     /// `false` for a directory, regardless of the number of targets.
-    pub(super) fn scan_source_call(
+    fn scan_source_call(
         &mut self,
         sourced: &SourcePath,
         source_range: TextRange,
@@ -176,7 +231,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// observed destination the scan can identify. An explicitly untracked
     /// destination accepts no observations. Keep the observations for later
     /// visits in a loop.
-    pub(super) fn scan_observed_imports(&mut self, range: TextRange) {
+    ///
+    /// `sourced` is what this scan resolved for a direct `source()` at the
+    /// call, and `entered` the record of a helper it entered there. A call
+    /// that enters a helper has no declared effects, so at most one is `Some`.
+    pub(in crate::semantic_index::builder) fn scan_observed_imports(
+        &mut self,
+        range: TextRange,
+        sourced: Option<&ScannedSource>,
+        entered: Option<&InvocationRecord>,
+    ) {
         let Some(observations) = self.scan.observed_calls.get(&range) else {
             return;
         };
@@ -187,11 +251,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .imports
             .keys()
             .any(|file| file.frame == ObservedFrame::Global);
-        let destination = self
-            .records
-            .call_records
-            .get(&range)
-            .and_then(|record| record.destination);
+        let destination = sourced.map(|sourced| sourced.destination);
         // The evaluation found the global frame only where the file frame
         // is global, so the check here adds no dependency on loader
         // membership.
@@ -217,10 +277,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let Some(observations) = self.scan.observed_calls.get(&range) else {
             return;
         };
-        let record = self.records.call_records.entry(range).or_default();
-        let resolved: FxHashSet<_> = record
-            .source
+        let resolved: FxHashSet<_> = sourced
             .iter()
+            .flat_map(|sourced| &sourced.files)
             .filter_map(|file| file.target.as_ref().map(|target| &target.url))
             .collect();
         // A helper this scan entered at the call imports into the same
@@ -229,7 +288,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // name still does, even from a file the helper sourced, since an
         // evaluation may source the file again after a later import
         // replaced that name.
-        let entered: FxHashSet<(&Url, &str)> = match &record.invocation {
+        let entered: FxHashSet<(&Url, &str)> = match entered {
             Some(invocation) if global => invocation.exit_imports(),
             _ => FxHashSet::default(),
         };
@@ -682,6 +741,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             self.scan.super_targets.insert(name);
         }
     }
+}
+
+/// What the scan resolved for one `source()` call whose effects it applied,
+/// for the call's `CallRecord` or, in a helper evaluation, for
+/// `record_invocation_source()`. `files` and `input` are the record's
+/// `source` and `operation_input`.
+pub(in crate::semantic_index::builder) struct ScannedSource {
+    pub(in crate::semantic_index::builder) destination: SourceDestination,
+    pub(in crate::semantic_index::builder) files: Vec<SourcedFile>,
+    pub(in crate::semantic_index::builder) input: Option<OperationInput>,
+    pub(in crate::semantic_index::builder) single_file: bool,
 }
 
 /// Both the call and the export must execute. Two partial coverages alone

@@ -23,6 +23,7 @@ use oak_semantic::semantic_index::UseKind;
 use self::Expression as E;
 use self::Lookup as L;
 use crate::common::build_with;
+use crate::common::candidate_packages;
 use crate::resolvers::TestImportsResolver;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,6 +287,22 @@ fn get_publishes_nothing_and_keeps_its_writer_probe() {
             (code, (E::None, L::None))
         );
     }
+}
+
+/// Scanning an identifier records the attaches that reach it, but scanning a
+/// string doesn't. The scan records them separately at a string that names a
+/// function, and not at a string passed as data.
+#[test]
+fn attach_candidates_reach_a_string_that_names_a_function() {
+    let (code, offsets) =
+        strip_markers("if (flag) library(mask)\nlapply(xs, ^\"f\"); lapply(^\"f\", print)");
+    let resolver = TestImportsResolver::with_base().with_exports("mask", &["f"]);
+    let index = build_with(&code, resolver);
+    let candidates: Vec<_> = offsets
+        .iter()
+        .map(|&offset| candidate_packages(&index, offset))
+        .collect();
+    assert_eq!(candidates, [vec!["mask"], vec![]]);
 }
 
 fn contexts(body: &str) -> [String; 3] {

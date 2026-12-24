@@ -5,6 +5,7 @@ use std::mem;
 
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
+pub(super) use call::consumes_effects;
 pub(super) use call::replacement_root;
 pub(super) use call::Actual;
 pub(super) use call::ArgumentEffects;

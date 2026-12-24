@@ -43,6 +43,7 @@ use oak_core::syntax_ext::AnyRStatementExt;
 use oak_core::syntax_ext::RBinaryExpressionExt;
 use oak_core::syntax_ext::RIdentifierExt;
 use rustc_hash::FxHashMap;
+pub(super) use sources::ScannedSource;
 
 use super::attaches::PossibleAttaches;
 use super::control::Cursor;

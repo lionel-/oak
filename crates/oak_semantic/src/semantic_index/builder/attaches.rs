@@ -67,7 +67,8 @@ impl ChosenChains {
 }
 
 /// The attaches reaching a `source()` operation. Until the walk assigns a
-/// rank, the scan keeps this input in the call's `CallRecord`.
+/// rank, the scan keeps this input in the call's `CallRecord` or, for a call
+/// in a helper evaluation, in its `HelperEffect::Source`.
 #[derive(Default)]
 pub(super) struct OperationInput {
     /// The last entry of the chosen order, in [`ChosenChains`].

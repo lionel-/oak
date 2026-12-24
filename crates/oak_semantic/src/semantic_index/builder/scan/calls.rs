@@ -31,7 +31,6 @@ use crate::effects::Lookups;
 use crate::effects::ReturnedOperand;
 use crate::effects::ScopeContext;
 use crate::effects::SelectedEnv;
-use crate::effects::SourceEffect;
 use crate::effects::StaticValue;
 use crate::name_set::NameSet;
 use crate::resolver::ImportsResolver;
@@ -44,9 +43,9 @@ use crate::semantic_index::builder::effects_resolve::EvaluatedExpr;
 use crate::semantic_index::builder::head::function_head;
 use crate::semantic_index::builder::head::CallHead;
 use crate::semantic_index::builder::invocation::HelperEffect;
+use crate::semantic_index::builder::records::consumes_effects;
 use crate::semantic_index::builder::records::AttachedPackage;
 use crate::semantic_index::builder::records::PublishedLookup;
-use crate::semantic_index::builder::records::SourcedFile;
 use crate::semantic_index::builder::written_names::frame_writes;
 use crate::semantic_index::builder::written_names::insert_call_writes;
 use crate::semantic_index::builder::SemanticIndexBuilder;
@@ -96,15 +95,19 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             self.record_skipped_scope(&head, resolution.skipped_scope);
         }
         self.observe_call(call, &resolution);
-        let effects = self.match_with_observations(call, &head, &mut resolution);
+        let mut lookup_sites = Vec::new();
+        let effects = self.match_with_observations(call, &head, &mut resolution, &mut lookup_sites);
         let plan = self.plan_helper_entry(call, &head, &resolution, target);
         let enters = plan.enters();
         let mut visited = plan.visited_actuals();
         if target.is_used() {
             visited.extend(folded_operands(call, &resolution));
         }
-        let mut operands = self.scan_call_effects(call, effects, visited, enters);
-        self.record_effect_dependency(call, &head, &resolution);
+        let (mut operands, consumes_effects) =
+            self.scan_call_effects(call, effects, &lookup_sites, visited, enters);
+        if consumes_effects {
+            self.record_effect_dependency(call, &head, &resolution);
+        }
 
         // `` `<-`(p, v) `` writes `p` like `p <- v`, but the scan
         // records no definition for it. Invalidate the target's value
@@ -114,11 +117,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
 
         let result = self.evaluate_helper(call, plan, &mut operands);
-        // Observed imports at a helper call follow the helper's own
-        // effects, as they follow a direct `source()`.
-        if enters && !self.scan.cursor.dead {
-            self.scan_observed_imports(call.syntax().text_trimmed_range());
-        }
 
         let stored = self.can_store_result(target);
         if !stored && !matches!(target, ResultUse::Operand) {
@@ -174,6 +172,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// callee that another evaluation selected isn't an alternative to its
     /// own.
     ///
+    /// `lookup_sites` receives the sites of the recorded argument lookups, for
+    /// `scan_call_arguments()`. The caller holds them while it scans the
+    /// arguments. Returning them together with `CallEffects` would use more
+    /// stack at each level of nested calls.
+    ///
     /// An observed attach witness explains `resolution`'s attach dispute
     /// only if it supplies an alternative the dispute keeps. The caller goes
     /// on using the `resolution` that the witnesses changed.
@@ -187,6 +190,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         call: &RCall,
         head: &CallHead,
         resolution: &mut CalleeResolution,
+        lookup_sites: &mut Vec<TextRange>,
     ) -> CallEffects {
         let range = call.syntax().text_trimmed_range();
         let observed = if self.scan.invocation.is_some() {
@@ -199,7 +203,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
 
         let (uses, frame_reads) = self.join_argument_uses(call, resolution, observed.as_ref());
-        self.record_argument_lookups(call, resolution, &uses, frame_reads);
+        *lookup_sites = self.record_argument_lookups(call, resolution, &uses, frame_reads);
         let effects = self.resolve_effects(call, head, resolution, &uses, observed.as_ref());
 
         if let Some(observed) = observed {
@@ -210,14 +214,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
     /// Record the function lookups the callee's candidates add at the
     /// arguments, for the walk to publish at the same flow position as the
-    /// argument's ordinary use. An undecodable string names nothing.
+    /// argument's ordinary use. An undecodable string names nothing. Return
+    /// the sites of the recorded lookups.
     fn record_argument_lookups(
         &mut self,
         call: &RCall,
         resolution: &CalleeResolution,
         uses: &JoinedUses,
         frame_reads: FrameReads,
-    ) {
+    ) -> Vec<TextRange> {
         let lookups: Vec<_> = uses
             .published()
             .filter_map(|(usage, possible)| match CallHead::from(usage.clone()) {
@@ -230,8 +235,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             })
             .collect();
         if lookups.is_empty() {
-            return;
+            return Vec::new();
         }
+        let sites = lookups.iter().map(|lookup| lookup.site).collect();
         let entry = self
             .records
             .call_records
@@ -240,6 +246,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         entry.lookups = lookups;
         entry.frame_reads = frame_reads;
         entry.continuation = resolution.continuation;
+        sites
     }
 
     /// A declared result reads the values that `operands` holds for the
@@ -283,17 +290,19 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// these operands once in written order so reading their results
     /// doesn't repeat their effects, and so each reads the writes of the
     /// arguments before it. Return the results left for this call's helper
-    /// entry.
+    /// entry, and whether the call consumed its callee's effects (see
+    /// [`consumes_effects()`]).
     ///
-    /// If the call `enters` a helper, the caller adds the imports observed
-    /// at the call once the helper has run.
+    /// If the call `enters` a helper, `evaluate_helper()` adds the imports
+    /// observed at the call once the helper has run.
     fn scan_call_effects(
         &mut self,
         call: &RCall,
         effects: CallEffects,
+        lookup_sites: &[TextRange],
         mut visited: FxHashSet<TextRange>,
         enters: bool,
-    ) -> VisitedOperands {
+    ) -> (VisitedOperands, bool) {
         let CallEffects {
             effects:
                 Effects {
@@ -342,7 +351,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     self.record_skipped_scope(&function_head(head), skipped);
                 }
                 self.scan_evaluated_in_caller(call, &quoted, &expr, argument);
-                return VisitedOperands::default();
+                return (
+                    VisitedOperands::default(),
+                    consumes_effects(false, &[], transfers_control),
+                );
             },
             Some(EvaluatedExpr::Possible { writes, unplaced }) => {
                 if unplaced {
@@ -376,7 +388,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // `assign("local", local({ ... }))` resolves before the new binding.
         let enclosing = self.scan.visit.enclosing_selection;
         let effect_selection = selection.max(enclosing);
-        let mut operands = self.scan_call_arguments(call, arg_effects, selection, &visited);
+        let mut operands =
+            self.scan_call_arguments(call, arg_effects, selection, &visited, lookup_sites);
 
         let source = match (source, deferred_source) {
             (Some(source), _) => Some(source),
@@ -427,8 +440,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 .return_early = transfer;
         }
 
+        // The arguments can end the path after the call was matched as live.
+        // Its attach and source don't apply, but its transfer still counts.
         if self.scan.cursor.dead {
-            return operands;
+            return (operands, consumes_effects(false, &[], transfers_control));
         }
 
         self.records.has_dynamic_source |= dynamic_source;
@@ -448,6 +463,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         // Relative to paths reaching this call; structural joins account for
         // skipped arms separately. Selecting a handler (even a qualified one)
         // does not prove that the enclosing actual executed as indexed.
+        let attached = attach.is_some();
         if let Some(package) = attach {
             let call_range = call.syntax().text_trimmed_range();
             if !self.resolver.package_exists(&package) {
@@ -468,70 +484,34 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 .attach = Some((attach, coverage));
         }
 
-        // Cache each recognized path with its resolution. The walk reads them
-        // back to emit one `Source` semantic call per file. `scan_source_call()`
-        // applies what each file writes as it goes, so a later callee in this
-        // scope sees the sourced names.
-        let mut unresolved_source = false;
-        if let Some(SourceEffect { paths, env }) = source {
-            let range = call.syntax().text_trimmed_range();
-            let destination = self.source_destination(env);
-            self.records
-                .call_records
-                .entry(range)
-                .or_default()
-                .destination = Some(destination);
-            // Source imports additionally establish bindings and values. Keep
-            // earlier bindings if the callee is uncertain, as it can be in
-            // a loop or an unidentified frame. In `delayedAssign("x", source("a.R"))`,
-            // even a known `source()` may run later or never, so its imports
-            // are only possible writes.
-            let coverage = (effect_selection == EffectSelection::Settled &&
-                !self.scan.visit.in_delayed_value)
-                .then_some(PathCoverage::Full);
-            // Attaches in the arguments reach the sourced files but not
-            // the call head. Keep this input separate from the candidates
-            // at the head's offset, and exclude the targets' own effects.
-            if self.in_eager_attach_flow() {
-                self.records
-                    .call_records
-                    .entry(range)
-                    .or_default()
-                    .operation_input = Some(self.scan.attached_so_far.operation_input());
-            }
-            let single_path = paths.len() == 1;
-            for sourced in paths {
-                let (targets, is_file) =
-                    self.scan_source_call(&sourced, range, env, destination, coverage);
-                let record = self.records.call_records.entry(range).or_default();
-                record.single_file = single_path && is_file;
-                let entries = &mut record.source;
-
-                // Nothing resolved, so keep the path as written for a consumer
-                // to report. A directory that holds no scanned R files lands
-                // here too.
-                if targets.is_empty() {
-                    unresolved_source = true;
-                    entries.push(SourcedFile {
-                        path: sourced.path,
-                        coverage,
-                        target: None,
-                    });
-                    continue;
-                }
-
-                entries.extend(targets.into_iter().map(|target| SourcedFile {
-                    path: sourced.path.clone(),
-                    coverage,
-                    target: Some(target),
-                }));
-            }
-            if self.scan.invocation.is_some() {
-                self.record_invocation_source(range, destination);
-            }
-        }
+        let range = call.syntax().text_trimmed_range();
+        // Source imports additionally establish bindings and values. Keep
+        // earlier bindings if the callee is uncertain, as it can be in
+        // a loop or an unidentified frame. In `delayedAssign("x", source("a.R"))`,
+        // even a known `source()` may run later or never, so its imports
+        // are only possible writes.
+        let coverage = (effect_selection == EffectSelection::Settled &&
+            !self.scan.visit.in_delayed_value)
+            .then_some(PathCoverage::Full);
+        let sourced = source.map(|source| self.scan_sources(source, range, coverage));
+        let files = sourced.as_ref().map_or(&[][..], |sourced| &sourced.files);
+        let unresolved_source = files.iter().any(|file| file.target.is_none());
+        let consumes_effects = consumes_effects(attached, files, transfers_control);
         if !enters {
-            self.scan_observed_imports(call.syntax().text_trimmed_range());
+            self.scan_observed_imports(range, sourced.as_ref(), None);
+        }
+        if let Some(sourced) = sourced {
+            // The walk applies a helper evaluation's effects at the outer
+            // call and never sees the evaluation's own call records.
+            if self.scan.invocation.is_some() {
+                self.record_invocation_source(range, sourced);
+            } else {
+                let record = self.records.call_records.entry(range).or_default();
+                record.destination = Some(sourced.destination);
+                record.source = sourced.files;
+                record.operation_input = sourced.input;
+                record.single_file = sourced.single_file;
+            }
         }
 
         // A failed handler may still have identifiable targets (for example,
@@ -572,7 +552,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             }
             LoopVisitor::<Scan>::return_early(self, transfer);
         }
-        operands
+        (operands, consumes_effects)
     }
 }
 

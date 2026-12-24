@@ -34,6 +34,7 @@ use super::scan::ActualValue;
 use super::scan::BoundFormal;
 use super::scan::FlowValue;
 use super::scan::ResultUse;
+use super::scan::ScannedSource;
 use super::scan::VisitedOperands;
 use super::walk::EmittedExports;
 use super::walk::EmittedFile;
@@ -330,6 +331,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Each entry gets fresh scratch records, so a body entered twice in one
     /// evaluation doesn't add to the sites of its first entry.
     ///
+    /// The imports observed at `call` follow the helper's own effects, as
+    /// they follow a direct `source()`. Add them even if a limit refused the
+    /// entry.
+    ///
     /// Return the helper's result, or an unknown value for a refusal.
     /// Return `None` for an ordinary call or when the arguments make a
     /// planned entry unreachable.
@@ -355,18 +360,33 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             HelperPlan::Enter(entry) => entry,
         };
         let opened_bytes = entry.opened_bytes;
-        let result = self.enter_helper(call, entry, operands);
+        let mut record = None;
+        let result = self.enter_helper(call, entry, operands, &mut record);
         if opened_bytes {
             self.scan.helper_bytes = None;
+        }
+        let range = call.syntax().text_trimmed_range();
+        if !self.scan.cursor.dead {
+            self.scan_observed_imports(range, None, record.as_deref());
+        }
+        if record.is_some() {
+            self.records
+                .call_records
+                .entry(range)
+                .or_default()
+                .invocation = record;
         }
         result
     }
 
+    /// `record` receives the helper's effects if this call starts an
+    /// evaluation that has any.
     fn enter_helper(
         &mut self,
         call: &RCall,
         entry: HelperEntry,
         operands: &mut VisitedOperands,
+        record: &mut Option<Box<InvocationRecord>>,
     ) -> Option<FlowValue> {
         let HelperEntry {
             function,
@@ -409,7 +429,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         };
         let effects_before = self.scan.escaping_effects;
         let result = match entry_attaches {
-            Some(attaches) => self.enter_outer_helper(call, entered, refusals, attaches),
+            Some(attaches) => self.enter_outer_helper(call, entered, refusals, attaches, record),
             None => self.run_entered_helper(entered, refusals),
         };
         Some(self.consume_entry_skip(skip, effects_before, result))
@@ -483,8 +503,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         Ok(())
     }
 
-    /// Evaluate a helper at a call outside any evaluation, with a record of
-    /// its effects for the walk to apply at `call`. The helpers its
+    /// Evaluate a helper at a call outside any evaluation. `record` receives
+    /// its effects, if any, for the walk to apply at `call`. The helpers its
     /// evaluation enters join that record (see `run_entered_helper()`).
     fn enter_outer_helper(
         &mut self,
@@ -492,6 +512,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         entered: EnteredHelper,
         refusals: u32,
         entry_attaches: OperationInput,
+        record: &mut Option<Box<InvocationRecord>>,
     ) -> FlowValue {
         let outer_writes = std::mem::take(&mut self.scan.bound_so_far.writes);
         let entry_chain = self.scan.attached_so_far.chain_end();
@@ -537,11 +558,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         {
             self.records.retained_exit_attaches += chosen_at_exit.len();
         }
-        self.records
-            .call_records
-            .entry(call.syntax().text_trimmed_range())
-            .or_default()
-            .invocation = Some(Box::new(InvocationRecord {
+        *record = Some(Box::new(InvocationRecord {
             effects,
             origins: writes.finish(exit),
             chosen_at_exit,
@@ -669,8 +686,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     /// Keep the head lookup of `call`, a call in the body of the helper
-    /// being evaluated, when the evaluation consumed the call's own effects
-    /// (see `CallRecord::consumes_effects()`).
+    /// being evaluated. The caller checks that the evaluation consumed the
+    /// call's own effects (see `consumes_effects()`).
     pub(super) fn record_effect_dependency(
         &mut self,
         call: &RCall,
@@ -687,14 +704,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             return;
         };
         let call_range = call.syntax().text_trimmed_range();
-        let consumes_effects = self
-            .records
-            .call_records
-            .get(&call_range)
-            .is_some_and(|record| record.consumes_effects());
-        if !consumes_effects {
-            return;
-        }
         let Some(invocation) = &mut self.scan.invocation else {
             return;
         };
@@ -886,19 +895,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Only `source()` groups generated by helper evaluation count. Charge
     /// the whole group after applying its targets, even if it costs more
     /// than the remaining allowance. The limit applies at the next entry.
-    pub(super) fn record_invocation_source(
-        &mut self,
-        range: TextRange,
-        destination: SourceDestination,
-    ) {
-        let Some(record) = self.records.call_records.get_mut(&range) else {
-            return;
-        };
-        // Copy rather than move: `record_effect_dependency()` runs after the
-        // call's effects and reads `consumes_effects()` from these files.
-        let files = record.source.clone();
-        let input = record.operation_input.take();
-        let single_file = record.single_file;
+    pub(super) fn record_invocation_source(&mut self, range: TextRange, sourced: ScannedSource) {
+        let ScannedSource {
+            destination,
+            files,
+            input,
+            single_file,
+        } = sourced;
         let charge = expansion_charge(&files);
         self.scan.expansion_remaining = self.scan.expansion_remaining.saturating_sub(charge);
         let effect = match destination {

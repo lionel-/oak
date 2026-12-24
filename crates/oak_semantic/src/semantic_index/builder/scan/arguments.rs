@@ -110,6 +110,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             Some(arguments),
             EffectSelection::Settled,
             &FxHashSet::default(),
+            &[],
         );
     }
 
@@ -139,12 +140,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// ranges without surrounding parentheses. A delayed or disputed
     /// argument supplies no operand and doesn't qualify for this exception
     /// to delayed writes.
+    ///
+    /// `lookup_sites` are the arguments the callee's candidates look up as
+    /// functions (see `match_with_observations()`).
     pub(super) fn scan_call_arguments(
         &mut self,
         call: &RCall,
         arguments: Option<Vec<ArgumentEffect>>,
         selection: EffectSelection,
         visited: &FxHashSet<TextRange>,
+        lookup_sites: &[TextRange],
     ) -> VisitedOperands {
         let mut operands = VisitedOperands::default();
         let Ok(args) = call.arguments() else {
@@ -161,12 +166,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             visited.contains(&range).then_some(range)
         };
         let items = args.items();
-        let string_sites: Vec<_> = self
-            .records
-            .call_records
-            .get(&call.syntax().text_trimmed_range())
-            .map(|record| record.lookups.iter().map(|lookup| lookup.site).collect())
-            .unwrap_or_default();
         let Some(arguments) = arguments else {
             for arg in items.iter().flatten() {
                 if let Some(value) = arg.value() {
@@ -179,7 +178,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     if let (Some(range), Some(result)) = (wanted, result) {
                         operands.insert(range, result);
                     }
-                    self.record_string_lookup(&value, &string_sites);
+                    self.record_string_lookup(&value, lookup_sites);
                 }
             }
             return operands;
@@ -288,7 +287,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         stdext::soft_assert!(returned.is_none());
                         // The walk records lookups only at ordinary arguments.
                         if actual.effect.is_none() {
-                            this.record_string_lookup(&value, &string_sites);
+                            this.record_string_lookup(&value, lookup_sites);
                         }
                     }
                     this.exit_if_competitor_forces(&value, actual);
