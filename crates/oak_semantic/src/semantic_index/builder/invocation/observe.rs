@@ -126,7 +126,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// imports of the body that may supply their name where the body
     /// returns, for the enclosing body's own scan of that call (see
     /// `scan_observed_imports()`). The outermost call needs none, since the
-    /// walk replays its record. Imports made before `body_start` can still
+    /// walk applies its effects. Imports made before `body_start` can still
     /// reach the exit, but they don't belong to `call`.
     ///
     /// Keep only the names that reach the exit. In `source('a.R');

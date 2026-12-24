@@ -174,7 +174,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     },
                 }
 
-                self.walk_semantic_call(call, record);
+                self.apply_call_effects(call, record);
             },
             AnyRExpression::RSubset(subset) => {
                 if let Ok(object) = subset.function() {

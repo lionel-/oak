@@ -253,7 +253,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     /// Only fully covered attaches join the chosen order (see
-    /// [`Self::replayed_attach_region()`]). An unconfirmed
+    /// [`Self::helper_attach_region()`]). An unconfirmed
     /// attach can still mask a callee but cannot witness a diagnostic, and
     /// it may attach a package other than `package`. An attach of a package
     /// already attached on every path leaves it in place, so it cannot

@@ -43,7 +43,7 @@ use crate::semantic_index::builder::effects_resolve::EffectSelection;
 use crate::semantic_index::builder::effects_resolve::EvaluatedExpr;
 use crate::semantic_index::builder::head::function_head;
 use crate::semantic_index::builder::head::CallHead;
-use crate::semantic_index::builder::invocation::EffectOpKind;
+use crate::semantic_index::builder::invocation::HelperEffect;
 use crate::semantic_index::builder::records::AttachedPackage;
 use crate::semantic_index::builder::records::PublishedLookup;
 use crate::semantic_index::builder::records::SourcedFile;
@@ -104,7 +104,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             visited.extend(folded_operands(call, &resolution));
         }
         let mut operands = self.scan_call_effects(call, effects, visited, enters);
-        self.record_evaluated_effects(call, &head, &resolution);
+        self.record_effect_dependency(call, &head, &resolution);
 
         // `` `<-`(p, v) `` writes `p` like `p <- v`, but the scan
         // records no definition for it. Invalidate the target's value
@@ -460,7 +460,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 package: package.into_boxed_str(),
                 occurrence,
             };
-            self.record_invocation_op(|| EffectOpKind::Attach(smallvec![attach.clone()]));
+            self.record_helper_effect(|| HelperEffect::Attach(smallvec![attach.clone()]));
             self.records
                 .call_records
                 .entry(call_range)
@@ -503,9 +503,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             for sourced in paths {
                 let (targets, is_file) =
                     self.scan_source_call(&sourced, range, env, destination, coverage);
-                let call = self.records.call_records.entry(range).or_default();
-                call.single_file = single_path && is_file;
-                let entries = &mut call.source;
+                let record = self.records.call_records.entry(range).or_default();
+                record.single_file = single_path && is_file;
+                let entries = &mut record.source;
 
                 // Nothing resolved, so keep the path as written for a consumer
                 // to report. A directory that holds no scanned R files lands

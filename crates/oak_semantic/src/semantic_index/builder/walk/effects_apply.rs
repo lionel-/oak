@@ -14,13 +14,12 @@ use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 use url::Url;
 
-use crate::effects::AssignBinding;
 use crate::resolver::ExportFact;
 use crate::resolver::ImportsResolver;
 use crate::semantic_index::builder::attaches::OperationInput;
 use crate::semantic_index::builder::control::LoopVisitor;
 use crate::semantic_index::builder::control::Walk;
-use crate::semantic_index::builder::invocation::EffectOpKind;
+use crate::semantic_index::builder::invocation::HelperEffect;
 use crate::semantic_index::builder::invocation::InvocationRecord;
 use crate::semantic_index::builder::invocation::ObservedFrame;
 use crate::semantic_index::builder::invocation::ObservedImport;
@@ -49,7 +48,7 @@ use crate::use_def_map::WriteRank;
 
 impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     // Handle effects recognised by the scan and emit semantic calls
-    pub(super) fn walk_semantic_call(&mut self, call: &aether_syntax::RCall, record: CallRecord) {
+    pub(super) fn apply_call_effects(&mut self, call: &aether_syntax::RCall, record: CallRecord) {
         let CallRecord {
             attach,
             source,
@@ -68,16 +67,21 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         } = record;
 
         if let Some((attach, coverage)) = attach {
-            self.walk_attach_call(call, attach, coverage);
+            self.apply_attach(call, attach, coverage);
         }
         if !source.is_empty() {
-            self.walk_source_call(call, source, single_file, destination, operation_input);
+            self.apply_source(call, source, single_file, destination, operation_input);
         }
+        // `assign("x", value)` binds `x` in the current scope, the same as `x <-
+        // value` would. We record a `DefinitionKind::Assign` def so it feeds the
+        // use-def map, `exports()`, and goto exactly like a syntactic assignment.
+        // The name is not chased to its value, so an `assign("f", local)` def
+        // carries no NSE, just like `f <- local`.
         if !assign.is_empty() {
-            self.walk_assign_call(call, assign);
+            self.add_assign_definitions(&AnyRExpression::RCall(call.clone()), assign);
         }
         if let Some(invocation) = invocation {
-            self.replay_invocation(call, *invocation);
+            self.apply_helper_effects(call, *invocation);
         }
         // Evaluating the enclosing helper at a call site can resolve files
         // that the body's own scan misses. Add their possible imports last
@@ -91,7 +95,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
-    fn walk_attach_call(
+    fn apply_attach(
         &mut self,
         call: &aether_syntax::RCall,
         attach: AttachedPackage,
@@ -157,7 +161,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     //
     // Reuse the scan's targets so the walk doesn't have to extract paths
     // or resolve files again.
-    fn walk_source_call(
+    fn apply_source(
         &mut self,
         call: &aether_syntax::RCall,
         sourced: Vec<SourcedFile>,
@@ -179,8 +183,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///
     /// An observation adds possible `Import` definitions to the current
     /// scope or the body's global view, not another `Source` record or
-    /// operation rank. Replay at the helper call accounts for the packages
-    /// the file attaches.
+    /// operation rank. Applying the helper's effects at its call accounts for
+    /// the packages the file attaches.
     fn add_observed_imports(&mut self, call: &aether_syntax::RCall, observed: Vec<ObservedImport>) {
         for ObservedImport { file, names } in observed {
             let destination = match file.frame {
@@ -228,8 +232,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
     /// Each target of one `source()` gets a `Source` slot, imports into
     /// `owner` and any attaches it forwards. At load time the targets share
-    /// a rank, which this returns. During replay, `call` is the helper call
-    /// and `replay` describes the call in the helper's body.
+    /// a rank, which this returns. When the walk applies a helper's effects,
+    /// `call` is the helper call and `context` describes the `source()` call in
+    /// the helper's body.
     fn emit_source_operation(
         &mut self,
         call: &aether_syntax::RCall,
@@ -237,7 +242,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         single_file: bool,
         owner: ImportOwner,
         input: Option<OperationInput>,
-        mut replay: Option<SourceReplay<'_>>,
+        mut context: Option<HelperSourceContext<'_>>,
     ) -> Option<SourceRank> {
         let range = call.syntax().text_trimmed_range();
         // For a body's global view, keep the call's syntactic scope, even
@@ -274,7 +279,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             single_file &&
                 owner_scope == Some(ScopeId::from(0)) &&
                 self.walk.loops == 0 &&
-                !replay.as_ref().is_some_and(|replay| replay.in_loop) &&
+                !context.as_ref().is_some_and(|context| context.in_loop) &&
                 !self.walk.cursor.dead
         });
 
@@ -308,17 +313,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             else {
                 continue;
             };
-            stdext::soft_assert!(
-                matches!(exports, EmittedExports::Replayed(_)) == replay.is_some()
-            );
+            stdext::soft_assert!(matches!(exports, EmittedExports::Helper(_)) == context.is_some());
 
             for (name, write, helper_write) in exports.into_writes() {
                 let proof = callees.get(&name);
                 let id = self.add_import(call, owner, &file, &name, write);
-                if let (Some(replay), Some(helper_write), Some((_, definition))) =
-                    (replay.as_mut(), helper_write, id)
+                if let (Some(context), Some(helper_write), Some((_, definition))) =
+                    (context.as_mut(), helper_write, id)
                 {
-                    replay.writes.bind_import(helper_write, definition);
+                    context.writes.bind_import(helper_write, definition);
                 }
                 // `record_source_resolution()` kept only the proofs that
                 // hold in the destination.
@@ -331,9 +334,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             // as an `Attach` in this `source()` call's scope so import resolution
             // handles it like a local `library()` call.
             for attach in attaches {
-                let region = match &replay {
-                    Some(replay) => {
-                        self.replayed_attach_region(attach.occurrence, replay.chosen_at_exit)
+                let region = match &context {
+                    Some(context) => {
+                        self.helper_attach_region(attach.occurrence, context.chosen_at_exit)
                     },
                     None => self.attach_region(attach.occurrence, coverage),
                 };
@@ -378,19 +381,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
     }
 
-    // `assign("x", value)` binds `x` in the current scope, the same as `x <-
-    // value` would. We record a `DefinitionKind::Assign` def so it feeds the
-    // use-def map, `exports()`, and goto exactly like a syntactic assignment.
-    // The name is not chased to its value, so an `assign("f", local)` def
-    // carries no NSE, just like `f <- local`.
-    fn walk_assign_call(
-        &mut self,
-        call: &aether_syntax::RCall,
-        bindings: Vec<(AssignBinding, Option<PathCoverage>)>,
-    ) {
-        self.add_assign_definitions(&AnyRExpression::RCall(call.clone()), bindings);
-    }
-
     /// Emit the `Assign` definition for a binding operator (e.g. `x %<>% f()`) the
     /// scan recognized, after its operands were collected as uses.
     pub(super) fn walk_assign_operator(&mut self, bin: &RBinaryExpression) {
@@ -403,34 +393,33 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         self.add_assign_definitions(&AnyRExpression::RBinaryExpression(bin.clone()), bindings);
     }
 
-    /// Emit at `call` the operations the scan recorded for the helper it
+    /// Apply at `call` the effects the scan recorded for the helper it
     /// evaluated there, then set the caller's flow from the writes that
     /// reach the helper's exit and each ranked `source()`.
     ///
     /// The emitted imports publish their definitions once each, in
-    /// operation order, but leave the flow as it was before the call. So
+    /// recorded order, but leave the flow as it was before the call. So
     /// the rows recorded at the ranked calls still hold the caller's
     /// bindings from before the call, and the projection sets both the rows
     /// and the flow after the call from those.
-    fn replay_invocation(&mut self, call: &RCall, record: InvocationRecord) {
+    fn apply_helper_effects(&mut self, call: &RCall, record: InvocationRecord) {
         let InvocationRecord {
-            ops,
+            effects,
             mut origins,
             chosen_at_exit,
         } = record;
         let owner = self.invocation_owner();
         let mut ranks: Vec<(SourceRank, WriteRank)> = Vec::new();
         let range = call.syntax().text_trimmed_range();
-        for kind in ops {
-            match kind {
-                EffectOpKind::Attach(attaches) => {
+        for effect in effects {
+            match effect {
+                HelperEffect::Attach(attaches) => {
                     for attach in attaches {
-                        let region =
-                            self.replayed_attach_region(attach.occurrence, &chosen_at_exit);
+                        let region = self.helper_attach_region(attach.occurrence, &chosen_at_exit);
                         self.push_attach(attach, region, range);
                     }
                 },
-                EffectOpKind::Source {
+                HelperEffect::Source {
                     files,
                     input,
                     single_file,
@@ -439,7 +428,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     rank,
                 } => {
                     stdext::soft_assert!(self.import_owner(Some(destination)) == owner);
-                    let replay = SourceReplay {
+                    let context = HelperSourceContext {
                         chosen_at_exit: &chosen_at_exit,
                         in_loop,
                         writes: &mut origins,
@@ -450,7 +439,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         single_file,
                         owner,
                         input,
-                        Some(replay),
+                        Some(context),
                     );
                     match (emitted, rank) {
                         (Some(emitted), Some(rank)) => ranks.push((emitted, rank)),
@@ -460,7 +449,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         ),
                     }
                 },
-                EffectOpKind::DeferredWrite { write, name, range } => {
+                HelperEffect::DeferredWrite { write, name, range } => {
                     let definition = self.deferred_write_definition(&name, range);
                     origins.bind_deferred(write, definition);
                 },
@@ -541,9 +530,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
     /// Treat an attach in the chosen order at the helper's exit as an
     /// attach at the outer call. Other attaches have no known region there.
-    /// Replay needs no coverage argument because `record_attach()` adds
+    /// This needs no coverage argument because `record_attach()` adds
     /// only fully covered attaches to the chosen order.
-    fn replayed_attach_region(
+    fn helper_attach_region(
         &self,
         occurrence: AttachOccurrence,
         chosen_at_exit: &FxHashSet<AttachOccurrence>,
@@ -556,7 +545,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 }
 
 /// A [`SourcedFile`] with the information the walk needs to publish its
-/// exports, either directly or when replaying a helper call.
+/// exports, either directly or when applying a helper's effects.
 pub(in crate::semantic_index::builder) struct EmittedFile {
     path: String,
     coverage: Option<PathCoverage>,
@@ -576,9 +565,9 @@ pub(in crate::semantic_index::builder) enum EmittedExports {
     Direct(Vec<(String, Option<PathCoverage>)>),
     /// For a `source()` in a helper, the walk publishes definitions without
     /// changing the caller's flow. Once all definitions are available,
-    /// [`SemanticIndexBuilder::replay_invocation()`] applies the writes that
+    /// [`SemanticIndexBuilder::apply_helper_effects()`] applies the writes that
     /// reach each ranked call and the helper's exit.
-    Replayed(RecordedExports),
+    Helper(RecordedExports),
 }
 
 impl EmittedFile {
@@ -601,8 +590,8 @@ impl EmittedFile {
 }
 
 impl EmittedExports {
-    /// Each export's name and effect on the flow. During replay, the ID links
-    /// the import definition to the write recorded by the scan.
+    /// Each export's name and effect on the flow. For [`Self::Helper`], the ID
+    /// links the import definition to the write recorded by the scan.
     fn into_writes(self) -> impl Iterator<Item = (String, Write, Option<HelperWriteId>)> {
         match self {
             Self::Direct(exports) => Either::Left(
@@ -610,7 +599,7 @@ impl EmittedExports {
                     .into_iter()
                     .map(|(name, coverage)| (name, Write::Immediate(coverage), None)),
             ),
-            Self::Replayed(exports) => Either::Right(
+            Self::Helper(exports) => Either::Right(
                 exports
                     .into_writes()
                     .map(|(name, id)| (name, Write::PublishOnly, Some(id))),
@@ -632,7 +621,7 @@ enum ImportOwner {
 
 /// What [`SemanticIndexBuilder::emit_source_operation()`] needs to emit a
 /// `source()` of a helper at its call.
-struct SourceReplay<'a> {
+struct HelperSourceContext<'a> {
     /// The attaches still in effect when the helper returns.
     chosen_at_exit: &'a FxHashSet<AttachOccurrence>,
     in_loop: bool,

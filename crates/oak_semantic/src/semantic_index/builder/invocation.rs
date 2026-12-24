@@ -4,7 +4,7 @@
 //!
 //! The record includes attaches and global `source()` calls. Even when the
 //! caller doesn't receive a file's imports, the packages it attaches still
-//! reach the search path. The walk emits the operations once, in order, and
+//! reach the search path. The walk applies the effects once, in order, and
 //! then sets the caller's flow from the writes the scan tracked for each
 //! name (see [`WriteOrigins`]).
 
@@ -67,7 +67,7 @@ mod observe;
 /// The evaluation the scan is running, with its scratch state. Nothing here
 /// outlives the evaluation except what [`InvocationRecord`] keeps.
 pub(super) struct ActiveInvocation {
-    ops: Vec<EffectOpKind>,
+    effects: Vec<HelperEffect>,
     writes: HelperWrites,
     /// The helpers being evaluated, outermost first.
     active: Vec<ActiveEntry>,
@@ -75,18 +75,18 @@ pub(super) struct ActiveInvocation {
     consumed: ConsumedLookups,
 }
 
-/// The operations of one invocation in the order the scan made them, and
+/// The effects of one invocation in the order the scan recorded them, and
 /// the writes that reach the helper's exit and its ranked `source()` calls.
 ///
 /// A helper and all helpers entered while scanning its body share one
-/// record. The walk replays their operations at the outer call.
+/// record. The walk applies their effects at the outer call.
 pub(super) struct InvocationRecord {
-    pub(super) ops: Vec<EffectOpKind>,
+    pub(super) effects: Vec<HelperEffect>,
     pub(super) origins: WriteOrigins,
     /// The attach occurrences the helper added to the chosen order that are
     /// still in it where the helper returns. Only the part of the order
     /// after body entry is kept: the order at entry is a prefix of the
-    /// order on every path through the body, and replay asks only about
+    /// order on every path through the body, and the walk asks only about
     /// the helper's own attaches. Any other attach made by the helper holds
     /// only on some paths. Where an inner branch ended is a body offset,
     /// which means nothing at the outer call, so its region becomes
@@ -131,9 +131,9 @@ struct ConsumedLookups {
     produced_outside: Vec<CalleeImport>,
 }
 
-pub(super) enum EffectOpKind {
+pub(super) enum HelperEffect {
     /// One attach for `library()`, or all the attaches in load order for
-    /// `source()` into a private or untracked frame. Replay forwards these
+    /// `source()` into a private or untracked frame. The walk forwards these
     /// attaches to the caller but not the files' imports. If the frame is
     /// untracked, the imports may still be visible to the caller at runtime.
     Attach(SmallVec<[AttachedPackage; 1]>),
@@ -234,7 +234,7 @@ impl Drop for ExpansionAllowanceGuard {
 /// Charge one unit per `source()` group, one per target and one per
 /// exported name. An unresolved path counts as a target. Repeated files
 /// count again, including their exports. A `source()` into a private or
-/// untracked frame costs the same, although the walk replays at most its
+/// untracked frame costs the same, although the walk applies at most its
 /// attaches.
 fn expansion_charge(files: &[SourcedFile]) -> u32 {
     let entries = saturating_u32(files.len());
@@ -317,13 +317,13 @@ impl HelperPlan {
 
 impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Evaluate a known helper in the caller's flow so later code sees its
-    /// global imports and attaches. The walk replays those effects at `call`.
+    /// global imports and attaches. The walk applies those effects at `call`.
     ///
     /// The walk indexes the body's sites at the definition, from the body's
     /// own lazy scan. Use scratch records here so evaluating a call doesn't
     /// overwrite those sites. Only the dynamic source and attach flags pass
     /// from the scratch records to the file's records. The scan separately
-    /// keeps the flow after the call, the operations for replay, the lookups
+    /// keeps the flow after the call, the effects for the walk, the lookups
     /// the evaluation consumed and the observations for the body's own scan
     /// (`observed_calls`).
     ///
@@ -336,7 +336,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///
     /// If the bodies entered for one outer call exceed the allowance
     /// (default [`HELPER_ALLOWANCE`]), the entry that would exceed it adds
-    /// no operation, as for an unannotated function. Oak misses writes that
+    /// no effect, as for an unannotated function. Oak misses writes that
     /// only evaluation would reveal, such as imports from a file sourced by
     /// the helper. Writes the file's own scan records for the helper, such
     /// as `<<-`, still count.
@@ -484,7 +484,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     /// Evaluate a helper at a call outside any evaluation, with a record of
-    /// its operations for the walk to replay at `call`. The helpers its
+    /// its effects for the walk to apply at `call`. The helpers its
     /// evaluation enters join that record (see `run_entered_helper()`).
     fn enter_outer_helper(
         &mut self,
@@ -496,7 +496,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let outer_writes = std::mem::take(&mut self.scan.bound_so_far.writes);
         let entry_chain = self.scan.attached_so_far.chain_end();
         self.scan.invocation = Some(ActiveInvocation {
-            ops: Vec::new(),
+            effects: Vec::new(),
             writes: HelperWrites::new(),
             active: Vec::new(),
             consumed: ConsumedLookups {
@@ -511,7 +511,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let invocation = self.scan.invocation.take();
         let exit = std::mem::replace(&mut self.scan.bound_so_far.writes, outer_writes);
         let Some(ActiveInvocation {
-            ops,
+            effects,
             writes,
             active,
             consumed,
@@ -522,7 +522,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         stdext::soft_assert!(active.is_empty());
         self.record_callee_imports(consumed.produced_outside);
         self.records.record_evaluated_dependencies(consumed.in_body);
-        if ops.is_empty() {
+        if effects.is_empty() {
             return result;
         }
         // Every path through the body extends the chosen order at entry,
@@ -542,7 +542,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .entry(call.syntax().text_trimmed_range())
             .or_default()
             .invocation = Some(Box::new(InvocationRecord {
-            ops,
+            effects,
             origins: writes.finish(exit),
             chosen_at_exit,
         }));
@@ -550,7 +550,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     /// Push this body onto the active stack for recursion and depth checks.
-    /// Its operations share the outer call's replay order, but its sites
+    /// Its effects share the outer call's recorded order, but its sites
     /// go into fresh scratch records. Only the dynamic source and attach
     /// flags pass from those records to the caller's records.
     ///
@@ -586,7 +586,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .scan
             .invocation
             .as_mut()
-            .and_then(|record| record.active.pop());
+            .and_then(|invocation| invocation.active.pop());
         if let (Some(_), Some(body_start)) = (&entry, body_start) {
             self.observe_exit_imports(call, body_start);
         }
@@ -671,7 +671,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Keep the head lookup of `call`, a call in the body of the helper
     /// being evaluated, when the evaluation consumed the call's own effects
     /// (see `CallRecord::consumes_effects()`).
-    pub(super) fn record_evaluated_effects(
+    pub(super) fn record_effect_dependency(
         &mut self,
         call: &RCall,
         head: &CallHead,
@@ -691,7 +691,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             .records
             .call_records
             .get(&call_range)
-            .is_some_and(|call| call.consumes_effects());
+            .is_some_and(|record| record.consumes_effects());
         if !consumes_effects {
             return;
         }
@@ -848,21 +848,21 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         invocation.writes.leave_loop(header, &mut exits);
     }
 
-    pub(super) fn record_invocation_op(&mut self, kind: impl FnOnce() -> EffectOpKind) {
+    pub(super) fn record_helper_effect(&mut self, effect: impl FnOnce() -> HelperEffect) {
         let Some(invocation) = self.scan.invocation.as_mut() else {
             return;
         };
-        // Both operations recorded here can affect lookup outside the
+        // Both effects recorded here can affect lookup outside the
         // helper. A package attach changes the search path and a global
         // `source()` can write to the global frame.
         self.scan.escaping_effects += 1;
-        invocation.ops.push(kind());
+        invocation.effects.push(effect());
     }
 
     /// A `<<-` adds a possible write on this path without replacing earlier
-    /// writes. Replay uses `name` and `range` to find its deferred definition.
+    /// writes. The walk uses `name` and `range` to find its deferred definition.
     ///
-    /// Bypass [`Self::record_invocation_op()`] to avoid counting the write
+    /// Bypass [`Self::record_helper_effect()`] to avoid counting the write
     /// twice. `scan_assignment()` counts it when it invalidates the target.
     pub(super) fn record_invocation_deferred_write(&mut self, name: &str, range: TextRange) {
         let Some(invocation) = self.scan.invocation.as_mut() else {
@@ -871,7 +871,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let write = invocation
             .writes
             .record_deferred(&mut self.scan.bound_so_far.writes, name);
-        invocation.ops.push(EffectOpKind::DeferredWrite {
+        invocation.effects.push(HelperEffect::DeferredWrite {
             write,
             name: name.to_string(),
             range,
@@ -880,7 +880,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
     /// Append the `source()` the scan just resolved at `range` to the
     /// active invocation. The walk takes the attach input from the
-    /// operation, since the walk never visits the call's own site in the
+    /// effect, since the walk never visits the call's own site in the
     /// file's flow.
     ///
     /// Only `source()` groups generated by helper evaluation count. Charge
@@ -894,14 +894,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let Some(record) = self.records.call_records.get_mut(&range) else {
             return;
         };
-        // Copy rather than move: `record_evaluated_effects()` runs after the
+        // Copy rather than move: `record_effect_dependency()` runs after the
         // call's effects and reads `consumes_effects()` from these files.
         let files = record.source.clone();
         let input = record.operation_input.take();
         let single_file = record.single_file;
         let charge = expansion_charge(&files);
         self.scan.expansion_remaining = self.scan.expansion_remaining.saturating_sub(charge);
-        let kind = match destination {
+        let effect = match destination {
             SourceDestination::FileFrame | SourceDestination::DeferredGlobal => {
                 self.observe_imports(range, ObservedFrame::Global, &files);
                 // The walk ranks the call at load time (see
@@ -920,12 +920,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     .into_iter()
                     .map(|file| {
                         EmittedFile::new(file, |url, exports| {
-                            EmittedExports::Replayed(source.record_target(url.clone(), exports))
+                            EmittedExports::Helper(source.record_target(url.clone(), exports))
                         })
                     })
                     .collect();
                 let rank = source.rank();
-                EffectOpKind::Source {
+                HelperEffect::Source {
                     in_loop: invocation.writes.in_loop(),
                     rank,
                     files,
@@ -952,7 +952,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 // escape the frame. If the destination is untracked or a
                 // file is unresolved, we can't rule out other such writes.
                 // Count that possibility here only if there's no package
-                // attach for `record_invocation_op()` to count.
+                // attach for `record_helper_effect()` to count.
                 let may_escape = destination == SourceDestination::Untracked ||
                     files.iter().any(|file| file.target.is_none());
                 let mut attaches: SmallVec<[AttachedPackage; 1]> = files
@@ -966,13 +966,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     }
                     return;
                 }
-                // The record keeps the list until the walk replays the call,
+                // The record keeps the list until the walk applies the effect,
                 // and collecting it can reserve almost twice its length.
                 attaches.shrink_to_fit();
-                EffectOpKind::Attach(attaches)
+                HelperEffect::Attach(attaches)
             },
         };
-        self.record_invocation_op(|| kind);
+        self.record_helper_effect(|| effect);
     }
 }
 

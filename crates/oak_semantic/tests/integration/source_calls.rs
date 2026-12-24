@@ -673,7 +673,7 @@ fn assert_call_rows(resolver: impl Fn() -> TestImportsResolver, programs: &[(&st
 }
 
 /// With `local = TRUE`, the file's imports stay in the helper, but package
-/// attaches affect the global search path. At `f()`, the walk replays the
+/// attaches affect the global search path. At `f()`, the walk applies the
 /// attaches in load order without adding a `Source` slot or operation.
 #[test]
 fn test_a_private_source_in_a_helper_forwards_only_attaches() {
@@ -1030,7 +1030,7 @@ fn counts(index: &SemanticIndex) -> [usize; 4] {
 /// An evaluation keeps the attaches it added to the chosen order, not the
 /// order the call already had. Each row puts 50 attaches before the
 /// helper's definition and calls it 20 times, and states how many attaches
-/// each call keeps for replay.
+/// each call keeps for the walk.
 #[test]
 fn test_a_helper_evaluation_keeps_only_its_own_chosen_attaches() {
     let rows = [

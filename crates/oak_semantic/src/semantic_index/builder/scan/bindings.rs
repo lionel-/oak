@@ -548,7 +548,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     /// The site must belong to the same scope as the definition. For a
-    /// global `source()` in a script block, [`Self::walk_source_call()`]
+    /// global `source()` in a script block, [`Self::apply_source()`]
     /// records the import in file scope, not in the block.
     ///
     /// In a function body, a tracked global import binds neither a local

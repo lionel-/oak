@@ -1,3 +1,7 @@
+//! Resolves the effects of calls and binding operators for the scan. The walk
+//! applies the recorded effects to the index, in `walk/arguments.rs` for
+//! arguments and in `walk/effects_apply.rs` for the rest.
+
 use aether_syntax::AnyRExpression;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;

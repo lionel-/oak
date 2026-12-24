@@ -14,8 +14,8 @@
 //! `may_be_unbound` means the caller's binding from before the call may
 //! still supply the name.
 //!
-//! Each recorded operation carries a [`HelperWriteId`] per write. The walk
-//! uses these IDs to bind definitions in any order, even when the helper
+//! Each write has a [`HelperWriteId`], carried by the effect that makes it. The
+//! walk uses these IDs to bind definitions in any order, even when the helper
 //! imports the same name from the same file twice.
 //!
 //! To update the caller's flow, [`WriteOrigins`] maps the write IDs in
@@ -378,10 +378,11 @@ pub(crate) struct WriteOrigins {
     bindings: Vec<WriteBinding>,
 }
 
-/// Tracks whether replay has matched a write to a definition.
+/// Tracks whether the walk has matched a write to a definition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WriteBinding {
-    /// Every write must leave this state before replay ends.
+    /// Every write must leave this state before
+    /// [`WriteOrigins::assert_complete()`] runs.
     Unhandled,
     /// No deferred write in the file frame matches this `<<-`, so it
     /// contributes no definition there.
@@ -432,7 +433,7 @@ impl WriteOrigins {
         self.bindings[id.index()] = binding;
     }
 
-    /// Check that replay handled every write. A `<<-` with no matching
+    /// Check that the walk handled every write. A `<<-` with no matching
     /// deferred write counts as handled.
     pub(crate) fn assert_complete(&self) {
         for (index, binding) in self.bindings.iter().enumerate() {

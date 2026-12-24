@@ -288,7 +288,7 @@ struct ScanState {
     // `Current + Lazy` bodies (e.g. `rlang::on_load()`) queued at their call
     // sites, scanned when their enclosing scan unit finishes.
     deferred_bodies: Vec<DeferredBody>,
-    // The operations of the helper the scan is evaluating at its call, if
+    // The effects of the helper the scan is evaluating at its call, if
     // any. The writes that reach each path live in `bound_so_far`, so every
     // snapshot and join carries them.
     invocation: Option<ActiveInvocation>,
@@ -303,7 +303,7 @@ struct ScanState {
     skipped_heads: FxHashMap<TextRange, WrittenScope>,
     // Byte limit for the outer helper's trimmed body plus all trimmed
     // bodies entered in its arguments or body. Tests can raise
-    // `HELPER_ALLOWANCE` to exercise replay on larger bodies.
+    // `HELPER_ALLOWANCE` to evaluate helpers with larger bodies.
     helper_allowance: u32,
     // Values returned to the innermost helper. A nested return target
     // sets them aside until the helper's target is active again.
@@ -315,8 +315,8 @@ struct ScanState {
     // Bytes left for the outer call, from planning until its body ends.
     // Helpers in its arguments and body share the allowance, but only those
     // in the body share its invocation record. In `h(h(x))`, the outer body
-    // isn't active yet, so the inner call isn't recursive. The walk replays
-    // the inner call's record at its own call site.
+    // isn't active yet, so the inner call isn't recursive. The walk applies
+    // the inner call's effects at its own call site.
     helper_bytes: Option<u32>,
     // Count refusals during evaluations and while planned entries scan
     // their arguments. Each call saves the count at planning time. An
@@ -870,7 +870,7 @@ mod tests {
     use super::control::ReturnBoundary;
     use super::control::Scan;
     use super::control::Walk;
-    use super::invocation::EffectOpKind;
+    use super::invocation::HelperEffect;
     use super::super_targets;
     use super::SemanticIndexBuilder;
     use crate::effects::CalleeOrigin;
@@ -1124,9 +1124,9 @@ mod tests {
                         .and_then(|record| record.invocation.as_ref())
                         .map_or(0, |invocation| {
                             invocation
-                                .ops
+                                .effects
                                 .iter()
-                                .filter(|op| matches!(op, EffectOpKind::Source { .. }))
+                                .filter(|effect| matches!(effect, HelperEffect::Source { .. }))
                                 .count()
                         })
                 })
@@ -1207,7 +1207,7 @@ mod tests {
     }
 
     /// The 20-byte allowance fits either `g()` (17 bytes) or `f()` (5 bytes),
-    /// but not both. Only `g()` records an operation. The space in `g( )`
+    /// but not both. Only `g()` records an effect. The space in `g( )`
     /// distinguishes the second call from the first.
     #[test]
     fn test_an_outer_call_opens_and_closes_its_own_allowance() {

@@ -32,7 +32,7 @@ use crate::semantic_index::EvalTiming;
 use crate::semantic_index::PathCoverage;
 
 /// The walk takes the scan's whole record before visiting the arguments
-/// so it knows which expressions to index and where. `walk_semantic_call()`
+/// so it knows which expressions to index and where. `apply_call_effects()`
 /// applies the call's own effects only after the arguments' writes.
 ///
 /// - `arguments`: the per-argument evaluation effects the call resolved to,
@@ -69,8 +69,8 @@ pub(in crate::semantic_index::builder) struct CallRecord {
     /// callee's early return. Use this flag, not `return_early`, to record
     /// the `CalleeUsage::Effects` dependency.
     pub(in crate::semantic_index::builder) transfers_control: bool,
-    /// The operations of a known helper the scan evaluated at this call,
-    /// for the walk to replay here. Taken once by the walk.
+    /// The effects of a known helper the scan evaluated at this call,
+    /// for the walk to apply here. Taken once by the walk.
     pub(in crate::semantic_index::builder) invocation: Option<Box<InvocationRecord>>,
     /// The files that evaluations of the enclosing helper sourced at this
     /// `source()` call, or under the helper they entered at this call, and

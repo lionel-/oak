@@ -326,8 +326,8 @@ impl SemanticIndex {
             .unwrap_or_default()
     }
 
-    /// The attach occurrences that helper evaluations kept for replay, summed
-    /// over the evaluations whose effects the walk replays.
+    /// The attach occurrences that helper evaluations kept for the walk, summed
+    /// over the evaluations whose effects the walk applies.
     #[cfg(feature = "testing")]
     pub fn retained_exit_attaches(&self) -> usize {
         self.retained_exit_attaches
