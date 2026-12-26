@@ -27,6 +27,8 @@ use crate::Type;
 
 mod builder;
 
+pub(crate) use builder::indexed_head_type;
+pub(crate) use builder::qualified_type;
 #[cfg(test)]
 pub(crate) use builder::use_ids;
 use builder::InferenceBuilder;

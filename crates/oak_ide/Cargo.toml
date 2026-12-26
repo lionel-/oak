@@ -10,6 +10,10 @@ edition = "2021"
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# Exposes the search for calls that prevent a parameter rename.
+testing = []
+
 [lints]
 workspace = true
 
@@ -31,6 +35,7 @@ url.workspace = true
 aether_parser.workspace = true
 aether_path.workspace = true
 oak_db = { workspace = true, features = ["testing"] }
+oak_ide = { workspace = true, features = ["testing"] }
 oak_package_metadata = { workspace = true, features = ["testing"] }
 oak_scan.workspace = true
 oak_semantic = { workspace = true, features = ["testing"] }

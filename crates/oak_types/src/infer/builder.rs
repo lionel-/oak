@@ -3,6 +3,7 @@ use aether_syntax::AnyRValue;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
 use aether_syntax::RIfStatement;
+use aether_syntax::RNamespaceExpression;
 use aether_syntax::RRoot;
 use aether_syntax::RSyntaxNode;
 use biome_rowan::AstNode;
@@ -203,17 +204,7 @@ impl<'db> InferenceBuilder<'db> {
             AnyRExpression::RIdentifier(_) => self.infer_use(range).unwrap_or(Type::Unknown),
 
             AnyRExpression::RNamespaceExpression(namespace) => {
-                let Some((package, name, visibility)) = namespace_selectors(namespace) else {
-                    return Type::Unknown;
-                };
-                let (_, _, value) = qualified_value(
-                    self.db,
-                    self.file,
-                    Name::new(self.db, package.as_str()),
-                    Name::new(self.db, name.as_str()),
-                    visibility,
-                );
-                value
+                qualified_type(self.db, self.file, namespace)
             },
 
             AnyRExpression::RParenthesizedExpression(parenthesized) => match parenthesized.body() {
@@ -430,11 +421,9 @@ impl<'db> InferenceBuilder<'db> {
         let Ok(function) = call.function() else {
             return Type::Unknown;
         };
-        let range = function.syntax().text_trimmed_range();
-        let Some(&head) = use_ids(self.db, self.scope).get(&range) else {
+        let Some(ty) = indexed_head_type(self.db, self.scope, &function) else {
             return self.infer_expression(&function);
         };
-        let ty = callee_type(self.db, self.scope, head);
         self.record(&function, ty);
         ty
     }
@@ -817,6 +806,37 @@ fn assignment_definitions<'db>(
             DefinitionKind::Replacement { .. } => None,
         })
         .collect()
+}
+
+/// The type of `pkg::name` or `pkg:::name`, which no scope affects.
+pub(crate) fn qualified_type<'db>(
+    db: &'db dyn Db,
+    file: File,
+    namespace: &RNamespaceExpression,
+) -> Type<'db> {
+    let Some((package, name, visibility)) = namespace_selectors(namespace) else {
+        return Type::Unknown;
+    };
+    let (_, _, value) = qualified_value(
+        db,
+        file,
+        Name::new(db, package.as_str()),
+        Name::new(db, name.as_str()),
+        visibility,
+    );
+    value
+}
+
+/// The type of a call head that the index records as a use of `scope`: a bare
+/// name or a direct string. `None` for any other expression.
+pub(crate) fn indexed_head_type<'db>(
+    db: &'db dyn Db,
+    scope: Scope<'db>,
+    function: &AnyRExpression,
+) -> Option<Type<'db>> {
+    let range = function.syntax().text_trimmed_range();
+    let &head = use_ids(db, scope).get(&range)?;
+    Some(callee_type(db, scope, head))
 }
 
 /// Map each source range to a use for looking up its type, not for

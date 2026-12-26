@@ -7,6 +7,7 @@ mod environment;
 mod file;
 mod file_argument_domains;
 mod file_bindings;
+mod file_calls;
 mod file_cursor_scope;
 mod file_diagnostics;
 mod file_exports;

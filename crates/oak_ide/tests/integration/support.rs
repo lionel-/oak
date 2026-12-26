@@ -258,6 +258,28 @@ pub fn add_workspace_package(
     files
 }
 
+/// Like [`add_workspace_package()`], but in a library that the default
+/// environment lists.
+pub fn add_library_package(
+    db: &mut OakDatabase,
+    name: &str,
+    namespace: &str,
+    files: &[(&str, &str)],
+) {
+    let namespace = Namespace::parse(namespace).unwrap();
+    let (root, _) = new_pkg_root(db, RootKind::Library, name, namespace, files);
+    add_library_root(db, root);
+}
+
+fn add_library_root(db: &mut OakDatabase, root: Root) {
+    let mut roots = db.library_roots().roots(db).clone();
+    roots.push(root);
+    db.default_environment()
+        .set_status(db)
+        .to(EnvironmentStatus::Resolved(roots.clone()));
+    db.library_roots().set_roots(db).to(roots);
+}
+
 fn install_pkg(
     db: &mut OakDatabase,
     kind: RootKind,
@@ -274,14 +296,7 @@ fn install_pkg(
         // Append rather than replace, so a test can install several library
         // packages into the database. Also list them in the default environment
         // so lookups from scratch files can find them.
-        RootKind::Library => {
-            let mut roots = db.library_roots().roots(db).clone();
-            roots.push(root);
-            db.default_environment()
-                .set_status(db)
-                .to(EnvironmentStatus::Resolved(roots.clone()));
-            db.library_roots().set_roots(db).to(roots);
-        },
+        RootKind::Library => add_library_root(db, root),
         RootKind::Workspace => {
             db.workspace_roots().set_roots(db).to(vec![root]);
         },

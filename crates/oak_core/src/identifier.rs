@@ -67,6 +67,11 @@ impl RName {
         Ok(Self::from_semantic(name))
     }
 
+    /// The name R binds and matches, without backticks or escapes.
+    pub fn semantic(&self) -> &str {
+        &self.semantic
+    }
+
     /// The source spelling for this binding, backtick-wrapped when necessary.
     pub fn identifier(&self) -> &str {
         &self.identifier

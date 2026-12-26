@@ -20,6 +20,7 @@ mod lazy_sourcing_reads;
 mod loader_renames;
 mod namespace_completions;
 mod observed_private_imports;
+mod parameter_callers;
 mod rename;
 mod replacement;
 mod signature_help;

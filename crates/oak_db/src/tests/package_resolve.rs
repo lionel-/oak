@@ -243,6 +243,180 @@ fn a_pattern_route_does_not_index_files_for_an_ineligible_import() {
     assert_eq!(db.executions_of("Package::namespace_sites"), 0);
 }
 
+/// The parameter of each function that the shipped `current_env()` stands for.
+/// Every function in these fixtures has one parameter, which names it.
+fn real_functions(db: &TestDb) -> Vec<&str> {
+    let current_env = shipped_function(db, "current_env");
+    current_env
+        .real_functions(db)
+        .iter()
+        .map(|function| function.signature(db).formals()[0].name())
+        .collect()
+}
+
+fn shipped_function<'db>(db: &'db TestDb, binding: &str) -> FunctionId<'db> {
+    let Some(stub) = stub_file(db, "rlang") else {
+        panic!("Missing rlang stub")
+    };
+    function_at_site(db, &stub.resolve_export(db, name(db, binding)))
+}
+
+#[test]
+fn a_shipped_declaration_stands_for_the_functions_of_the_namespace() {
+    let contents = "current_env <- function(replaced) 1
+current_env <- function(selected) 1
+helper <- function(undeclared) {
+  current_env <- function(nested) 1
+}
+alias <- current_env
+";
+    let hook = ".onLoad <- function(...) current_env <<- function(hook) 1\n";
+    // `:::` finds the binding even when the package doesn't export it.
+    for (package, exports, expected) in [
+        ("rlang", ["current_env"], &["selected", "hook"][..]),
+        ("rlang", ["helper"], &["selected", "hook"]),
+        ("other", ["current_env"], &[]),
+    ] {
+        let mut db = TestDb::new();
+        let (_, files) = setup_package(&mut db, package, &exports, &[
+            ("workspace/R/a.R", contents),
+            ("workspace/R/zzz.R", hook),
+        ]);
+        assert_eq!(real_functions(&db), expected);
+
+        // Asking about an ordinary function stores nothing.
+        assert_eq!(db.executions("declared_functions"), 1);
+        let current_env = name(&db, "current_env");
+        let source = function_at_site(&db, &files[0].resolve_export(&db, current_env));
+        assert_eq!(source.real_functions(&db), []);
+        assert_eq!(db.executions("declared_functions"), 1);
+    }
+}
+
+#[test]
+fn a_shipped_declaration_stands_for_a_reexported_function() {
+    let forward = "importFrom(donor, current_env)\nexport(current_env)";
+    let relay = "importFrom(relay, current_env)\nexport(current_env)";
+    let stranger = "importFrom(stranger, current_env)\nexport(current_env)";
+    let absent = "importFrom(absent, current_env)\nexport(current_env)";
+    let hidden = "importFrom(donor, current_env)";
+    let own = "current_env <- function(own) 1";
+    let conditional = "if (flag) current_env <- function(own) 1";
+    for (namespace, source, expected) in [
+        (forward, None, &["donor"][..]),
+        (relay, None, &["donor"]),
+        (stranger, None, &["stranger"]),
+        (forward, Some(conditional), &["own", "donor"]),
+        // R uses the package's own function.
+        (forward, Some(own), &["own"]),
+        (hidden, None, &[]),
+        (absent, None, &[]),
+        // Without the `importFrom()`, `own()` can't be in the workspace.
+        ("export(current_env)", Some(own), &[]),
+    ] {
+        let mut db = TestDb::new();
+        install_library(&mut db, &[
+            ("rlang", namespace, source, ""),
+            ("relay", forward, None, ""),
+            (
+                "donor",
+                "export(current_env)",
+                Some("current_env <- function(donor) 1"),
+                "",
+            ),
+            (
+                "stranger",
+                "export(current_env)",
+                Some("current_env <- function(stranger) 1"),
+                "",
+            ),
+        ]);
+        assert_eq!(real_functions(&db), expected, "{namespace} {source:?}");
+    }
+}
+
+#[test]
+fn a_shipped_declaration_stands_for_nothing_in_a_reexport_ring() {
+    let mut db = TestDb::new();
+    install_library(&mut db, &[
+        (
+            "rlang",
+            "importFrom(relay, current_env)\nexport(current_env)",
+            None,
+            "",
+        ),
+        (
+            "relay",
+            "importFrom(rlang, current_env)\nexport(current_env)",
+            None,
+            "",
+        ),
+    ]);
+    assert_eq!(real_functions(&db), Vec::<&str>::new());
+}
+
+/// Indexing the files of `base` for each `c()` would be costly.
+#[test]
+fn a_shipped_declaration_indexes_only_library_packages_that_import_the_name() {
+    let mut db = TestDb::new();
+    let packages = install_library(&mut db, &[
+        (
+            "rlang",
+            "importFrom(other, env)\nexport(current_env, env)",
+            Some("current_env <- function(own) 1"),
+            "",
+        ),
+        (
+            "other",
+            "export(current_env, env)",
+            Some("current_env <- function(a) 1\nenv <- function(b) 1"),
+            "",
+        ),
+    ]);
+    let indexed = |db: &TestDb| {
+        [0, 1].map(|index| {
+            let file = packages[index].source_files(db)[0];
+            db.executions_for("semantic_index", file)
+        })
+    };
+    assert_eq!(real_functions(&db), Vec::<&str>::new());
+    assert_eq!(indexed(&db), [0, 0]);
+    let env = shipped_function(&db, "env");
+    assert_eq!(env.real_functions(&db).len(), 1);
+    assert_eq!(indexed(&db), [1, 1]);
+}
+
+/// The type of `rlang::current_env` stays the same whatever the package binds,
+/// so nothing else tells a reader that the function changed.
+#[test]
+fn a_shipped_declaration_follows_a_change_of_site() {
+    let mut db = TestDb::new();
+    let (package, files) = setup_package(&mut db, "rlang", &["current_env"], &[(
+        "workspace/R/a.R",
+        "current_env <- function(first) 1\n",
+    )]);
+    let value = |db: &TestDb| {
+        let current_env = name(db, "current_env");
+        let resolution = package.namespace_binding(db, current_env, NamespaceVisibility::Exported);
+        only_function(&resolution.value(db)).as_id()
+    };
+    let shipped = value(&db);
+    assert_eq!(real_functions(&db), ["first"]);
+
+    let set = |db: &mut TestDb, text: &str| {
+        files[0]
+            .set_source_text_override(db)
+            .to(Some(text.to_string()));
+    };
+    set(&mut db, "current_env <- function(second) 1\n");
+    assert_eq!(real_functions(&db), ["second"]);
+    set(&mut db, "other <- function(third) 1\n");
+    assert_eq!(real_functions(&db), Vec::<&str>::new());
+    set(&mut db, "if (flag) current_env <- function(fourth) 1\n");
+    assert_eq!(real_functions(&db), ["fourth"]);
+    assert_eq!(value(&db), shipped);
+}
+
 #[test]
 fn a_workspace_attach_supplies_a_shipped_name() {
     let mut db = TestDb::new();

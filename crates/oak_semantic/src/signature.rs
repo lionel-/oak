@@ -8,6 +8,7 @@ use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRParameterName;
 use aether_syntax::RArgument;
 use aether_syntax::RCall;
+use aether_syntax::RCallArguments;
 use aether_syntax::RFunctionDefinition;
 use aether_syntax::RParameter;
 use aether_syntax::RParameters;
@@ -155,6 +156,14 @@ impl Signature {
     /// The position of the formal named `name`.
     pub fn position(&self, name: &str) -> Option<usize> {
         self.formals.iter().position(|formal| formal.name() == name)
+    }
+
+    /// This signature with the formal at `index` called `name`. `None` when
+    /// there is no such formal.
+    pub fn with_formal_name(&self, index: usize, name: &str) -> Option<Self> {
+        let mut renamed = self.clone();
+        renamed.formals.to_mut().get_mut(index)?.name = Cow::Owned(name.to_string());
+        Some(renamed)
     }
 
     fn names(&self) -> Vec<&str> {
@@ -596,7 +605,15 @@ enum Slots {
 }
 
 fn match_call<'s>(signature: &'s Signature, call: &RCall, slots: Slots) -> MatchedArguments<'s> {
-    let Ok(arguments) = call.arguments() else {
+    // An incomplete signature compares a string name by its text between the
+    // quotes, escapes undecoded, so `source("\x66ile" = p)` doesn't supply
+    // `file` there.
+    let read_name = match signature.is_complete() {
+        true => supplied_name,
+        false => written_name,
+    };
+    let Some(CallArguments { items, names, .. }) = CallArguments::with_names(call, read_name)
+    else {
         return MatchedArguments {
             signature,
             matches: ArgumentMatches {
@@ -610,41 +627,16 @@ fn match_call<'s>(signature: &'s Signature, call: &RCall, slots: Slots) -> Match
             evaluation_fails: false,
         };
     };
-    let items: Vec<Option<RArgument>> = arguments.items().iter().map(|item| item.ok()).collect();
-
-    // An incomplete signature compares a string name by its text between the
-    // quotes, escapes undecoded, so `source("\x66ile" = p)` doesn't supply
-    // `file` there.
-    let read_name = match signature.is_complete() {
-        true => supplied_name,
-        false => written_name,
+    let supplied = match slots {
+        Slots::Closure => supplied_arguments(&items, &names),
+        Slots::Written => items
+            .iter()
+            .map(|item| match item {
+                Some(_) => SuppliedArgument::Positional,
+                None => SuppliedArgument::Malformed,
+            })
+            .collect(),
     };
-    let names: Vec<Option<Option<String>>> = items
-        .iter()
-        .map(|item| {
-            let clause = item.as_ref()?.name_clause()?;
-            Some(clause.name().ok().map(|name| read_name(&name)))
-        })
-        .collect();
-    let supplied: Vec<SuppliedArgument> = items
-        .iter()
-        .zip(&names)
-        .map(|(item, name)| match (item, name) {
-            (None, _) => SuppliedArgument::Malformed,
-            // R expands `...` whatever name it is given, so `junk = ...` may
-            // supply nothing.
-            (Some(item), _) if is_dots(item) && slots == Slots::Closure => {
-                SuppliedArgument::ForwardedDots
-            },
-            (Some(_), None) => SuppliedArgument::Positional,
-            (Some(_), Some(_)) if slots == Slots::Written => SuppliedArgument::Positional,
-            (Some(item), Some(Some(name))) => SuppliedArgument::Named {
-                name,
-                empty: item.value().is_none(),
-            },
-            (Some(_), Some(None)) => SuppliedArgument::UnreadableName,
-        })
-        .collect();
 
     let evaluation_fails = slots == Slots::Written &&
         items
@@ -671,6 +663,88 @@ fn match_call<'s>(signature: &'s Signature, call: &RCall, slots: Slots) -> Match
     }
 }
 
+/// The arguments written in a call, with the names that
+/// [`SuppliedArgument::Named`] borrows. Use it to match one call to several
+/// signatures.
+pub struct CallArguments {
+    list: RCallArguments,
+    items: Vec<Option<RArgument>>,
+    names: Vec<Option<Option<String>>>,
+}
+
+impl CallArguments {
+    /// The arguments of `call` with names as a complete signature compares
+    /// them ([`supplied_name()`]). `None` when the call has no argument list,
+    /// which only a malformed tree lacks.
+    pub fn new(call: &RCall) -> Option<Self> {
+        Self::with_names(call, supplied_name)
+    }
+
+    fn with_names(call: &RCall, read_name: fn(&AnyRArgumentName) -> String) -> Option<Self> {
+        let list = call.arguments().ok()?;
+        let items: Vec<Option<RArgument>> = list.items().iter().map(|item| item.ok()).collect();
+        let names = items
+            .iter()
+            .map(|item| {
+                let clause = item.as_ref()?.name_clause()?;
+                Some(clause.name().ok().map(|name| read_name(&name)))
+            })
+            .collect();
+        Some(Self { list, items, names })
+    }
+
+    /// The arguments as a closure call supplies them, in call order.
+    pub fn supplied(&self) -> Vec<SuppliedArgument<'_>> {
+        supplied_arguments(&self.items, &self.names)
+    }
+
+    /// The syntax of the argument at `index`, `None` when it didn't parse.
+    pub fn syntax(&self, index: usize) -> Option<&RArgument> {
+        self.items.get(index)?.as_ref()
+    }
+
+    /// Whether a delimiter is missing or a whole argument didn't parse, so
+    /// the list may differ from the one the user means to write. An error
+    /// inside a value, such as the missing operand in `f(a = 1 + )`, doesn't
+    /// count.
+    pub fn has_syntax_error(&self) -> bool {
+        self.list.l_paren_token().is_err() ||
+            self.list.r_paren_token().is_err() ||
+            self.list.items().separators().any(|token| token.is_err()) ||
+            self.items.iter().any(|item| match item {
+                // The parser recovers from `f(2 = 1)` with a bogus value, which
+                // can hold what was meant as a name.
+                Some(item) => matches!(item.value(), Some(AnyRExpression::RBogusExpression(_))),
+                None => true,
+            })
+    }
+}
+
+fn supplied_arguments<'a>(
+    items: &[Option<RArgument>],
+    names: &'a [Option<Option<String>>],
+) -> Vec<SuppliedArgument<'a>> {
+    items
+        .iter()
+        .zip(names)
+        .map(|(item, name)| match (item, name) {
+            (None, _) => SuppliedArgument::Malformed,
+            // R expands `...` whatever name it is given, so `junk = ...` may
+            // supply nothing.
+            (Some(item), _) if is_dots(item) => SuppliedArgument::ForwardedDots,
+            (Some(_), None) => SuppliedArgument::Positional,
+            (Some(item), Some(Some(name))) => SuppliedArgument::Named {
+                name,
+                empty: item.value().is_none(),
+            },
+            (Some(_), Some(None)) => SuppliedArgument::UnreadableName,
+        })
+        .collect()
+}
+
+/// Whether the value is a bare `...`. The matcher takes a backticked spelling
+/// for an ordinary value, though R expands it too. `RCallExt::forwarded_dots()`
+/// finds both.
 fn is_dots(item: &RArgument) -> bool {
     matches!(item.value(), Some(AnyRExpression::RDots(_)))
 }

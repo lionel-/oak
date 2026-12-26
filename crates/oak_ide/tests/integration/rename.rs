@@ -1730,9 +1730,8 @@ type ParameterRow<'a> = (
 /// of `c(1)`, and thus of the local `p`, includes `1`, so lookup for `p()`
 /// continues to the parameter.
 ///
-/// `LITERAL` and `NO_SCOPE` pin incomplete edits. Renaming the parameter
-/// leaves `p` in `h(p = ...)` unmatched. Rename should edit the argument
-/// name or refuse.
+/// In `LITERAL` and `NO_SCOPE`, the parameter stays in its scope but the call
+/// supplies it by name. `POSITIONAL_ONLY` has no such call.
 #[test]
 fn test_rename_refuses_a_parameter_linked_to_another_scope() {
     const LOCAL_NAMED: &str = "h <- function(p) {\n  value <- function() 1\n  local({ p <- value(); p() })\n}\nh(p = function() 2L)\n";
@@ -1753,6 +1752,8 @@ fn test_rename_refuses_a_parameter_linked_to_another_scope() {
 
     let reached = "Can't rename: the parameter `p` at test.R:1:15 is linked to a definition of `p` in another scope at test.R:3:11, and a call can name the parameter as an argument, which rename doesn't edit.";
     let skipped = "Can't rename: the parameter `p` at test.R:3:17 is linked to a definition of `p` in another scope at test.R:2:3, and a call can name the parameter as an argument, which rename doesn't edit.";
+
+    let named = "Can't rename `p` to `q`: `p =` at test.R:2:3 would not match any parameter.";
 
     let rows: [ParameterRow; 15] = [
         (
@@ -1775,16 +1776,11 @@ fn test_rename_refuses_a_parameter_linked_to_another_scope() {
             None,
             Some(skipped),
         ),
-        (
-            LITERAL,
-            &["p) local", "p()"],
-            Some(&["p) local", "p()"]),
-            None,
-        ),
+        (LITERAL, &["p) local", "p()"], None, Some(named)),
         (LITERAL, &["p <- 0"], Some(&["p <- 0"]), None),
         (CONDITIONAL, &["p) {", "p <- value", "p()"], None, None),
         (MIXED, &["p) {", "p <- if", "p()"], None, None),
-        (NO_SCOPE, &["p) p()", "p()"], Some(&["p) p()", "p()"]), None),
+        (NO_SCOPE, &["p) p()", "p()"], None, Some(named)),
         (REPLACEMENT, &["p <- value"], None, None),
         (TIED_BY_READ, &["p <- value"], None, None),
         (TYPED, &["p <- c"], None, None),

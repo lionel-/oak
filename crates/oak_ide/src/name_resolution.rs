@@ -70,7 +70,7 @@ pub(crate) fn resolve_name<'db>(
                 documentation,
                 documentation_guessed: false,
                 non_package_binding: false,
-                functions: candidate_functions(db, value),
+                functions: candidate_functions(db, &value).collect(),
                 definitions: sites.definitions().to_vec(),
                 declaring_package,
                 packages,
@@ -130,7 +130,7 @@ fn bare_resolution<'db>(
         documentation: (!non_package_binding && !pages.is_empty()).then_some(pages),
         documentation_guessed: guessed.is_some(),
         non_package_binding,
-        functions: candidate_functions(db, value),
+        functions: candidate_functions(db, &value).collect(),
         definitions,
         declaring_package,
         packages: report.packages,
@@ -139,16 +139,16 @@ fn bare_resolution<'db>(
 
 /// Unknown gives no information about formals. Only function members
 /// supply a signature or an argument domain.
-fn candidate_functions<'db>(db: &'db dyn Db, value: Type<'db>) -> Vec<FunctionId<'db>> {
+pub(crate) fn candidate_functions<'a, 'db>(
+    db: &'db dyn Db,
+    value: &'a Type<'db>,
+) -> impl Iterator<Item = FunctionId<'db>> + use<'a, 'db> {
     let members = match value {
         Type::Union(union) => union.elements(db),
-        _ => std::slice::from_ref(&value),
+        _ => std::slice::from_ref(value),
     };
-    members
-        .iter()
-        .filter_map(|member| match member {
-            Type::Function(function) => Some(*function),
-            _ => None,
-        })
-        .collect()
+    members.iter().filter_map(|member| match member {
+        Type::Function(function) => Some(*function),
+        _ => None,
+    })
 }

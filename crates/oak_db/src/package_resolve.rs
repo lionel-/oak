@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use rustc_hash::FxHashSet;
 
+use crate::db::root_package_index;
 use crate::imports::lazy_data_contains;
 use crate::recovery::record;
 use crate::recovery::Recovery;
@@ -11,6 +12,7 @@ use crate::Db;
 use crate::Definition;
 use crate::File;
 use crate::FunctionId;
+use crate::LiveRoot;
 use crate::Name;
 use crate::NamespaceVisibility;
 use crate::Package;
@@ -324,6 +326,82 @@ fn declaration(db: &dyn SourceDb, package: &str, name: Name) -> Option<File> {
     let file = stub_file(db, package)?;
     stub_declarations(db, file).declaration(name.text(db))?;
     Some(file)
+}
+
+#[salsa::tracked]
+impl<'db> FunctionId<'db> {
+    /// The function literals that packages bind to the name of this shipped
+    /// declaration. A call of `withr::defer` has the type of the function
+    /// declared for `withr`, but runs the one that `withr` binds, which another
+    /// package or a sourced script can define.
+    ///
+    /// Empty for a function that isn't from a shipped declaration. This is the
+    /// union over `::` and `:::` lookups in every workspace and library package
+    /// that the declaration is for, since the type doesn't say which of them a
+    /// call uses. So a call may not reach every function given here.
+    ///
+    /// This finds only what [`PackageResolution::sites()`] and
+    /// [`Definition::function()`] do, so nothing for `defer <- defer_impl`. It
+    /// also leaves out a library package without an `importFrom()` for the name,
+    /// because finding its sites would index all its files, such as those of
+    /// `base` for `c()`. That misses a workspace function if the library package
+    /// binds it with `source()`.
+    pub fn real_functions(self, db: &'db dyn Db) -> &'db [FunctionId<'db>] {
+        // Checked here so that Salsa doesn't store an answer for each ordinary
+        // function.
+        match stub_package(db, self.file(db)) {
+            Some(_) => self.declared_functions(db),
+            None => &[],
+        }
+    }
+
+    #[salsa::tracked(returns(ref))]
+    fn declared_functions(self, db: &'db dyn Db) -> Vec<FunctionId<'db>> {
+        let file = self.file(db);
+        let mut functions = Vec::new();
+        let Some(package) = stub_package(db, file) else {
+            return functions;
+        };
+        let names = file
+            .scopes(db)
+            .iter()
+            .flat_map(|scope| scope.definitions(db))
+            .filter(|definition| definition.function(db) == Some(self))
+            .map(|definition| *definition.name(db));
+        for name in names {
+            for root in db.live_roots() {
+                let (root, in_workspace) = match *root {
+                    LiveRoot::Workspace(root) => (root, true),
+                    LiveRoot::Library(root) => (root, false),
+                    LiveRoot::Orphan(_) => continue,
+                };
+                let Some(&package) = root_package_index(db, root).get(package) else {
+                    continue;
+                };
+                if !in_workspace && package.import_source_name(db, name).is_none() {
+                    continue;
+                }
+                // `Internal` finds what `:::` does, `Exported` the re-exports.
+                for visibility in [NamespaceVisibility::Internal, NamespaceVisibility::Exported] {
+                    let sites = package.namespace_sites(db, name, visibility).definitions();
+                    for function in sites.iter().filter_map(|site| site.function(db)) {
+                        if !functions.contains(&function) {
+                            functions.push(function);
+                        }
+                    }
+                }
+            }
+        }
+        functions
+    }
+}
+
+/// The package that the stub `file` declares functions for.
+fn stub_package(db: &dyn SourceDb, file: File) -> Option<&str> {
+    let mut stubs = db.stub_files().files(db).iter();
+    stubs
+        .find(|(_, stub)| *stub == file)
+        .map(|(package, _)| package.as_str())
 }
 
 fn missing_value<'db>(db: &'db dyn Db, package: &str, name: Name<'db>) -> PackageValue<'db> {

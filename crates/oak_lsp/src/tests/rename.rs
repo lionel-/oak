@@ -386,3 +386,37 @@ fn test_rename_to_name_with_backtick_errors() {
     let err = rename(params, &state).unwrap_err();
     assert!(err.to_string().contains("backtick"));
 }
+
+#[test]
+fn test_rename_parameter_named_by_a_call_errors() {
+    let code = "h <- function(width, ...) width\nh(1)\nh(size = 2)\n";
+    let (state, uri) = make_state(test_path("test.R").as_str(), code);
+
+    let params = make_rename_params(&uri, 0, 26, "size");
+    let err = rename(params, &state).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Can't rename `width` to `size`: `size =` at test.R:3:3 would supply the renamed parameter instead of `...`."
+    );
+}
+
+#[test]
+fn test_rename_parameter_with_unaffected_calls() {
+    let code = "h <- function(width, ...) width\nh(1)\nh(1, colour = 2)\n";
+    let (state, uri) = make_state(test_path("test.R").as_str(), code);
+
+    let params = make_rename_params(&uri, 0, 26, "size");
+    let edit = rename(params, &state).unwrap().unwrap();
+
+    let mut changes = edit.changes.unwrap();
+    let mut edits = changes.remove(&uri).unwrap();
+    assert!(changes.is_empty());
+    edits.sort_by_key(|e| e.range.start);
+    let expected: Vec<TextEdit> = [((0, 14), (0, 19)), ((0, 26), (0, 31))]
+        .map(|(start, end)| TextEdit {
+            range: range(start, end),
+            new_text: "size".to_string(),
+        })
+        .to_vec();
+    assert_eq!(edits, expected);
+}

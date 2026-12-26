@@ -1866,6 +1866,7 @@ dependencies = [
  "log",
  "oak_core",
  "oak_db",
+ "oak_ide",
  "oak_package_metadata",
  "oak_scan",
  "oak_semantic",

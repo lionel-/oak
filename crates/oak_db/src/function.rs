@@ -6,6 +6,7 @@ use aether_syntax::RParameter;
 use aether_syntax::RSyntaxNode;
 use biome_rowan::AstNode;
 use biome_rowan::Direction;
+use oak_core::string::decode_string;
 use oak_core::syntax_ext::function_literal;
 use oak_semantic::declaration::Declaration;
 use oak_semantic::semantic_index::ScopeId;
@@ -101,6 +102,21 @@ impl<'db> FunctionId<'db> {
         }
     }
 
+    /// The definition that assigns this literal to a replacement function
+    /// name such as `h<-`. An alias or a computed value isn't followed.
+    /// A name written with escapes, such as `` `h\x3c-` ``, counts too, and so
+    /// does one whose escapes can't be decoded.
+    ///
+    /// Can read every definition of the file.
+    pub fn replacement_binding(self, db: &'db dyn Db) -> Option<Definition<'db>> {
+        self.file(db)
+            .scopes(db)
+            .iter()
+            .flat_map(|scope| scope.definitions(db))
+            .filter(|definition| may_be_replacement_name(definition.name(db).text(db)))
+            .find(|definition| definition.function(db) == Some(self))
+    }
+
     /// Only a top-level literal in a bundled stub can have a declaration.
     /// A source definition with the same name is a different function.
     /// Read the stub directly because the scan filters out declarations
@@ -177,6 +193,16 @@ impl<'db> FunctionId<'db> {
             .find_map(RFunctionDefinition::cast)
             .filter(|literal| literal.syntax().text_trimmed_range() == range)
     }
+}
+
+/// Whether R may read the undecoded `name` as one that ends in `<-`.
+fn may_be_replacement_name(name: &str) -> bool {
+    if !name.contains('\\') {
+        return name.ends_with("<-");
+    }
+    // Backticks allow the escapes of a string except `\u` and `\U`, which R
+    // rejects there. An unescaped `"` in the name makes the decoding fail.
+    decode_string(&format!("\"{name}\"")).is_none_or(|decoded| decoded.ends_with("<-"))
 }
 
 /// A function parameter for display. The displayed names follow the same

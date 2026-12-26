@@ -1,12 +1,16 @@
 use aether_syntax::AnyRExpression;
 use aether_syntax::RArgumentNameClause;
+use aether_syntax::RCall;
 use aether_syntax::RParameters;
 use biome_rowan::AstNode;
 use biome_rowan::TextSize;
 use oak_db::Db;
 use oak_db::File;
+use oak_db::Scope;
 
+use crate::infer::indexed_head_type;
 use crate::infer::infer_scope_types;
+use crate::infer::qualified_type;
 use crate::infer::ExpressionKey;
 use crate::Type;
 
@@ -59,5 +63,25 @@ impl<'db> SemanticModel<'db> {
             })
             .filter_map(AnyRExpression::cast)
             .find_map(|expression| inference.expression_type(&ExpressionKey::new(&expression)))
+    }
+
+    /// The type of the function of `call`, a call of `scope` from
+    /// [`File::analyzed_calls()`]. `Unknown` when the head didn't parse.
+    ///
+    /// A qualified head, or one that the index records as a use, needs only the
+    /// lookup of its name. Any other head, as in `(f)(x)`, infers the whole
+    /// scope.
+    pub fn call_head_type(&self, scope: Scope<'db>, call: &RCall) -> Type<'db> {
+        let Ok(function) = call.function() else {
+            return Type::Unknown;
+        };
+        if let AnyRExpression::RNamespaceExpression(namespace) = &function {
+            return qualified_type(self.db, self.file, namespace);
+        }
+        indexed_head_type(self.db, scope, &function)
+            .or_else(|| {
+                infer_scope_types(self.db, scope).expression_type(&ExpressionKey::new(&function))
+            })
+            .unwrap_or(Type::Unknown)
     }
 }

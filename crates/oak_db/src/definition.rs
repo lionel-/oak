@@ -1,5 +1,4 @@
 use aether_syntax::AnyRExpression;
-use aether_syntax::RBinaryExpression;
 use aether_syntax::RSyntaxNode;
 use biome_rowan::AstNode;
 use biome_rowan::TextRange;
@@ -268,10 +267,10 @@ fn local_root_definitions<'db>(db: &'db dyn Db, file: File, root: ScopedUseId) -
 fn name_node(kind: &DefinitionKind, root: &RSyntaxNode) -> Option<RSyntaxNode> {
     let node = match kind {
         DefinitionKind::Assignment(ptr) | DefinitionKind::SuperAssignment(ptr) => {
-            assignment_target(&ptr.to_node(root))?.into_syntax()
+            ptr.to_node(root).assignment_target()?.into_syntax()
         },
         DefinitionKind::Replacement { node, .. } => {
-            let target = assignment_target(&node.to_node(root))?;
+            let target = node.to_node(root).assignment_target()?;
             assignment_target_root(&target)?.into_syntax()
         },
         DefinitionKind::Parameter(ptr) => {
@@ -287,14 +286,6 @@ fn name_node(kind: &DefinitionKind, root: &RSyntaxNode) -> Option<RSyntaxNode> {
         DefinitionKind::Import { .. } => return None,
     };
     Some(node)
-}
-
-pub(crate) fn assignment_target(node: &RBinaryExpression) -> Option<AnyRExpression> {
-    if node.is_right_assignment() {
-        node.right().ok()
-    } else {
-        node.left().ok()
-    }
 }
 
 /// The assigned value, accounting for assignment direction and `assign()`.

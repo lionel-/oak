@@ -1,7 +1,9 @@
 use aether_syntax::AnyRExpression;
+use aether_syntax::RCall;
 use biome_rowan::AstNode;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
+use oak_index_vec::Idx;
 use oak_semantic::DefinitionId;
 use oak_semantic::ScopeId;
 use oak_semantic::UseId;
@@ -193,4 +195,39 @@ fn mismatched_capture_tree_has_no_holes() {
         scope.captured_holes(&db, &argument).map(Iterator::count),
         Some(0)
     );
+}
+
+/// A call in captured code isn't analyzed, even when it contains a hole.
+#[test]
+fn analyzed_calls_are_in_source_order_without_captured_code() {
+    let db = TestDb::new();
+    let source = "f(g(1)); quote(h()); bquote(i(.(j()))); local(k()); function(a = l()) m()";
+    let file = new_file(&db, source);
+    let calls = |keep: fn(&RCall) -> bool| -> Vec<(String, usize)> {
+        file.analyzed_calls(&db, keep)
+            .map(|(scope, call)| {
+                let head = call.function().unwrap().syntax().text_trimmed().to_string();
+                (head, scope.scope_id(&db).index())
+            })
+            .collect()
+    };
+    let expected = [
+        ("f", 0),
+        ("g", 0),
+        ("quote", 0),
+        ("bquote", 0),
+        ("j", 0),
+        ("local", 0),
+        ("k", 1),
+        ("l", 2),
+        ("m", 2),
+    ];
+    assert_eq!(
+        calls(|_| true),
+        expected.map(|(head, scope)| (head.to_string(), scope))
+    );
+    assert_eq!(calls(|call| call.syntax().text_trimmed() == "g(1)"), [(
+        "g".to_string(),
+        0
+    )]);
 }

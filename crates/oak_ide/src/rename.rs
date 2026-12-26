@@ -20,6 +20,8 @@ use oak_types::Resolver;
 
 use crate::find_references::is_library_file;
 use crate::find_references::rename_sites;
+use crate::find_references::RenameSites;
+use crate::parameter_callers::ParameterRename;
 use crate::RenameEdit;
 
 /// Identify the renamable identifier at `offset`, returning its range and
@@ -64,7 +66,15 @@ pub fn prepare_rename(
 ///
 /// Rename can't update argument names such as `p` in `h(p = 0)`. It refuses
 /// if a parameter is linked to a binding in another scope. Within one scope
-/// it renames the parameter, which can break calls that pass it by name.
+/// it checks workspace calls where the type of the call head includes the
+/// function that declares the parameter. It refuses if any argument would
+/// match differently or if Oak can't check the call, as in `h(...)`. This
+/// check can miss indirect calls such as `do.call(h, args)`, and calls of a
+/// function that was modified in place, as by `environment(h) <- env`.
+///
+/// Even without callers, rename refuses to change a parameter name if Oak
+/// can't read the whole parameter list or if the function literal is assigned
+/// directly to a replacement name such as `h<-`.
 ///
 /// An analysis limit in any workspace file blocks rename. Check
 /// [`workspace_analysis_limit()`] again because an edit after
@@ -85,7 +95,7 @@ pub fn rename(
     let new_name = RName::parse(new_name)?;
 
     let name = variable.name;
-    let sites = rename_sites(db, file, variable)?;
+    let RenameSites { sites, parameter } = rename_sites(db, file, variable)?;
     if sites.is_empty() {
         return Err(anyhow!(
             "Can't rename: symbol has no binding in the workspace."
@@ -114,7 +124,7 @@ pub fn rename(
     // Refuse the whole rename if any site can't be rewritten in place, as with
     // the computed name in `assign(c("x"), 1)`. Skipping that binding would
     // leave it under the old name while renaming its uses.
-    sites
+    let edits = sites
         .into_iter()
         .map(|site| {
             let delimiter = editable_delimiter(db, name, site.file, site.range)?;
@@ -124,7 +134,59 @@ pub fn rename(
                 new_text: render(delimiter, &new_name),
             })
         })
-        .collect()
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    if let Some(parameter) = parameter {
+        check_parameter_callers(db, parameter, &new_name)?;
+    }
+    Ok(edits)
+}
+
+fn check_parameter_callers(
+    db: &dyn Db,
+    parameter: Definition,
+    new_name: &RName,
+) -> anyhow::Result<()> {
+    let Some(renaming) = ParameterRename::new(db, parameter, new_name)? else {
+        return Ok(());
+    };
+    let first = renaming.blockers(&|call| renaming.may_affect(call)).next();
+    match first {
+        Some(blocker) => {
+            let old = parameter.name(db).text(db);
+            let new = new_name.semantic();
+            Err(anyhow!("Can't rename `{old}` to `{new}`: {blocker}"))
+        },
+        None => Ok(()),
+    }
+}
+
+/// One reason for each call that prevents the rename of the parameter at
+/// `offset`, where [`rename()`] reports only the first call's. With `filter`,
+/// skip the calls that [`rename()`] skips without looking up their function.
+/// Both searches should give the same reasons.
+#[cfg(feature = "testing")]
+pub fn parameter_rename_blockers(
+    db: &dyn Db,
+    file: File,
+    offset: TextSize,
+    new_name: &str,
+    filter: bool,
+) -> anyhow::Result<Vec<String>> {
+    let new_name = RName::parse(new_name)?;
+    let Some(variable) = renamable_at(db, file, offset)? else {
+        return Ok(Vec::new());
+    };
+    let Some(parameter) = rename_sites(db, file, variable)?.parameter else {
+        return Ok(Vec::new());
+    };
+    let Some(renaming) = ParameterRename::new(db, parameter, &new_name)? else {
+        return Ok(Vec::new());
+    };
+    let blockers = renaming
+        .blockers(&|call| !filter || renaming.may_affect(call))
+        .collect();
+    Ok(blockers)
 }
 
 /// Preserve quoted bindings because removing their quotes changes a binding name
@@ -286,23 +348,25 @@ pub(crate) fn ensure_editable_use(
 /// Check all linked definitions together. A use can link two scopes and
 /// a different use can link one of those bindings to a parameter. Neither
 /// use alone would reveal that the rename crosses the parameter's scope.
-pub(crate) fn ensure_parameters_stay_local(
-    db: &dyn Db,
-    name: Name,
-    defs: &[Definition],
-) -> anyhow::Result<()> {
+///
+/// Returns the linked parameter, if there is one.
+pub(crate) fn ensure_parameters_stay_local<'db>(
+    db: &'db dyn Db,
+    name: Name<'db>,
+    defs: &[Definition<'db>],
+) -> anyhow::Result<Option<Definition<'db>>> {
     let Some(&parameter) = defs
         .iter()
         .find(|def| matches!(def.kind(db), DefinitionKind::Parameter(_)))
     else {
-        return Ok(());
+        return Ok(None);
     };
     let owner = (parameter.file(db), parameter.scope(db));
     let Some(&other) = defs
         .iter()
         .find(|def| (def.file(db), def.scope(db)) != owner)
     else {
-        return Ok(());
+        return Ok(Some(parameter));
     };
     let name = name.text(db);
     let location = write_location(db, parameter);
@@ -310,13 +374,13 @@ pub(crate) fn ensure_parameters_stay_local(
     Err(anyhow!("Can't rename: the parameter `{name}` at {location} is linked to a definition of `{name}` in another scope at {other_location}, and a call can name the parameter as an argument, which rename doesn't edit."))
 }
 
-fn write_location(db: &dyn Db, write: Definition) -> String {
+pub(crate) fn write_location(db: &dyn Db, write: Definition) -> String {
     site_location(db, write.file(db), write.name_range(db))
 }
 
 /// One-based line and column. The column counts UTF-16 code units, as
 /// in editor positions, rather than bytes in the file.
-fn site_location(db: &dyn Db, file: File, range: Option<TextRange>) -> String {
+pub(crate) fn site_location(db: &dyn Db, file: File, range: Option<TextRange>) -> String {
     let path = file.path(db);
     let relative = file
         .root(db)

@@ -17,7 +17,6 @@ use oak_semantic::semantic_index::DefinitionKind;
 use oak_semantic::semantic_index::Occurrence;
 use oak_semantic::semantic_index::ScopedUseId;
 
-use crate::definition::assignment_target;
 use crate::Db;
 use crate::Definition;
 use crate::File;
@@ -486,7 +485,7 @@ fn is_replacement_function(token: &RSyntaxToken) -> bool {
         .parent()
         .and_then(RBinaryExpression::cast)
         .filter(|assignment| assignment.is_assignment())
-        .and_then(|assignment| assignment_target(&assignment))
+        .and_then(|assignment| assignment.assignment_target())
         .is_some_and(|target| target.syntax() == call.syntax())
 }
 

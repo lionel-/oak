@@ -1,3 +1,5 @@
+use std::iter::successors;
+
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRSelector;
 use aether_syntax::AnyRStatement;
@@ -12,6 +14,8 @@ use biome_rowan::AstNode;
 use biome_rowan::AstSeparatedList;
 use biome_rowan::TextSize;
 use biome_rowan::TokenAtOffset;
+
+use crate::string::decode_string;
 
 // Candidates for upstreaming into `aether_syntax`.
 
@@ -88,6 +92,21 @@ pub trait RCallExt {
     /// The pipe whose right-hand side is this call, if any.
     fn pipe(&self) -> Option<Pipe>;
 
+    /// The first `...` that R expands into this call's arguments: an argument
+    /// value, under a name or not, or the input of a native pipe, which R's
+    /// parser puts among the arguments (`... |> f()` is `f(...)`). `%>%` is a
+    /// function that expands `...` into its own arguments, so `... %>% f()`
+    /// forwards nothing to `f()`.
+    ///
+    /// This finds every spelling that R reads as the symbol, including
+    /// `` `...` `` and `` `\x2e..` ``.
+    fn forwarded_dots(&self) -> Option<AnyRExpression>;
+
+    /// Whether this call is part of what an assignment modifies. Both
+    /// `h(x) <- v` and `h(x)[1] <- v` call `h<-` with an implicit `value`
+    /// argument. In `x[h(1)] <- v`, `h(1)` only computes the index.
+    fn is_replacement_target(&self) -> bool;
+
     /// Whether this call is directly on the right of `|>` or `%>%`,
     /// regardless of any placeholder arguments.
     fn is_piped(&self) -> bool {
@@ -116,6 +135,53 @@ impl RCallExt for RCall {
         };
         (binary.right().ok()?.syntax() == self.syntax()).then_some(pipe)
     }
+
+    fn forwarded_dots(&self) -> Option<AnyRExpression> {
+        let piped = match self.pipe() {
+            Some(Pipe::Native) => self
+                .syntax()
+                .parent()
+                .and_then(RBinaryExpression::cast)
+                .and_then(|pipe| pipe.left().ok()),
+            Some(Pipe::Magrittr) | None => None,
+        };
+        if let Some(dots) = piped.filter(is_dots_symbol) {
+            return Some(dots);
+        }
+        self.arguments()
+            .ok()?
+            .items()
+            .iter()
+            .filter_map(|item| item.ok()?.value())
+            .find(is_dots_symbol)
+    }
+
+    fn is_replacement_target(&self) -> bool {
+        let target = self
+            .syntax()
+            .ancestors()
+            .filter_map(RBinaryExpression::cast)
+            .find(|binary| binary.is_assignment())
+            .and_then(|assignment| assignment.assignment_target());
+        successors(target, |target| modified_expression(target).flatten())
+            .any(|target| target.syntax() == self.syntax())
+    }
+}
+
+fn is_dots_symbol(expr: &AnyRExpression) -> bool {
+    match expr {
+        AnyRExpression::RDots(_) => true,
+        AnyRExpression::RIdentifier(identifier) => {
+            let name = identifier.name_text();
+            // Backticks allow the escapes of a string except `\u` and `\U`,
+            // which R rejects there. An unescaped `"` makes the decoding fail,
+            // but `...` has none.
+            name == "..." ||
+                name.contains('\\') &&
+                    decode_string(&format!("\"{name}\"")).as_deref() == Some("...")
+        },
+        _ => false,
+    }
 }
 
 pub trait RBinaryExpressionExt {
@@ -126,6 +192,9 @@ pub trait RBinaryExpressionExt {
     /// Whether the operator is `->` or `->>`, which bind the right operand
     /// to the value on the left.
     fn is_right_assignment(&self) -> bool;
+
+    /// The operand that an assignment writes to.
+    fn assignment_target(&self) -> Option<AnyRExpression>;
 }
 
 impl RBinaryExpressionExt for RBinaryExpression {
@@ -150,6 +219,14 @@ impl RBinaryExpressionExt for RBinaryExpression {
             )
         })
     }
+
+    fn assignment_target(&self) -> Option<AnyRExpression> {
+        if self.is_right_assignment() {
+            self.right().ok()
+        } else {
+            self.left().ok()
+        }
+    }
 }
 
 /// The root expression an assignment target modifies, such as `x` in `x$a`,
@@ -161,14 +238,22 @@ impl RBinaryExpressionExt for RBinaryExpression {
 /// The root is returned as written. Callers decide whether it names a
 /// binding, as an identifier or a string does.
 pub fn assignment_target_root(target: &AnyRExpression) -> Option<AnyRExpression> {
+    match modified_expression(target) {
+        Some(modified) => assignment_target_root(&modified?),
+        None => Some(target.clone()),
+    }
+}
+
+/// The expression that a complex assignment `target` modifies, one step
+/// towards the root: `names(x)` for `names(x)[2]`. `None` for a plain target,
+/// and `Some(None)` when that expression is missing.
+fn modified_expression(target: &AnyRExpression) -> Option<Option<AnyRExpression>> {
     match target {
-        AnyRExpression::RSubset(subset) => assignment_target_root(&subset.function().ok()?),
-        AnyRExpression::RSubset2(subset) => assignment_target_root(&subset.function().ok()?),
-        AnyRExpression::RExtractExpression(extract) => {
-            assignment_target_root(&extract.left().ok()?)
-        },
-        AnyRExpression::RCall(call) => assignment_target_root(&call.argument_value(0)?),
-        _ => Some(target.clone()),
+        AnyRExpression::RSubset(subset) => Some(subset.function().ok()),
+        AnyRExpression::RSubset2(subset) => Some(subset.function().ok()),
+        AnyRExpression::RExtractExpression(extract) => Some(extract.left().ok()),
+        AnyRExpression::RCall(call) => Some(call.argument_value(0)),
+        _ => None,
     }
 }
 
@@ -346,5 +431,65 @@ mod tests {
         assert_matches!(parse_single_expr("r\"-|a|-\""), AnyRExpression::AnyRValue(AnyRValue::RStringValue(s)) => {
             assert_eq!(s.inner_string_text().unwrap().text(), "a");
         });
+    }
+
+    /// The start of the `...` that reaches `h()`.
+    #[test]
+    fn forwarded_dots() {
+        for (code, expected) in [
+            ("h(...)", Some(2)),
+            ("h(1, junk = ...)", Some(12)),
+            ("h(`...`)", Some(2)),
+            (r"h(junk = `\x2e..`)", Some(9)),
+            ("... |> h()", Some(0)),
+            ("... |> h(w = 2)", Some(0)),
+            ("... |> h(junk = _)", Some(0)),
+            ("`...` |> h()", Some(0)),
+            (r"`\x2e..` |> h(junk = _)", Some(0)),
+            ("x |> h(...)", Some(7)),
+            ("h('...')", None),
+            ("h(junk = '...')", None),
+            ("'...' |> h()", None),
+            (r"'\x2e..' |> h()", None),
+            ("h(`....`, ..1)", None),
+            ("x |> h()", None),
+            ("... |> g() |> h()", None),
+            ("h(g(...))", None),
+            ("(...) |> h()", None),
+            ("... %>% h()", None),
+        ] {
+            let call = parse_single_expr(code)
+                .syntax()
+                .descendants()
+                .filter_map(RCall::cast)
+                .find(|call| call.syntax().text_trimmed().to_string().starts_with("h("))
+                .unwrap();
+            let start = call
+                .forwarded_dots()
+                .map(|dots| usize::from(dots.syntax().text_trimmed_range().start()));
+            assert_eq!((code, start), (code, expected));
+        }
+    }
+
+    #[test]
+    fn replacement_target_calls() {
+        for (code, expected) in [
+            ("h(x) <- 1", true),
+            ("h(x)[1] <- 1", true),
+            ("1 ->> f(g(h(x))$a, 2)[[1]]", true),
+            ("x[h(1)] <- 1", false),
+            ("f(x, h(1)) <- 1", false),
+            ("x <- h(1)", false),
+            ("h(1) -> x", false),
+            ("h(x <- 1)", false),
+        ] {
+            let call = parse_single_expr(code)
+                .syntax()
+                .descendants()
+                .filter_map(RCall::cast)
+                .find(|call| call.syntax().text_trimmed().to_string().starts_with("h("))
+                .unwrap();
+            assert_eq!((code, call.is_replacement_target()), (code, expected));
+        }
     }
 }

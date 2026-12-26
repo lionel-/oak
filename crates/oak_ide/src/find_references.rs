@@ -84,32 +84,43 @@ pub(crate) fn is_library_file(db: &dyn Db, file: File) -> bool {
         .is_some_and(|root| root.kind(db) == RootKind::Library)
 }
 
+#[derive(Default)]
+pub(crate) struct RenameSites<'db> {
+    pub(crate) sites: Vec<FileRange>,
+    /// The parameter among the linked definitions, wherever the cursor is.
+    pub(crate) parameter: Option<Definition<'db>>,
+}
+
 /// A replacement root links its write as well as the definitions it reads.
 /// Start with both, even if the root reads no binding.
 pub(crate) fn rename_sites<'db>(
     db: &'db dyn Db,
     file: File,
     variable: Renamable<'db>,
-) -> anyhow::Result<Vec<FileRange>> {
+) -> anyhow::Result<RenameSites<'db>> {
     let mut targets = variable.definitions;
     if let Some(write) = file.replacement_rooted_at(db, variable.name, variable.range) {
         ensure_editable_definitions(db, &[write])?;
         targets.push(write);
     }
     if targets.is_empty() {
-        return Ok(Vec::new());
+        return Ok(RenameSites::default());
     }
     let mut results = linked_uses(db, file, variable.name, &mut targets, &variable.cursor)?;
+    let parameter = ensure_parameters_stay_local(db, variable.name, &targets)?;
     // A replacement may acquire an origin only through a later use.
     if targets
         .iter()
         .all(|&definition| is_replacement(db, definition))
     {
-        return Ok(Vec::new());
+        return Ok(RenameSites::default());
     }
     add_declarations(db, &targets, &mut results);
     sort_file_ranges(&mut results, db, file);
-    Ok(results)
+    Ok(RenameSites {
+        sites: results,
+        parameter,
+    })
 }
 
 /// References use direct intersection, not the transitive rename closure.
@@ -303,7 +314,6 @@ fn linked_uses<'db>(
         }
     }
 
-    ensure_parameters_stay_local(db, name, target_defs)?;
     Ok(matched)
 }
 
