@@ -772,15 +772,25 @@ fn assignment_operands(
 /// function scope, and the outermost expression with the scope's range for
 /// an NSE argument, which can itself be a function definition, as in
 /// `local(function(x) x)`.
+///
+/// Starts from the first token of the scope. A search from `root` would make
+/// inference of every scope in a file quadratic in the number of scopes.
 fn scope_root(db: &dyn Db, root: &RSyntaxNode, scope: Scope) -> Option<AnyRExpression> {
     let range = scope.range(db);
     let is_function = scope.kind(db) == ScopeKind::Function;
-    root.descendants()
-        .filter(|node| node.text_trimmed_range() == range)
+    if !root.text_range_with_trivia().contains_range(range) {
+        return None;
+    }
+    root.token_at_offset(range.start())
+        .right_biased()?
+        .ancestors()
+        .skip_while(|node| node.text_trimmed_range() != range)
+        .take_while(|node| node.text_trimmed_range() == range)
         .filter_map(AnyRExpression::cast)
-        .find(|expression| {
+        .filter(|expression| {
             !is_function || matches!(expression, AnyRExpression::RFunctionDefinition(_))
         })
+        .last()
 }
 
 /// Maps assignment syntax to the definition query that infers it. Covers the

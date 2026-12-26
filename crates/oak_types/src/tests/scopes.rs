@@ -100,6 +100,34 @@ fn function_sharing_an_nse_scope_range_is_inferred_in_its_own_scope_only() {
     );
 }
 
+/// The first token of a scope can follow comments, and several scopes can
+/// start at the same token.
+#[test]
+fn a_scope_is_inferred_whatever_surrounds_it() {
+    for contents in [
+        "# before\nfunction() 1L # after\n",
+        "f <- # before\n  function() 1L\n",
+        "local(# before\n  (function() 1L)() # after\n)\n",
+        "(function() function() 1L)()()\n",
+        "function() { 1L",
+        "function() local(function() 1L)",
+    ] {
+        let mut db = OakDatabase::new();
+        let file = upsert(&mut db, contents);
+        let literal = expression(&db, file, "1L");
+        let recorded: Vec<bool> = file
+            .scopes(&db)
+            .iter()
+            .map(|&scope| recorded(&db, scope, &literal).0)
+            .collect();
+        let mut expected = vec![false; recorded.len()];
+        if let Some(innermost) = expected.last_mut() {
+            *innermost = true;
+        }
+        assert_eq!((contents, recorded), (contents, expected));
+    }
+}
+
 #[test]
 fn rejected_arguments_create_no_scopes_or_types() {
     let mut db = OakDatabase::new();
