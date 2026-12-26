@@ -35,10 +35,20 @@ impl RName {
     /// Parse a bare or backtick-wrapped R name.
     ///
     /// Wrapped reserved words are valid. Empty names, bare reserved words, and
-    /// stray backticks return `Err`.
+    /// stray backticks return `Err`. A backslash inside backticks also
+    /// returns `Err` because R interprets escapes there (`` `\x61` `` means
+    /// `a`). Without backticks, `parse()` treats the input literally and
+    /// escapes the backslash in the source spelling.
     pub fn parse(name: &str) -> anyhow::Result<Self> {
         if name.is_empty() {
             return Err(anyhow!("Identifier cannot be empty"));
+        }
+        // R can read a carriage return in a file as a line feed, and drops or
+        // rejects a NUL.
+        if name.contains(['\r', '\0']) {
+            return Err(anyhow!(
+                "Identifier cannot contain a carriage return or a null character"
+            ));
         }
 
         if let Some(inner) = name
@@ -80,6 +90,11 @@ impl RName {
         }
         if inner.contains('`') {
             return Err(anyhow!("Identifier cannot contain a backtick"));
+        }
+        if inner.contains('\\') {
+            return Err(anyhow!(
+                "Identifier in backticks cannot contain a backslash"
+            ));
         }
         if is_reserved(inner) {
             return Ok(Self {
@@ -217,11 +232,17 @@ pub fn is_reserved(name: &str) -> bool {
 
 /// `..1`, `..2`, ..., the variadic positional accessors. Listed in
 /// `?Reserved` as "..1, ..2 etc.".
+///
+/// R parses the number with C's `strtol()`, which skips leading whitespace
+/// and takes a sign. So `` `..+1` `` and `` `.. 1` `` also read the first
+/// element of `...`, and `` `..-1` `` is an invalid index.
 pub fn is_dot_dot_n(name: &str) -> bool {
     let Some(rest) = name.strip_prefix("..") else {
         return false;
     };
-    !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+    let number = rest.trim_start_matches([' ', '\t', '\n', '\u{b}', '\u{c}', '\r']);
+    let digits = number.strip_prefix(['+', '-']).unwrap_or(number);
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
 }
 
 #[cfg(test)]
@@ -261,6 +282,14 @@ mod tests {
         assert_eq!(identifier_text("αβ"), "αβ");
     }
 
+    /// R needs backticks for the vowel sign in this name. Which non-ASCII
+    /// characters it accepts bare depends on the platform's `iswalpha()`.
+    #[test]
+    #[ignore = "rename writes some non-ASCII names without the backticks that R needs"]
+    fn test_rname_wraps_a_name_with_a_vowel_sign() {
+        assert_eq!(identifier_text("\u{915}\u{93f}"), "`\u{915}\u{93f}`");
+    }
+
     #[test]
     fn test_reserved_words() {
         for word in [
@@ -281,6 +310,16 @@ mod tests {
         assert!(is_reserved("..1"));
         assert!(is_reserved("..2"));
         assert!(is_reserved("..42"));
+        assert!(is_reserved("..99999999999"));
+        for name in ["..+1", "..-1", ".. 1", "..\t+1", "..\u{b}1"] {
+            assert!(is_reserved(name));
+            assert!(!is_valid_symbol(name));
+            assert!(RName::parse(name).is_err());
+        }
+        // R reads these as ordinary names.
+        for name in ["..+ 1", "..1 ", "..  ", "..+", "..+-1", "..1a"] {
+            assert!(!is_reserved(name));
+        }
         // `..` alone is just an identifier.
         assert!(!is_reserved(".."));
         // `..foo` is not reserved (variadic accessors require digits).
@@ -302,12 +341,23 @@ mod tests {
     fn test_rname_wraps_non_identifier() {
         assert_eq!(identifier_text("foo bar"), "`foo bar`");
         assert_eq!(identifier_text("1foo"), "`1foo`");
+        assert_eq!(identifier_text(".1foo"), "`.1foo`");
+        assert_eq!(identifier_text("_foo"), "`_foo`");
         assert_eq!(identifier_text(r"a\n"), r"`a\\n`");
     }
 
     #[test]
     fn test_rname_rejects_empty() {
         assert!(RName::parse("").is_err());
+    }
+
+    #[test]
+    fn test_rname_rejects_names_that_r_reads_differently() {
+        for name in ["a\rb", "a\0b", "`a\rb`", r"`\x61b`", r"`a\\b`"] {
+            assert!(RName::parse(name).is_err());
+        }
+        assert_eq!(identifier_text("a\nb"), "`a\nb`");
+        assert_eq!(identifier_text(r"\x61b"), r"`\\x61b`");
     }
 
     #[test]

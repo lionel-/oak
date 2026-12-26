@@ -1850,8 +1850,10 @@ fn test_dots_in_a_hole_are_invalid() {
 
 #[test]
 fn test_dot_dot_n_formal_round_trips() {
-    let source = "function(`..1`, x) declare(oak({ Returns(if (.(missing(`..1`))) .(`..1`) else .(substitute(`..1`))) }))";
-    assert_canonical(source);
+    for name in ["..1", "..+1", ".. 1"] {
+        let source = format!("function(`{name}`, x) declare(oak({{ Returns(if (.(missing(`{name}`))) .(`{name}`) else .(substitute(`{name}`))) }}))");
+        assert_canonical(&source);
+    }
 }
 
 // Package operations
