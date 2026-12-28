@@ -336,7 +336,7 @@ pub enum ArgumentMatch {
     /// In a complete signature, an empty named argument (`x = ` in
     /// `f(x = , 1)`) keeps this match even when a positional argument then
     /// fills the formal, as R lets it. The formal's argument
-    /// ([`ArgumentMatches::formal_argument()`]) is then the positional one.
+    /// ([`ArgumentMap::formal_argument()`]) is then the positional one.
     /// The empty argument still takes the formal from partial matching and
     /// makes a second name for it a [`ArgumentMatch::Duplicate`].
     Formal { index: usize, kind: MatchKind },
@@ -344,7 +344,7 @@ pub enum ArgumentMatch {
     Dots,
     /// The formal at `index` already has an argument. R rejects the call,
     /// unless a forwarded `...` settles the match (see
-    /// [`ArgumentMatches::is_rejected()`]).
+    /// [`ArgumentMap::is_rejected()`]).
     Duplicate { index: usize },
     /// The name partially matches several formals. R rejects the call, unless
     /// a forwarded `...` settles the match. `candidates` counts the formals
@@ -369,7 +369,7 @@ pub enum MatchKind {
 /// The result of [`match_supplied()`]: for each argument, how it matched, and
 /// for each formal, the argument it receives.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ArgumentMatches {
+pub struct ArgumentMap {
     arguments: Vec<ArgumentMatch>,
     formals: Vec<Option<usize>>,
     forwards_dots: bool,
@@ -377,7 +377,7 @@ pub struct ArgumentMatches {
     duplicates_exact_name: bool,
 }
 
-impl ArgumentMatches {
+impl ArgumentMap {
     /// One entry per supplied argument, in call order.
     pub fn arguments(&self) -> &[ArgumentMatch] {
         &self.arguments
@@ -427,7 +427,7 @@ impl ArgumentMatches {
 /// 4. The rest go to `...`. Without `...`, they are unused in a complete
 ///    signature, and unknown in an incomplete one, except that a positional
 ///    argument after a listed `...` goes to it either way.
-pub fn match_supplied(signature: &Signature, supplied: &[SuppliedArgument<'_>]) -> ArgumentMatches {
+pub fn match_supplied(signature: &Signature, supplied: &[SuppliedArgument<'_>]) -> ArgumentMap {
     let formals = signature.names();
     let complete = signature.is_complete();
     let dots = signature.dots();
@@ -534,7 +534,7 @@ pub fn match_supplied(signature: &Signature, supplied: &[SuppliedArgument<'_>]) 
         };
     }
 
-    ArgumentMatches {
+    ArgumentMap {
         arguments,
         formals: by_formal,
         forwards_dots: supplied.contains(&SuppliedArgument::ForwardedDots),
@@ -546,7 +546,7 @@ pub fn match_supplied(signature: &Signature, supplied: &[SuppliedArgument<'_>]) 
 #[derive(Debug, Clone)]
 pub struct MatchedArguments<'s> {
     signature: &'s Signature,
-    matches: ArgumentMatches,
+    matches: ArgumentMap,
     /// One entry per call argument, in call order.
     values: Vec<SuppliedValue>,
     /// The call has no argument list, which only a malformed tree lacks.
@@ -627,7 +627,7 @@ fn match_call<'s>(signature: &'s Signature, call: &RCall, slots: Slots) -> Match
     else {
         return MatchedArguments {
             signature,
-            matches: ArgumentMatches {
+            matches: ArgumentMap {
                 arguments: Vec::new(),
                 formals: vec![None; signature.formals().len()],
                 forwards_dots: false,

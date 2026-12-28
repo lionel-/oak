@@ -12,8 +12,8 @@ use oak_db::Definition;
 use oak_db::File;
 use oak_db::FunctionId;
 use oak_semantic::signature::match_supplied;
+use oak_semantic::signature::ArgumentMap;
 use oak_semantic::signature::ArgumentMatch;
-use oak_semantic::signature::ArgumentMatches;
 use oak_semantic::signature::CallArguments;
 use oak_semantic::signature::MatchKind;
 use oak_semantic::signature::Signature;
@@ -263,8 +263,8 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
     fn changed_name(
         &self,
         supplied: &[SuppliedArgument],
-        before: &ArgumentMatches,
-        after: &ArgumentMatches,
+        before: &ArgumentMap,
+        after: &ArgumentMap,
         modal: &str,
         location: impl Fn(usize) -> String,
     ) -> Option<String> {
