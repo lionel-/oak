@@ -6,7 +6,6 @@ use aether_syntax::RParameter;
 use aether_syntax::RSyntaxNode;
 use biome_rowan::AstNode;
 use biome_rowan::Direction;
-use biome_rowan::TextRange;
 use oak_core::string::decode_string;
 use oak_core::syntax_ext::function_literal;
 use oak_semantic::declaration::Declaration;
@@ -91,10 +90,6 @@ impl<'db> FunctionId<'db> {
 
     pub fn scope_id(self, db: &'db dyn Db) -> ScopeId {
         self.scope(db).0.scope_id(db)
-    }
-
-    pub(crate) fn range(self, db: &'db dyn Db) -> TextRange {
-        self.scope(db).0.range(db)
     }
 
     /// The signature without syntax or offsets. A body edit can rerun this
@@ -185,7 +180,7 @@ impl<'db> FunctionId<'db> {
         Some(map_formals(&parameters, Parameter::new))
     }
 
-    fn literal(self, db: &'db dyn Db) -> Option<RFunctionDefinition> {
+    pub(crate) fn literal(self, db: &'db dyn Db) -> Option<RFunctionDefinition> {
         let scope = self.scope(db).0;
         let range = scope.range(db);
         let root = scope.file(db).parse(db).syntax();

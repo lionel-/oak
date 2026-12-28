@@ -86,6 +86,7 @@ pub use diagnostic::DiagnosticFinding;
 pub use file::File;
 pub use file_bindings::BindingKind;
 pub use file_bindings::Bindings;
+pub use file_calls::DotsSite;
 pub use file_diagnostics::InheritedShadow;
 pub use file_diagnostics::ShadowConflict;
 pub use file_diagnostics::ShadowOrigin;

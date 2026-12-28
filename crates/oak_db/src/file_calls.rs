@@ -1,5 +1,17 @@
+use aether_syntax::AnyRExpression;
 use aether_syntax::RCall;
+use aether_syntax::RFunctionDefinition;
+use aether_syntax::RSyntaxNode;
 use biome_rowan::AstNode;
+use biome_rowan::AstNodeList;
+use biome_rowan::AstSeparatedList;
+use oak_core::identifier::is_dot_dot_n;
+use oak_core::syntax_ext::AnyRStatementExt;
+use oak_core::syntax_ext::RArgumentExt;
+use oak_core::syntax_ext::RCallExt;
+use oak_core::syntax_ext::RIdentifierExt;
+use oak_semantic::semantic_index::DefinitionKind;
+use oak_semantic::value_eval::literal_constant;
 
 use crate::Db;
 use crate::File;
@@ -21,9 +33,18 @@ impl<'db> File {
         db: &'db dyn Db,
         keep: impl Fn(&RCall) -> bool,
     ) -> impl Iterator<Item = (Scope<'db>, RCall)> {
-        self.parse(db)
-            .syntax()
-            .descendants()
+        self.analyzed_calls_in(db, self.parse(db).syntax(), keep)
+    }
+
+    /// [`Self::analyzed_calls()`] among the descendants of `node`, a node of
+    /// this file's current syntax tree.
+    fn analyzed_calls_in(
+        self,
+        db: &'db dyn Db,
+        node: RSyntaxNode,
+        keep: impl Fn(&RCall) -> bool,
+    ) -> impl Iterator<Item = (Scope<'db>, RCall)> {
+        node.descendants()
             .filter_map(RCall::cast)
             .filter(move |call| keep(call))
             .filter_map(move |call| {
@@ -36,6 +57,33 @@ impl<'db> File {
     }
 }
 
+/// A call that may pass on the `...` of an enclosing function, from
+/// [`FunctionId::dots_sites()`].
+#[derive(Debug, Clone)]
+pub struct DotsSite<'db> {
+    /// The scope that looks up the head of `call`.
+    pub scope: Scope<'db>,
+    pub call: RCall,
+    /// Whether every `...` that the call splices is certain to read the
+    /// parameter of the function.
+    ///
+    /// When false, one of them may read another binding, such as a conditional
+    /// assignment to `...`, or the index has no binding for it. The index has
+    /// none for an escaped name such as `` `\x2e..` ``, nor for the `...` of
+    /// `h()` in `function(x = h(...), ...)`, because it binds the parameters
+    /// in order.
+    pub is_bound: bool,
+    /// Whether the call is the whole body of the function, optionally in
+    /// braces, and nothing else in the function can read `...`:
+    ///
+    /// - The head of the call is a plain or qualified name.
+    /// - Exactly one of the arguments is a `...`.
+    /// - The other arguments and the parameter defaults are constants or
+    ///   ordinary names. This leaves out `..1`, and any other call, which
+    ///   could read `...` as `...names()` and `match.call()` do.
+    pub is_whole_function: bool,
+}
+
 impl<'db> FunctionId<'db> {
     /// The calls from [`File::analyzed_calls()`] that run in this function's
     /// frame, including calls in parameter defaults. Calls inside `local()`
@@ -46,15 +94,151 @@ impl<'db> FunctionId<'db> {
     /// function's frame.
     pub fn frame_calls(self, db: &'db dyn Db) -> impl Iterator<Item = (Scope<'db>, RCall)> {
         let file = self.file(db);
-        let function = self.range(db);
-        // Without the range filter, each invocation of `frame_calls()` would
-        // look up the scope of every call in the file.
-        let in_function =
-            move |call: &RCall| function.contains_range(call.syntax().text_trimmed_range());
-        file.analyzed_calls(db, in_function)
+        self.literal(db)
+            .into_iter()
+            .flat_map(move |literal| file.analyzed_calls_in(db, literal.into_syntax(), |_| true))
             .filter(move |(scope, _)| {
                 let frame = file.semantic_index(db).frame_scope_id(scope.scope_id(db));
                 frame == self.scope_id(db)
             })
     }
+
+    /// The analyzed calls in this function's literal that may splice its own
+    /// `...`, in source order. [`DotsSite::is_bound`] says whether that is
+    /// certain. In `function(...) function(i) h(i, ...)`, the call to `h()` is
+    /// a site, but not if the inner function has a `...` too.
+    ///
+    /// The calls may never run, and they aren't all the uses of `...`: `x[...]`
+    /// and `UseMethod()` aren't listed.
+    ///
+    /// Nodes are request-local, as for [`File::syntax_tree()`].
+    pub fn dots_sites(self, db: &'db dyn Db) -> Vec<DotsSite<'db>> {
+        // An incomplete signature can stop before the `...`, as for
+        // `function(x = , ...)`.
+        let signature = self.signature(db);
+        if signature.is_complete() && signature.dots().is_none() {
+            return Vec::new();
+        }
+        let Some(literal) = self.literal(db) else {
+            return Vec::new();
+        };
+        let whole_function = whole_function_call(&literal);
+        let splices = |call: &RCall| !call.spliced_dots().is_empty();
+        self.file(db)
+            .analyzed_calls_in(db, literal.into_syntax(), splices)
+            .filter_map(|(scope, call)| {
+                let bindings: Vec<DotsBinding> = call
+                    .spliced_dots()
+                    .iter()
+                    .map(|dots| self.dots_binding(db, dots))
+                    .collect();
+                if bindings
+                    .iter()
+                    .all(|binding| *binding == DotsBinding::Other)
+                {
+                    return None;
+                }
+                Some(DotsSite {
+                    is_bound: bindings.iter().all(|binding| *binding == DotsBinding::Own),
+                    is_whole_function: whole_function.as_ref() == Some(&call),
+                    scope,
+                    call,
+                })
+            })
+            .collect()
+    }
+
+    /// Whether `dots`, a `...` in this function's literal, reads the function's
+    /// own parameter.
+    fn dots_binding(self, db: &'db dyn Db, dots: &AnyRExpression) -> DotsBinding {
+        let index = self.file(db).semantic_index(db);
+        let site = index
+            .occurrence_at(dots.syntax().text_trimmed_range().start())
+            .and_then(|occurrence| Some((occurrence.scope(), occurrence.expression()?)));
+        let Some((scope, use_id)) = site else {
+            return DotsBinding::Uncertain;
+        };
+        let mut own = 0;
+        let mut others = 0;
+        for (owner, definition) in index.reaching_definitions(scope, use_id) {
+            let kind = index.definitions(owner)[definition].kind();
+            if owner == self.scope_id(db) && matches!(kind, DefinitionKind::Parameter(_)) {
+                own += 1;
+            } else {
+                others += 1;
+            }
+        }
+        match (own, others) {
+            (0, 1..) => DotsBinding::Other,
+            (1.., 0) if index.use_is_bound(scope, use_id) => DotsBinding::Own,
+            _ => DotsBinding::Uncertain,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DotsBinding {
+    /// The function's own parameter, on every path.
+    Own,
+    /// Only another binding, such as the parameter of a nested function.
+    Other,
+    Uncertain,
+}
+
+/// The call that satisfies [`DotsSite::is_whole_function`] in `function`.
+fn whole_function_call(function: &RFunctionDefinition) -> Option<RCall> {
+    let body = match function.body().ok()? {
+        AnyRExpression::RBracedStatements(braced) => {
+            braced.r_curly_token().ok()?;
+            let mut statements = braced.statements().iter();
+            let statement = statements.next()?.expression()?;
+            if statements.next().is_some() {
+                return None;
+            }
+            statement
+        },
+        body => body,
+    };
+    let AnyRExpression::RCall(call) = body else {
+        return None;
+    };
+    if !matches!(
+        call.function().ok()?,
+        AnyRExpression::RIdentifier(_) | AnyRExpression::RNamespaceExpression(_)
+    ) {
+        return None;
+    }
+
+    let mut splices = 0;
+    for argument in call.arguments().ok()?.items().iter() {
+        let argument = argument.ok()?;
+        if argument.expands_dots() {
+            splices += 1;
+        } else if !is_plain_operand(&argument.value()?) {
+            return None;
+        }
+    }
+    if splices != 1 {
+        return None;
+    }
+
+    for parameter in function.parameters().ok()?.items().iter() {
+        if let Some(default) = parameter.ok()?.default() {
+            if !is_plain_operand(&default.value().ok()?) {
+                return None;
+            }
+        }
+    }
+    Some(call)
+}
+
+/// A constant or an ordinary name, whose evaluation can't read `...`.
+fn is_plain_operand(expression: &AnyRExpression) -> bool {
+    let AnyRExpression::RIdentifier(identifier) = expression else {
+        return literal_constant(expression).is_some();
+    };
+    // R reads `..1` and `...` in backticks as it does the bare forms, and
+    // an escape can spell either.
+    let name = identifier.name_text();
+    name != "..." && !is_dot_dot_n(&name) && !name.contains('\\')
 }

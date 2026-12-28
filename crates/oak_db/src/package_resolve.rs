@@ -330,6 +330,13 @@ fn declaration(db: &dyn SourceDb, package: &str, name: Name) -> Option<File> {
 
 #[salsa::tracked]
 impl<'db> FunctionId<'db> {
+    /// Whether this is the literal of a shipped declaration, which stands for
+    /// the functions given by [`Self::real_functions()`] and for any that Oak
+    /// can't find.
+    pub fn is_shipped(self, db: &'db dyn Db) -> bool {
+        stub_package(db, self.file(db)).is_some()
+    }
+
     /// The function literals that packages bind to the name of this shipped
     /// declaration. A call of `withr::defer` has the type of the function
     /// declared for `withr`, but runs the one that `withr` binds, which another

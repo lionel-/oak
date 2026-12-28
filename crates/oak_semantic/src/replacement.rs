@@ -5,6 +5,7 @@ use aether_syntax::RCall;
 use biome_rowan::AstNode;
 use biome_rowan::AstSeparatedList;
 use oak_core::syntax_ext::assignment_target_root;
+use oak_core::syntax_ext::is_dots_symbol;
 use oak_core::syntax_ext::is_pipe_placeholder;
 use oak_core::syntax_ext::modified_expression;
 use oak_core::syntax_ext::Pipe;
@@ -13,15 +14,30 @@ use oak_core::syntax_ext::RCallExt;
 
 use crate::builder::call_head;
 
-/// How sure Oak is that an assignment modifies a call `h(x, ...)`. R then
-/// calls `h<-` with an implicit `value` argument. In `h(x)[1] <- v`, it calls
-/// `h()` too.
+/// Whether an assignment that modifies `h(x, ...)` calls the getter `h()`, the
+/// setter `h<-`, both or neither.
+///
+/// R replaces the first operand with the value being modified and drops its
+/// name, so `h(width = x)[1] <- v` calls the getter with a positional argument.
+/// The setter also gets `value`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Replacement {
-    /// An assignment modifies the call, as in `h(x) <- v` and `names(h(x)) <- v`.
-    Certain,
-    /// Possibly an ordinary call. In `` `<-`(h(x), v) ``, the operator is called
-    /// by name, and `<-` can also be a function that evaluates its arguments.
+    /// Only `h<-`, as in `h(x) <- v`.
+    Setter,
+    /// `h()` and then `h<-`, as in `h(x)[1] <- v` and `names(h(x)) <- v`. R
+    /// needs the result of `h()` to modify a part of it.
+    GetterAndSetter,
+    /// Neither, as in `h(...)[1] <- v`. The interpreter fails on the `...` before
+    /// it calls `h()`, because an assignment can't modify `...`.
+    ///
+    /// Compiled code can run both. In `h(..., width = 9)[1] <- v`, `h()` then gets
+    /// `width`, which we miss. We also use this answer for
+    /// `x |> h(...) |> names() <- v`, which modifies `x`, because we only look at
+    /// the first operand that is written in `h()`.
+    Fails,
+    /// Any of the above, or an ordinary call of `h()`. In `` `<-`(h(x), v) ``,
+    /// the operator is called by name, and `<-` can also be a function that
+    /// evaluates its arguments.
     ///
     /// R parses `h(x) <- v` as the same call, so such a function would change
     /// its meaning too. We don't account for that.
@@ -42,6 +58,7 @@ pub enum Replacement {
 /// as `(<-` for `(h(x)) <- v`.
 pub fn replacement(call: &RCall) -> Option<Replacement> {
     let mut target = AnyRExpression::from(call.clone());
+    let mut is_whole_target = true;
     loop {
         // An assignment to `modified` also modifies `target`, its first operand.
         let modified = match enclosing_expression(&target)? {
@@ -49,7 +66,12 @@ pub fn replacement(call: &RCall) -> Option<Replacement> {
                 if binary.assignment_target()? != target {
                     return None;
                 }
-                return Some(Replacement::Certain);
+                let root = assignment_target_root(&call.clone().into());
+                return Some(match root {
+                    Some(root) if is_dots_symbol(&root) => Replacement::Fails,
+                    _ if is_whole_target => Replacement::Setter,
+                    _ => Replacement::GetterAndSetter,
+                });
             },
             AnyRExpression::RBinaryExpression(binary) => {
                 if binary.pipe()? != Pipe::Native {
@@ -81,6 +103,7 @@ pub fn replacement(call: &RCall) -> Option<Replacement> {
             return Some(Replacement::Possible);
         }
         target = modified;
+        is_whole_target = false;
     }
 }
 
@@ -113,17 +136,19 @@ mod tests {
 
     #[test]
     fn test_replacement() {
-        let certain = Some(Replacement::Certain);
+        let both = Some(Replacement::GetterAndSetter);
         let possible = Some(Replacement::Possible);
         for (code, expected) in [
-            ("h(x) <- 1", certain),
-            ("1 -> h(x[1], ...)", certain),
-            ("h(x)[1] <- 1", certain),
-            ("h(x, ...)$a <- 1", certain),
-            ("names(h(x)) <- 1", certain),
-            ("1 ->> f(g(h(x))$a, 2)[[1]]", certain),
-            ("h(...) <- 1", certain),
-            ("h(names(`...`)[1])[1] <- 1", certain),
+            ("h(x) <- 1", Some(Replacement::Setter)),
+            ("1 -> h(x[1], ...)", Some(Replacement::Setter)),
+            ("h(x)[1] <- 1", both),
+            ("h(x, ...)$a <- 1", both),
+            ("names(h(x)) <- 1", both),
+            ("1 ->> f(g(h(x))$a, 2)[[1]]", both),
+            ("h(...) <- 1", Some(Replacement::Fails)),
+            ("h(names(`...`)[1])[1] <- 1", Some(Replacement::Fails)),
+            // This modifies `x`.
+            ("x |> h(...) |> names() <- 1", Some(Replacement::Fails)),
             ("x[h(1)] <- 1", None),
             ("x[h(...)] <- 1", None),
             ("f(x, h(1)) <- 1", None),
@@ -147,17 +172,17 @@ mod tests {
             ("`[<-`(h(x), 1)", None),
             ("set(h(x), 1)", None),
             // The first operand of a pipe stage.
-            ("h(x) |> names() <- 1", certain),
-            ("1 -> h(x) |> names()", certain),
-            ("h(x) |> _[1] <- 1", certain),
-            ("h(x) |> _$a[1] <- 1", certain),
-            ("h(x) |> f(y = _, 2) <- 1", certain),
-            ("h(x) |> f(y = _$a, 2) <- 1", certain),
-            ("h(x) |> f() |> g() <- 1", certain),
-            ("f(h(x) |> g()) <- 1", certain),
-            ("z |> f(h(x), y = _) <- 1", certain),
-            ("x |> h() <- 1", certain),
-            ("x |> h() |> names() <- 1", certain),
+            ("h(x) |> names() <- 1", both),
+            ("1 -> h(x) |> names()", both),
+            ("h(x) |> _[1] <- 1", both),
+            ("h(x) |> _$a[1] <- 1", both),
+            ("h(x) |> f(y = _, 2) <- 1", both),
+            ("h(x) |> f(y = _$a, 2) <- 1", both),
+            ("h(x) |> f() |> g() <- 1", both),
+            ("f(h(x) |> g()) <- 1", both),
+            ("z |> f(h(x), y = _) <- 1", both),
+            ("x |> h() <- 1", Some(Replacement::Setter)),
+            ("x |> h() |> names() <- 1", both),
             ("h(x) |> `<-`(1)", possible),
             ("h(x) |> base::`<-`(1)", possible),
             ("1 |> `<-`(h(x), value = _)", possible),

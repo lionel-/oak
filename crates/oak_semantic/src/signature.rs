@@ -149,6 +149,16 @@ impl Signature {
         self.complete
     }
 
+    /// Whether the signature is complete and Oak knows how R reads every name
+    /// in it.
+    pub fn is_readable(&self) -> bool {
+        self.complete &&
+            !self
+                .formals
+                .iter()
+                .any(|formal| is_uncertain_name(&formal.name))
+    }
+
     /// The position of `...`, if listed.
     pub fn dots(&self) -> Option<usize> {
         self.formals.iter().position(Formal::is_dots)
@@ -355,7 +365,9 @@ pub enum ArgumentMatch {
     /// rejects the call.
     Unused,
     /// The argument may match a formal an incomplete signature doesn't list,
-    /// by name, partial name or position. Also a malformed argument.
+    /// by name, partial name or position. Also a malformed argument, and one
+    /// whose match [`match_every_expansion()`] can't establish because the call
+    /// forwards `...`.
     Unknown,
 }
 
@@ -384,7 +396,8 @@ impl ArgumentMap {
     }
 
     /// The argument the formal at `index` receives. `None` for `...` and for
-    /// a formal no argument matched.
+    /// a formal no argument matched. In a map from [`match_every_expansion()`],
+    /// `None` can also mean that Oak doesn't know which argument it is.
     pub fn formal_argument(&self, index: usize) -> Option<usize> {
         self.formals.get(index).copied().flatten()
     }
@@ -556,6 +569,110 @@ pub fn match_supplied(signature: &Signature, supplied: &[SuppliedArgument<'_>]) 
         forwards_dots: supplied.contains(&SuppliedArgument::ForwardedDots),
         duplicates_exact_name,
     }
+}
+
+/// Like [`match_supplied()`], but when the call forwards `...`, keep only the
+/// facts about written names that hold for every expansion R accepts. Without a
+/// forwarded `...`, both functions return the same map.
+///
+/// Two kinds of matches hold for every expansion:
+///
+/// - An exact name keeps its formal. If another argument has the same name, R
+///   rejects the call.
+/// - A name that abbreviates no free formal goes to `...` or is unused. Exact
+///   names in the dots can only leave fewer formals free.
+///
+/// Partial and positional matches become [`ArgumentMatch::Unknown`]. With the
+/// formals `width` and `...`, the `wid` of `f(wid = 10, ...)` matches `width`
+/// when the dots are empty, but goes to `...` when they contain `width = 5`.
+///
+/// When the call forwards `...`, the map has three limits:
+///
+/// - [`ArgumentMap::formal_argument()`] is `None` when Oak doesn't know which
+///   argument supplies the formal, as well as when none does. In
+///   `f(x = , ...)`, a positional argument in the dots can supply `x`.
+/// - [`ArgumentMatch::Dots`] for the forwarded `...` itself says only that the
+///   signature has a `...`. The arguments it contains can match other formals.
+/// - [`ArgumentMap::is_rejected()`] can be false even if R rejects every
+///   expansion.
+///
+/// To compare two of these maps, compare only the matches known in both. An
+/// argument that is `Unknown` in just one of them may keep its destination.
+pub fn match_every_expansion(
+    signature: &Signature,
+    supplied: &[SuppliedArgument<'_>],
+) -> ArgumentMap {
+    let mut map = match_supplied(signature, supplied);
+    if !map.forwards_dots {
+        return map;
+    }
+    for (matched, supplied) in map.arguments.iter_mut().zip(supplied) {
+        let holds = match (supplied, *matched) {
+            (SuppliedArgument::ForwardedDots, _) => true,
+            (
+                SuppliedArgument::Named { name, .. },
+                ArgumentMatch::Formal { index, .. } | ArgumentMatch::Duplicate { index },
+            ) => signature.formals()[index].name() == *name,
+            (SuppliedArgument::Named { .. }, ArgumentMatch::Dots | ArgumentMatch::Unused) => true,
+            _ => false,
+        };
+        if !holds {
+            *matched = ArgumentMatch::Unknown;
+        }
+    }
+    for formal in &mut map.formals {
+        *formal = formal.filter(|&argument| {
+            map.arguments[argument] != ArgumentMatch::Unknown &&
+                matches!(supplied[argument], SuppliedArgument::Named {
+                    empty: false,
+                    ..
+                })
+        });
+    }
+    map
+}
+
+/// Where an argument from [`expand_dots()`] is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgumentSource {
+    /// At this index in the call to the function that has the `...`.
+    Outer(usize),
+    /// At this index in the call that splices the `...`.
+    Receiver(usize),
+}
+
+/// The arguments R supplies in a call that splices `...`, each with the place
+/// it is written.
+///
+/// Given `relay <- function(...) h(3, ...)` and `relay(width = 10)`, `receiver`
+/// holds `3, ...`, `outer` holds `width = 10`, and `outer_map` is the match of
+/// `outer` to the parameters of `relay()`.
+///
+/// Every splice in `receiver` expands to the arguments that matched `...`, so
+/// `h(..., ...)` supplies each of them twice. An outer argument that is a
+/// `...` itself stays a [`SuppliedArgument::ForwardedDots`]. An outer argument
+/// whose match is [`ArgumentMatch::Unknown`] is left out, even though R may
+/// forward it.
+pub fn expand_dots<'a>(
+    outer: &[SuppliedArgument<'a>],
+    outer_map: &ArgumentMap,
+    receiver: &[SuppliedArgument<'a>],
+) -> Vec<(ArgumentSource, SuppliedArgument<'a>)> {
+    let mut expanded = Vec::new();
+    for (index, argument) in receiver.iter().enumerate() {
+        if *argument != SuppliedArgument::ForwardedDots {
+            expanded.push((ArgumentSource::Receiver(index), *argument));
+            continue;
+        }
+        let forwarded = outer
+            .iter()
+            .zip(outer_map.arguments())
+            .enumerate()
+            .filter(|(_, (_, matched))| **matched == ArgumentMatch::Dots)
+            .map(|(index, (argument, _))| (ArgumentSource::Outer(index), *argument));
+        expanded.extend(forwarded);
+    }
+    expanded
 }
 
 /// A call's arguments matched to a signature by [`match_arguments()`].
@@ -744,6 +861,16 @@ impl CallArguments {
             .collect()
     }
 
+    /// These arguments without the name of the first one. In
+    /// `h(width = x, 10)[1] <- v`, R matches `x` by position when it calls the
+    /// getter `h()`.
+    pub fn without_first_name(mut self) -> Self {
+        if let Some(name) = self.names.first_mut() {
+            *name = None;
+        }
+        self
+    }
+
     /// The syntax of the argument at `index`, `None` when it didn't parse.
     pub fn syntax(&self, index: usize) -> Option<&RArgument> {
         self.items.get(index)?.as_ref()
@@ -764,6 +891,34 @@ impl CallArguments {
                 None => true,
             })
     }
+
+    /// Whether the list has no syntax error ([`Self::has_syntax_error()`]) and
+    /// Oak knows how R reads every name that it matches. The name on a splice,
+    /// as in `f(x = ...)`, doesn't count. An empty name, as in `f("" = 1)`,
+    /// makes the list unreadable: R rejects it, but [`match_supplied()`]
+    /// accepts it.
+    pub fn is_readable(&self) -> bool {
+        !self.has_syntax_error() && self.first_unreadable().is_none()
+    }
+
+    /// The index of the first argument that makes the list unreadable, whether
+    /// or not there is a syntax error elsewhere (see [`Self::is_readable()`]).
+    pub fn first_unreadable(&self) -> Option<usize> {
+        self.supplied().iter().position(|argument| match argument {
+            SuppliedArgument::Named { name, .. } => name.is_empty() || is_uncertain_name(name),
+            SuppliedArgument::UnreadableName | SuppliedArgument::Malformed => true,
+            SuppliedArgument::Positional | SuppliedArgument::ForwardedDots => false,
+        })
+    }
+}
+
+/// Whether R may read a different name than the text `name`. Oak keeps the
+/// text between backticks as written, so `` `\x77idth` `` can name `width`,
+/// and a line break in the name can be `\r\n` where R reads `\n`. A decoded
+/// string name can also contain either character, which this treats the same
+/// way.
+fn is_uncertain_name(name: &str) -> bool {
+    name.contains(['\\', '\r'])
 }
 
 /// Whether the value is a bare `...`, for calls matched by position. A
@@ -957,18 +1112,24 @@ mod tests {
     use aether_syntax::RFunctionDefinition;
     use biome_rowan::AstNode;
 
+    use super::expand_dots;
     use super::match_arguments;
+    use super::match_every_expansion;
+    use super::match_supplied;
     use super::ArgumentMatch;
     use super::ArgumentMatch::AmbiguousPartial;
     use super::ArgumentMatch::Dots;
     use super::ArgumentMatch::Duplicate;
     use super::ArgumentMatch::Unknown;
     use super::ArgumentMatch::Unused;
+    use super::ArgumentSource;
+    use super::CallArguments;
     use super::EnvOperation;
     use super::Formal;
     use super::FormalDefault;
     use super::MatchKind;
     use super::Signature;
+    use super::SuppliedArgument;
     use crate::value::Value;
 
     /// An incomplete [`Signature`] in a `'static`, from formal names. Each formal
@@ -1377,6 +1538,277 @@ mod tests {
                 (source, matched.matches(), matched.forwards_dots()),
                 (source, [expected].as_slice(), expected == Dots)
             );
+        }
+    }
+
+    /// The matches of the call `outer` at `wrapper`, then the source and match
+    /// of each argument that the call in `wrapper` supplies to `receiver`.
+    fn forwarded(
+        wrapper: &str,
+        receiver: &str,
+        outer: &str,
+    ) -> (Vec<ArgumentMatch>, Vec<(ArgumentSource, ArgumentMatch)>) {
+        let wrapper_function = function(wrapper);
+        let inner = CallArguments::new(&call(wrapper)).unwrap();
+        let outer = CallArguments::new(&call(outer)).unwrap();
+        let outer = outer.supplied();
+        let outer_map = match_supplied(&Signature::from_function(&wrapper_function), &outer);
+        let (sources, supplied): (Vec<_>, Vec<_>) =
+            expand_dots(&outer, &outer_map, &inner.supplied())
+                .into_iter()
+                .unzip();
+        let map = match_supplied(&Signature::from_function(&function(receiver)), &supplied);
+        let arguments = sources
+            .into_iter()
+            .zip(map.arguments().iter().copied())
+            .collect();
+        (outer_map.arguments().to_vec(), arguments)
+    }
+
+    #[test]
+    fn test_expand_dots() {
+        use ArgumentSource::Outer;
+        use ArgumentSource::Receiver;
+
+        let shape = "function(width, height, colour, ...) NULL";
+        let two = "function(width = 1, height = 2, ...) NULL";
+        let weights = "function(width = 1, weight = 2, ...) NULL";
+        for (wrapper, receiver, outer, expected_outer, expected) in [
+            (
+                "function(debug = FALSE, ...) h(height = 20, ...)",
+                shape,
+                "relay(w = 10, debug = TRUE, 'red', extra = 4)",
+                vec![Dots, exact(0), Dots, Dots],
+                vec![
+                    (Receiver(0), exact(1)),
+                    (Outer(0), partial(0)),
+                    (Outer(2), position(2)),
+                    (Outer(3), Dots),
+                ],
+            ),
+            // The tag is at one index and the value at another.
+            (
+                "function(...) h(...)",
+                two,
+                "relay(w = , 42)",
+                vec![Dots, Dots],
+                vec![(Outer(0), partial(0)), (Outer(1), position(0))],
+            ),
+            (
+                "function(...) h(...)",
+                two,
+                "relay(, 42)",
+                vec![Dots, Dots],
+                vec![(Outer(0), position(0)), (Outer(1), position(1))],
+            ),
+            ("function(...) h(...)", two, "relay()", vec![], vec![]),
+            (
+                "function(...) h(..., 1, ...)",
+                two,
+                "relay(width = 5)",
+                vec![Dots],
+                vec![
+                    (Outer(0), exact(0)),
+                    (Receiver(1), position(1)),
+                    (Outer(0), Duplicate { index: 0 }),
+                ],
+            ),
+            // R ignores the name on the splice.
+            (
+                "function(...) h(width = ...)",
+                two,
+                "relay(height = 5, 6)",
+                vec![Dots, Dots],
+                vec![(Outer(0), exact(1)), (Outer(1), position(0))],
+            ),
+            // The wrapper takes the tag for itself, by its exact name only
+            // when the formal follows `...`.
+            (
+                "function(size = 9, ...) h(...)",
+                "function(size = 1, ...) NULL",
+                "relay(si = 10, 7)",
+                vec![partial(0), Dots],
+                vec![(Outer(1), position(0))],
+            ),
+            (
+                "function(..., size = 9) h(...)",
+                "function(size = 1, ...) NULL",
+                "relay(si = 10, size = 7)",
+                vec![Dots, exact(1)],
+                vec![(Outer(0), partial(0))],
+            ),
+            // One written `w` names different formals in two outer calls.
+            (
+                "function(...) h(w = 3, ...)",
+                weights,
+                "relay(width = 10)",
+                vec![Dots],
+                vec![(Receiver(0), partial(1)), (Outer(0), exact(0))],
+            ),
+            (
+                "function(...) h(w = 3, ...)",
+                weights,
+                "relay(weight = 20)",
+                vec![Dots],
+                vec![(Receiver(0), partial(0)), (Outer(0), exact(1))],
+            ),
+            (
+                "function(...) h(w = 3, ...)",
+                weights,
+                "relay()",
+                vec![],
+                vec![(Receiver(0), AmbiguousPartial { candidates: 2 })],
+            ),
+        ] {
+            assert_eq!(
+                (outer, forwarded(wrapper, receiver, outer)),
+                (outer, (expected_outer, expected))
+            );
+        }
+    }
+
+    /// The value of `width` in `relay(w = , 42)` comes from the second
+    /// argument, though the first one names it.
+    #[test]
+    fn test_expand_dots_supplier() {
+        let arguments = CallArguments::new(&call("relay(w = , 42)")).unwrap();
+        let outer = arguments.supplied();
+        let wrapper = Signature::from_names(["..."]);
+        let outer_map = match_supplied(&wrapper, &outer);
+        let (sources, supplied): (Vec<_>, Vec<_>) =
+            expand_dots(&outer, &outer_map, &[SuppliedArgument::ForwardedDots])
+                .into_iter()
+                .unzip();
+        let map = match_supplied(&Signature::from_names(["width", "height"]), &supplied);
+        assert_eq!(
+            map.formal_argument(0).map(|index| sources[index]),
+            Some(ArgumentSource::Outer(1))
+        );
+        assert_eq!(map.formal_argument(1), None);
+    }
+
+    /// An outer `...` keeps its place and stays unresolved.
+    #[test]
+    fn test_expand_dots_keeps_an_outer_splice() {
+        let arguments = CallArguments::new(&call("relay(1, ...)")).unwrap();
+        let outer = arguments.supplied();
+        let outer_map = match_supplied(&Signature::from_names(["..."]), &outer);
+        let receiver = [
+            SuppliedArgument::ForwardedDots,
+            SuppliedArgument::Positional,
+        ];
+        assert_eq!(expand_dots(&outer, &outer_map, &receiver), vec![
+            (ArgumentSource::Outer(0), SuppliedArgument::Positional),
+            (ArgumentSource::Outer(1), SuppliedArgument::ForwardedDots),
+            (ArgumentSource::Receiver(1), SuppliedArgument::Positional),
+        ]);
+    }
+
+    /// Each row gives a function, a call, the matches that hold for every
+    /// expansion, whether `is_rejected()` detects a rejection, and the argument
+    /// that supplies the first formal, if known.
+    #[test]
+    fn test_match_every_expansion() {
+        type Case<'a> = (&'a str, &'a str, &'a [ArgumentMatch], bool, Option<usize>);
+        let two = "function(width, weight, ...) NULL";
+        let closed = "function(width, weight) NULL";
+        let cases: &[Case] = &[
+            (two, "f(width = 1, ...)", &[exact(0), Dots], false, Some(0)),
+            (
+                closed,
+                "f(width = 1, ...)",
+                &[exact(0), Unknown],
+                false,
+                Some(0),
+            ),
+            // A hidden positional argument can supply `width`.
+            (two, "f(width = , ...)", &[exact(0), Dots], false, None),
+            (
+                two,
+                "f(width = , 1, ...)",
+                &[exact(0), Unknown, Dots],
+                false,
+                None,
+            ),
+            (two, "f(wid = 1, ...)", &[Unknown, Dots], false, None),
+            (two, "f(w = 1, ...)", &[Unknown, Dots], false, None),
+            (
+                two,
+                "f(wid = 1, wi = 2, ...)",
+                &[Unknown, Unknown, Dots],
+                false,
+                None,
+            ),
+            // The call already names the formal that `we` abbreviates.
+            (
+                two,
+                "f(weight = 1, we = 2, ...)",
+                &[exact(1), Dots, Dots],
+                false,
+                None,
+            ),
+            (
+                closed,
+                "f(weight = 1, we = 2, ...)",
+                &[exact(1), Unused, Unknown],
+                true,
+                None,
+            ),
+            (two, "f(size = 1, ...)", &[Dots, Dots], false, None),
+            (closed, "f(size = 1, ...)", &[Unused, Unknown], true, None),
+            (
+                two,
+                "f(width = 1, width = 2, ...)",
+                &[exact(0), Duplicate { index: 0 }, Dots],
+                true,
+                Some(0),
+            ),
+            (two, "f(1, ...)", &[Unknown, Dots], false, None),
+            // Without a splice, nothing is left out.
+            (
+                two,
+                "f(wid = 1, 2)",
+                &[partial(0), position(1)],
+                false,
+                Some(0),
+            ),
+        ];
+        for (function_source, call_source, expected, rejected, first) in cases {
+            let signature = Signature::from_function(&function(function_source));
+            let arguments = CallArguments::new(&call(call_source)).unwrap();
+            let map = match_every_expansion(&signature, &arguments.supplied());
+            assert_eq!(
+                (
+                    *function_source,
+                    *call_source,
+                    map.arguments(),
+                    map.is_rejected(),
+                    map.formal_argument(0)
+                ),
+                (*function_source, *call_source, *expected, *rejected, *first)
+            );
+        }
+    }
+
+    #[test]
+    fn test_readable_arguments_and_signatures() {
+        for (source, expected) in [
+            ("f(a = 1, 'b' = 2, 3, , ...)", true),
+            ("f('' = 1)", false),
+            (r"f(`\x61` = 1)", false),
+            // R ignores the name on a splice.
+            (r"f(`\x61` = ...)", true),
+        ] {
+            let arguments = CallArguments::new(&call(source)).unwrap();
+            assert_eq!((source, arguments.is_readable()), (source, expected));
+        }
+        for (source, expected) in [
+            ("function(a, `b c`, ...) NULL", true),
+            (r"function(`\x61`, ...) NULL", false),
+            ("function(a, 1, b) NULL", false),
+        ] {
+            let signature = Signature::from_function(&function(source));
+            assert_eq!((source, signature.is_readable()), (source, expected));
         }
     }
 

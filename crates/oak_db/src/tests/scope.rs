@@ -232,6 +232,79 @@ fn analyzed_calls_are_in_source_order_without_captured_code() {
     )]);
 }
 
+/// Each row is the literal of a function, with the calls that splice its `...`:
+/// the head, whether the splice is bound to the parameter of the function, and
+/// whether the call is the whole function.
+#[test]
+fn dots_sites_by_binding() {
+    type Site<'a> = (&'a str, bool, bool);
+
+    let db = TestDb::new();
+    let cases: &[(&str, &[Site])] = &[
+        ("function(...) h(...)", &[("h", true, true)]),
+        ("function(x) h(...)", &[]),
+        ("function(...) { h(1); h(`...`, a = 1) }", &[(
+            "h", true, false,
+        )]),
+        // Known gap: the index binds the parameters in order. In R, the `...`
+        // in `g(...)` reads the later parameter, so `is_bound` should be true.
+        ("function(x = g(...), ...) h(...)", &[
+            ("g", false, false),
+            ("h", true, false),
+        ]),
+        ("function(x = function() g(...), ...) x()", &[(
+            "g", false, false,
+        )]),
+        // Known gap, for the same reason. In R, `g(...)` reads the `...` of the
+        // inner function, so it shouldn't be a site of the outer one.
+        ("function(...) function(x = g(...), ...) x", &[(
+            "g", true, false,
+        )]),
+        ("function(..., x = g(...)) h(...)", &[
+            ("g", true, false),
+            ("h", true, false),
+        ]),
+        ("function(...) function(i) h(i, ...)", &[("h", true, false)]),
+        ("function(...) function(i, ...) h(i, ...)", &[]),
+        ("function(...) local(h(...))", &[("h", true, false)]),
+        ("function(...) quote(h(...))", &[]),
+        ("function(...) bquote(h(.(g(...))))", &[("g", true, false)]),
+        ("function(...) ... |> h()", &[("h", true, false)]),
+        ("function(...) function(...) ... |> h(x = _)", &[]),
+        (r"function(...) h(`\x2e..`)", &[("h", false, true)]),
+        ("function(...) { if (k) `...` <- 1; h(...) }", &[(
+            "h", false, false,
+        )]),
+        ("function(...) { for (... in x) h(...) }", &[]),
+    ];
+    for (function, expected) in cases {
+        let source = format!("before <- function(...) f(...); {function}");
+        let file = new_file(&db, &source);
+        let start = offset_of(&source, function);
+        let (scope, _) = file.scopes(&db)[0]
+            .child_scopes(&db)
+            .into_iter()
+            .map(|scope| (scope, scope.range(&db)))
+            .find(|(_, range)| range.start() == start)
+            .unwrap();
+        let owner = file.function(&db, scope.scope_id(&db)).unwrap();
+        let sites: Vec<(String, bool, bool)> = owner
+            .dots_sites(&db)
+            .into_iter()
+            .map(|site| {
+                let head = site.call.function().unwrap();
+                let head = head.syntax().text_trimmed().to_string();
+                (head, site.is_bound, site.is_whole_function)
+            })
+            .collect();
+        let expected: Vec<(String, bool, bool)> = expected
+            .iter()
+            .map(|(head, bound, whole)| (head.to_string(), *bound, *whole))
+            .collect();
+        assert_eq!((function, sites), (function, expected));
+    }
+}
+
 /// `e()` runs in the function's frame but has a separate scope for lookup.
 /// In `bquote(i(.(j())))`, Oak analyzes `j()` inside the hole but not the
 /// enclosing call to `i()`.

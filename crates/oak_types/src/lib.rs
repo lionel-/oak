@@ -7,6 +7,7 @@
 
 mod display;
 mod events;
+mod forwarding;
 mod infer;
 mod length;
 mod place;
@@ -23,6 +24,14 @@ mod value_trace;
 mod tests;
 
 pub use display::DisplayType;
+pub use forwarding::CompleteRoute;
+pub use forwarding::ForwardedCall;
+pub use forwarding::ForwardingLookup;
+pub use forwarding::ForwardingSite;
+pub use forwarding::ReceiverMatch;
+pub use forwarding::Substitution;
+pub use forwarding::Unresolved;
+pub use forwarding::WrapperMatch;
 pub use length::Length;
 pub use printer::print_types;
 #[cfg(feature = "testing")]

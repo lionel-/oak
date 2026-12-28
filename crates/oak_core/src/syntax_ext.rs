@@ -96,6 +96,12 @@ pub trait RCallExt {
     fn is_piped(&self) -> bool {
         self.pipe().is_some()
     }
+
+    /// Every `...` whose contents R passes to this call if it calls a closure.
+    /// These are the values of the arguments that
+    /// [`RArgumentExt::expands_dots()`] recognizes and the input of a native
+    /// pipe, as in `... |> f()` and `... |> f(x = _)`.
+    fn spliced_dots(&self) -> Vec<AnyRExpression>;
 }
 
 impl RCallExt for RCall {
@@ -113,6 +119,22 @@ impl RCallExt for RCall {
         let binary = RBinaryExpression::cast(self.syntax().parent()?)?;
         let pipe = binary.pipe()?;
         (binary.right().ok()?.syntax() == self.syntax()).then_some(pipe)
+    }
+
+    fn spliced_dots(&self) -> Vec<AnyRExpression> {
+        let written = self
+            .arguments()
+            .ok()
+            .into_iter()
+            .flat_map(|arguments| arguments.items().iter())
+            .filter_map(|argument| argument.ok()?.value());
+        // The placeholder `_` isn't a dots symbol itself, so the input counts
+        // once.
+        native_pipe_input(self)
+            .into_iter()
+            .chain(written)
+            .filter(is_dots_symbol)
+            .collect()
     }
 }
 
@@ -135,17 +157,19 @@ impl RArgumentExt for RArgument {
         };
         match &value {
             value if is_pipe_placeholder(value) => {
-                native_pipe_input(self).is_some_and(|input| is_dots_symbol(&input))
+                // The argument is in a list, which is in the parentheses of the
+                // call.
+                let call = self.syntax().ancestors().nth(3).and_then(RCall::cast);
+                call.and_then(|call| native_pipe_input(&call))
+                    .is_some_and(|input| is_dots_symbol(&input))
             },
             _ => is_dots_symbol(&value),
         }
     }
 }
 
-/// `x` in `x |> f(argument)`.
-fn native_pipe_input(argument: &RArgument) -> Option<AnyRExpression> {
-    // The argument is in a list, which is in the parentheses of the call.
-    let call = RCall::cast(argument.syntax().ancestors().nth(3)?)?;
+/// `x` in `x |> f()`.
+fn native_pipe_input(call: &RCall) -> Option<AnyRExpression> {
     match call.pipe()? {
         Pipe::Native => RBinaryExpression::cast(call.syntax().parent()?)?
             .left()
@@ -161,7 +185,8 @@ pub fn is_pipe_placeholder(expr: &AnyRExpression) -> bool {
         if identifier.syntax().text_trimmed() == "_")
 }
 
-fn is_dots_symbol(expr: &AnyRExpression) -> bool {
+/// Whether R reads `expr` as the symbol `...`, in any spelling.
+pub fn is_dots_symbol(expr: &AnyRExpression) -> bool {
     match expr {
         AnyRExpression::RDots(_) => true,
         AnyRExpression::RIdentifier(identifier) => {
@@ -475,6 +500,35 @@ mod tests {
                 .iter()
                 .map(|item| item.unwrap().expands_dots())
                 .collect();
+            assert_eq!((code, found), (code, expected));
+        }
+    }
+
+    #[test]
+    fn dots_spliced_into_a_call() {
+        for (code, expected) in [
+            ("h(...)", vec!["..."]),
+            ("h(..., 1, junk = `...`)", vec!["...", "`...`"]),
+            ("... |> h()", vec!["..."]),
+            ("... |> h(3, junk = _)", vec!["..."]),
+            ("`...` |> h(...)", vec!["`...`", "..."]),
+            ("x |> h(...)", vec!["..."]),
+            ("... %>% h()", vec![]),
+            ("(...) |> h()", vec![]),
+            ("h((...), '...', g(...), ..1)", vec![]),
+        ] {
+            let call = parse_single_expr(code)
+                .syntax()
+                .descendants()
+                .filter_map(RCall::cast)
+                .find(|call| call.syntax().text_trimmed().to_string().starts_with("h("))
+                .unwrap();
+            let found: Vec<String> = call
+                .spliced_dots()
+                .iter()
+                .map(|dots| dots.syntax().text_trimmed().to_string())
+                .collect();
+            let expected: Vec<String> = expected.into_iter().map(String::from).collect();
             assert_eq!((code, found), (code, expected));
         }
     }

@@ -251,7 +251,7 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
             }
             match replacement(call) {
                 None => {},
-                Some(Replacement::Certain) => {
+                Some(Replacement::Setter | Replacement::GetterAndSetter | Replacement::Fails) => {
                     return Err(format!(
                         "{argument} is in the target of an assignment, which Oak doesn't check."
                     ));
