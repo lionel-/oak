@@ -86,6 +86,7 @@ pub(crate) fn is_library_file(db: &dyn Db, file: File) -> bool {
 
 #[derive(Default)]
 pub(crate) struct RenameSites<'db> {
+    /// Unsorted, possibly with duplicates.
     pub(crate) sites: Vec<FileRange>,
     /// The parameter among the linked definitions, wherever the cursor is.
     pub(crate) parameter: Option<Definition<'db>>,
@@ -116,7 +117,6 @@ pub(crate) fn rename_sites<'db>(
         return Ok(RenameSites::default());
     }
     add_declarations(db, &targets, &mut results);
-    sort_file_ranges(&mut results, db, file);
     Ok(RenameSites {
         sites: results,
         parameter,
@@ -550,7 +550,7 @@ fn matching_files(db: &dyn Db, cursor_file: File, matches: impl Fn(&str) -> bool
 
 /// Sort current file first, then other files alphabetically by URL, with
 /// source order within each file. Deduplicates identical (file, range) pairs.
-fn sort_file_ranges(ranges: &mut Vec<FileRange>, db: &dyn Db, primary: File) {
+pub(crate) fn sort_file_ranges(ranges: &mut Vec<FileRange>, db: &dyn Db, primary: File) {
     ranges.sort_by_cached_key(|r| {
         (
             r.file != primary,

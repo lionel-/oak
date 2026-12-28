@@ -389,6 +389,22 @@ impl ArgumentMap {
         self.formals.get(index).copied().flatten()
     }
 
+    /// Returns a copy of the map with the argument at `index` marked as an
+    /// exact match if it was a partial match. All other matches stay the same.
+    ///
+    /// The map records matches, not syntax. To check whether spelling out the
+    /// name changes any other match, compare this map with the result of
+    /// [`match_supplied()`] on the edited arguments.
+    pub fn with_exact_match(&self, index: usize) -> Self {
+        let mut map = self.clone();
+        if let Some(ArgumentMatch::Formal { kind, .. }) = map.arguments.get_mut(index) {
+            if *kind == MatchKind::Partial {
+                *kind = MatchKind::Exact;
+            }
+        }
+        map
+    }
+
     /// Whether the match shows that R rejects the call before evaluating any
     /// argument, for every expansion of a forwarded `...`. This can be false
     /// for a call that R always rejects, such as `f(a = 1, ab = 2, ...)` when

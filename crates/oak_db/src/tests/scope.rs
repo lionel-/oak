@@ -231,3 +231,44 @@ fn analyzed_calls_are_in_source_order_without_captured_code() {
         0
     )]);
 }
+
+/// `e()` runs in the function's frame but has a separate scope for lookup.
+/// In `bquote(i(.(j())))`, Oak analyzes `j()` inside the hole but not the
+/// enclosing call to `i()`.
+#[test]
+fn frame_calls_leave_out_other_frames() {
+    let db = TestDb::new();
+    let function = "function(a = b()) { c(d()); on.exit(e()); evalq(f()); local(g()); quote(h()); bquote(i(.(j()))); function(x = k()) l() }";
+    let source = format!("before(); before <- {function}; after()");
+    let file = new_file(&db, &source);
+    let start = offset_of(&source, "function(a");
+    let (scope, _) = file.scopes(&db)[0]
+        .child_scopes(&db)
+        .into_iter()
+        .map(|scope| (scope, scope.range(&db)))
+        .find(|(_, range)| range.start() == start)
+        .unwrap();
+    let owner = file.function(&db, scope.scope_id(&db)).unwrap();
+
+    let calls: Vec<(String, bool)> = owner
+        .frame_calls(&db)
+        .map(|(at, call)| {
+            let head = call.function().unwrap().syntax().text_trimmed().to_string();
+            (head, at == scope)
+        })
+        .collect();
+    let expected = [
+        ("b", true),
+        ("c", true),
+        ("d", true),
+        ("on.exit", true),
+        ("e", false),
+        ("evalq", true),
+        ("f", true),
+        ("local", true),
+        ("quote", true),
+        ("bquote", true),
+        ("j", true),
+    ];
+    assert_eq!(calls, expected.map(|(head, at)| (head.to_string(), at)));
+}

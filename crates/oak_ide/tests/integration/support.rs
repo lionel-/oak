@@ -134,6 +134,23 @@ pub fn edit_pairs(edits: &[RenameEdit]) -> Vec<(File, TextRange)> {
     edits.iter().map(|e| (e.file, e.range)).collect()
 }
 
+/// The text of `file` after its edits, which must be in source order without
+/// overlaps.
+pub fn edited_text(db: &OakDatabase, file: File, edits: &[RenameEdit]) -> String {
+    let source = file.source_text(db);
+    let mut text = String::new();
+    let mut end = 0;
+    for edit in edits.iter().filter(|edit| edit.file == file) {
+        let start = usize::from(edit.range.start());
+        assert!(end <= start);
+        text.push_str(&source[end..start]);
+        text.push_str(&edit.new_text);
+        end = usize::from(edit.range.end());
+    }
+    text.push_str(&source[end..]);
+    text
+}
+
 pub fn place_in_workspace_scripts(db: &mut OakDatabase, files: Vec<File>) {
     // Root path must be an ancestor of the files' URLs (see `file_url`), as a
     // real scan guarantees: `File::root` resolves an unpackaged file to the

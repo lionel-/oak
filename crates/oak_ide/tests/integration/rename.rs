@@ -396,7 +396,7 @@ fn test_rename_refuses_computed_assign_name() {
     let err = rename(&db, file, offset(use_start), "y").unwrap_err();
     assert_eq!(
         err.to_string(),
-        "Can't rename: symbol is bound by a computed name (`c(\"x\")`)."
+        "Can't rename: the symbol is bound by a computed name (`c(\"x\")`) at test.R:1:8."
     );
 }
 
@@ -413,7 +413,7 @@ fn test_rename_refuses_computed_assign_name_in_another_file() {
     let err = rename(&db, script, offset(use_start), "y").unwrap_err();
     assert_eq!(
         err.to_string(),
-        "Can't rename: symbol is bound by a computed name (`c(\"x\")`)."
+        "Can't rename: the symbol is bound by a computed name (`c(\"x\")`) at helpers.R:1:8."
     );
 }
 
@@ -429,7 +429,7 @@ fn test_prepare_rename_refuses_computed_assign_name() {
     let err = prepare_rename(&db, file, offset(use_start)).unwrap_err();
     assert_eq!(
         err.to_string(),
-        "Can't rename: symbol is bound by a computed name (`c(\"x\")`)."
+        "Can't rename: the symbol is bound by a computed name (`c(\"x\")`) at test.R:1:8."
     );
 }
 
@@ -444,7 +444,7 @@ fn test_prepare_rename_refuses_computed_assign_name_in_another_file() {
     let err = prepare_rename(&db, script, offset(use_start)).unwrap_err();
     assert_eq!(
         err.to_string(),
-        "Can't rename: symbol is bound by a computed name (`c(\"x\")`)."
+        "Can't rename: the symbol is bound by a computed name (`c(\"x\")`) at helpers.R:1:8."
     );
 }
 
@@ -460,7 +460,7 @@ fn test_rename_refuses_raw_string_name() {
     let err = rename(&db, file, offset(def_start), "y").unwrap_err();
     assert_eq!(
         err.to_string(),
-        "Can't rename: symbol is written as a raw string (`r\"(x)\"`)."
+        "Can't rename: the symbol at test.R:1:8 is written as a raw string (`r\"(x)\"`)."
     );
 }
 
@@ -1535,7 +1535,7 @@ fn test_rename_links_a_function_reached_by_skipping_a_scalar() {
             let err = rename(&db, file, call.start(), "q").unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "Can't rename: the parameter `p` at test.R:2:15 is linked to a definition of `p` in another scope at test.R:1:1, and a call can name the parameter as an argument, which rename doesn't edit."
+                "Can't rename: the parameter `p` at test.R:2:15 is linked to a definition of `p` in another scope at test.R:1:1, and Oak doesn't rename them together."
             );
         }
     }
@@ -1630,9 +1630,9 @@ fn test_rename_refuses_the_function_of_a_replacement_target() {
 }
 
 /// In `h(p = 0)`, `p()` calls the outer function. In `h(p = function() 2)`,
-/// it calls the argument. Renaming either binding or the call would leave
-/// both `p =` argument names unmatched. The names themselves aren't
-/// renamable either.
+/// it calls the argument. That makes `p()` a use of both bindings. Oak won't
+/// rename a parameter together with a binding in another scope, and neither
+/// `p =` argument name can start a rename.
 #[test]
 fn test_rename_refuses_a_skipped_formal_named_by_a_call() {
     let source =
@@ -1730,7 +1730,7 @@ type ParameterRow<'a> = (
 /// of `c(1)`, and thus of the local `p`, includes `1`, so lookup for `p()`
 /// continues to the parameter.
 ///
-/// In `LITERAL` and `NO_SCOPE`, the parameter stays in its scope but the call
+/// In `LITERAL` and `NO_SCOPE`, the parameter stays in its scope and the call
 /// supplies it by name. `POSITIONAL_ONLY` has no such call.
 #[test]
 fn test_rename_refuses_a_parameter_linked_to_another_scope() {
@@ -1750,10 +1750,8 @@ fn test_rename_refuses_a_parameter_linked_to_another_scope() {
     const TYPED: &str = "flag <- FALSE\nh <- function(p) {\n  value <- function() if (flag) 1 else function(x) function() 3\n  c <- value()\n  local({ p <- c(1); p() })\n}\nh(p = function() 2)\n";
     const POSITIONAL_ONLY: &str = "h <- function(p) p()\nh(1)\n";
 
-    let reached = "Can't rename: the parameter `p` at test.R:1:15 is linked to a definition of `p` in another scope at test.R:3:11, and a call can name the parameter as an argument, which rename doesn't edit.";
-    let skipped = "Can't rename: the parameter `p` at test.R:3:17 is linked to a definition of `p` in another scope at test.R:2:3, and a call can name the parameter as an argument, which rename doesn't edit.";
-
-    let named = "Can't rename `p` to `q`: `p =` at test.R:2:3 would not match any parameter.";
+    let reached = "Can't rename: the parameter `p` at test.R:1:15 is linked to a definition of `p` in another scope at test.R:3:11, and Oak doesn't rename them together.";
+    let skipped = "Can't rename: the parameter `p` at test.R:3:17 is linked to a definition of `p` in another scope at test.R:2:3, and Oak doesn't rename them together.";
 
     let rows: [ParameterRow; 15] = [
         (
@@ -1776,11 +1774,21 @@ fn test_rename_refuses_a_parameter_linked_to_another_scope() {
             None,
             Some(skipped),
         ),
-        (LITERAL, &["p) local", "p()"], None, Some(named)),
+        (
+            LITERAL,
+            &["p) local", "p()"],
+            Some(&["p) local", "p()", "p = function"]),
+            None,
+        ),
         (LITERAL, &["p <- 0"], Some(&["p <- 0"]), None),
         (CONDITIONAL, &["p) {", "p <- value", "p()"], None, None),
         (MIXED, &["p) {", "p <- if", "p()"], None, None),
-        (NO_SCOPE, &["p) p()", "p()"], None, Some(named)),
+        (
+            NO_SCOPE,
+            &["p) p()", "p()"],
+            Some(&["p) p()", "p()", "p = function"]),
+            None,
+        ),
         (REPLACEMENT, &["p <- value"], None, None),
         (TIED_BY_READ, &["p <- value"], None, None),
         (TYPED, &["p <- c"], None, None),

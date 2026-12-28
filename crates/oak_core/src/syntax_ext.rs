@@ -1,5 +1,3 @@
-use std::iter::successors;
-
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRSelector;
 use aether_syntax::AnyRStatement;
@@ -78,7 +76,7 @@ impl AnyRStatementExt for AnyRStatement {
     }
 }
 
-/// The pipe operator directly to the left of a call, by syntax alone.
+/// A pipe operator, by syntax alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pipe {
     Native,
@@ -92,11 +90,6 @@ pub trait RCallExt {
 
     /// The pipe whose right-hand side is this call, if any.
     fn pipe(&self) -> Option<Pipe>;
-
-    /// Whether this call is part of what an assignment modifies. Both
-    /// `h(x) <- v` and `h(x)[1] <- v` call `h<-` with an implicit `value`
-    /// argument. In `x[h(1)] <- v`, `h(1)` only computes the index.
-    fn is_replacement_target(&self) -> bool;
 
     /// Whether this call is directly on the right of `|>` or `%>%`,
     /// regardless of any placeholder arguments.
@@ -118,24 +111,8 @@ impl RCallExt for RCall {
 
     fn pipe(&self) -> Option<Pipe> {
         let binary = RBinaryExpression::cast(self.syntax().parent()?)?;
-        let operator = binary.operator().ok()?;
-        let pipe = match operator.text_trimmed() {
-            "|>" => Pipe::Native,
-            "%>%" => Pipe::Magrittr,
-            _ => return None,
-        };
+        let pipe = binary.pipe()?;
         (binary.right().ok()?.syntax() == self.syntax()).then_some(pipe)
-    }
-
-    fn is_replacement_target(&self) -> bool {
-        let target = self
-            .syntax()
-            .ancestors()
-            .filter_map(RBinaryExpression::cast)
-            .find(|binary| binary.is_assignment())
-            .and_then(|assignment| assignment.assignment_target());
-        successors(target, |target| modified_expression(target).flatten())
-            .any(|target| target.syntax() == self.syntax())
     }
 }
 
@@ -157,11 +134,7 @@ impl RArgumentExt for RArgument {
             return false;
         };
         match &value {
-            // Compare the source text, because `_` in backticks is an ordinary
-            // name.
-            AnyRExpression::RIdentifier(identifier)
-                if identifier.syntax().text_trimmed() == "_" =>
-            {
+            value if is_pipe_placeholder(value) => {
                 native_pipe_input(self).is_some_and(|input| is_dots_symbol(&input))
             },
             _ => is_dots_symbol(&value),
@@ -179,6 +152,13 @@ fn native_pipe_input(argument: &RArgument) -> Option<AnyRExpression> {
             .ok(),
         Pipe::Magrittr => None,
     }
+}
+
+/// Whether `expr` is the `_` that stands for the input of a native pipe.
+pub fn is_pipe_placeholder(expr: &AnyRExpression) -> bool {
+    // Compare the source text, because `_` in backticks is an ordinary name.
+    matches!(expr, AnyRExpression::RIdentifier(identifier)
+        if identifier.syntax().text_trimmed() == "_")
 }
 
 fn is_dots_symbol(expr: &AnyRExpression) -> bool {
@@ -208,6 +188,8 @@ pub trait RBinaryExpressionExt {
 
     /// The operand that an assignment writes to.
     fn assignment_target(&self) -> Option<AnyRExpression>;
+
+    fn pipe(&self) -> Option<Pipe>;
 }
 
 impl RBinaryExpressionExt for RBinaryExpression {
@@ -240,6 +222,14 @@ impl RBinaryExpressionExt for RBinaryExpression {
             self.left().ok()
         }
     }
+
+    fn pipe(&self) -> Option<Pipe> {
+        match self.operator().ok()?.text_trimmed() {
+            "|>" => Some(Pipe::Native),
+            "%>%" => Some(Pipe::Magrittr),
+            _ => None,
+        }
+    }
 }
 
 /// The root expression an assignment target modifies, such as `x` in `x$a`,
@@ -260,7 +250,7 @@ pub fn assignment_target_root(target: &AnyRExpression) -> Option<AnyRExpression>
 /// The expression that a complex assignment `target` modifies, one step
 /// towards the root: `names(x)` for `names(x)[2]`. `None` for a plain target,
 /// and `Some(None)` when that expression is missing.
-fn modified_expression(target: &AnyRExpression) -> Option<Option<AnyRExpression>> {
+pub fn modified_expression(target: &AnyRExpression) -> Option<Option<AnyRExpression>> {
     match target {
         AnyRExpression::RSubset(subset) => Some(subset.function().ok()),
         AnyRExpression::RSubset2(subset) => Some(subset.function().ok()),
@@ -486,28 +476,6 @@ mod tests {
                 .map(|item| item.unwrap().expands_dots())
                 .collect();
             assert_eq!((code, found), (code, expected));
-        }
-    }
-
-    #[test]
-    fn replacement_target_calls() {
-        for (code, expected) in [
-            ("h(x) <- 1", true),
-            ("h(x)[1] <- 1", true),
-            ("1 ->> f(g(h(x))$a, 2)[[1]]", true),
-            ("x[h(1)] <- 1", false),
-            ("f(x, h(1)) <- 1", false),
-            ("x <- h(1)", false),
-            ("h(1) -> x", false),
-            ("h(x <- 1)", false),
-        ] {
-            let call = parse_single_expr(code)
-                .syntax()
-                .descendants()
-                .filter_map(RCall::cast)
-                .find(|call| call.syntax().text_trimmed().to_string().starts_with("h("))
-                .unwrap();
-            assert_eq!((code, call.is_replacement_target()), (code, expected));
         }
     }
 }

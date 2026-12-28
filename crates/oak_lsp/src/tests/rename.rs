@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use aether_path::FilePath;
 use oak_db::DbInputs;
 use oak_db::Root;
@@ -10,6 +12,7 @@ use tower_lsp_server::ls_types::RenameParams;
 use tower_lsp_server::ls_types::TextDocumentPositionParams;
 use tower_lsp_server::ls_types::TextEdit;
 use tower_lsp_server::ls_types::Uri;
+use tower_lsp_server::ls_types::WorkspaceEdit;
 use url::Url;
 
 use super::utils::insert_file;
@@ -18,6 +21,7 @@ use super::utils::range;
 use super::utils::test_path;
 use crate::rename::prepare_rename;
 use crate::rename::rename;
+use crate::state::WorldState;
 use crate::traits::url::UriExt;
 
 fn make_prepare_params(uri: &Uri, line: u32, character: u32) -> TextDocumentPositionParams {
@@ -36,6 +40,32 @@ fn make_rename_params(uri: &Uri, line: u32, character: u32, new_name: &str) -> R
         new_name: new_name.to_string(),
         work_done_progress_params: Default::default(),
     }
+}
+
+/// Use the same directory as `test_path()` for the workspace root so
+/// `source("helpers.R")` resolves to the registered file.
+fn place_in_workspace(state: &mut WorldState, uris: &[&Uri]) {
+    let files = uris
+        .iter()
+        .map(|uri| {
+            let path = FilePath::from_url(&uri.to_url().unwrap());
+            state.db().file_by_path(&path).unwrap()
+        })
+        .collect();
+    let root_path = FilePath::from_path_buf(std::env::temp_dir()).unwrap();
+    let root = Root::new(
+        state.db(),
+        root_path,
+        RootKind::Workspace,
+        files,
+        vec![],
+        vec![],
+    );
+    state
+        .db()
+        .workspace_roots()
+        .set_roots(state.db_mut())
+        .to(vec![root]);
 }
 
 #[test]
@@ -155,28 +185,7 @@ fn test_rename_cross_file_via_source() {
 
     let code2 = "source(\"helpers.R\")\nhelper\n";
     let uri2 = insert_file(&mut state, test_path("script.R").as_str(), code2);
-
-    // Register both files in a workspace root whose path is the temp
-    // directory. `anchor_dir` uses the root path as the anchor, so
-    // `source("helpers.R")` resolves to `<tmpdir>/helpers.R`.
-    let fp1 = FilePath::from_url(&uri1.to_url().unwrap());
-    let fp2 = FilePath::from_url(&uri2.to_url().unwrap());
-    let file1 = state.db().file_by_path(&fp1).unwrap();
-    let file2 = state.db().file_by_path(&fp2).unwrap();
-    let root_path = FilePath::from_path_buf(std::env::temp_dir()).unwrap();
-    let root = Root::new(
-        state.db(),
-        root_path,
-        RootKind::Workspace,
-        vec![file1, file2],
-        vec![],
-        vec![],
-    );
-    state
-        .db()
-        .workspace_roots()
-        .set_roots(state.db_mut())
-        .to(vec![root]);
+    place_in_workspace(&mut state, &[&uri1, &uri2]);
 
     // Cursor on `helper` use in script.R (line 1, col 0).
     let params = make_rename_params(&uri2, 1, 0, "renamed");
@@ -398,6 +407,39 @@ fn test_rename_parameter_named_by_a_call_errors() {
         err.to_string(),
         "Can't rename `width` to `size`: `size =` at test.R:3:3 would supply the renamed parameter instead of `...`."
     );
+}
+
+#[test]
+fn test_rename_parameter_edits_callers_in_two_files() {
+    let code1 = "h <- function(width, ...) width\nh(w = 1)\n";
+    let (mut state, uri1) = make_state(test_path("helpers.R").as_str(), code1);
+    let code2 = "source(\"helpers.R\")\nh('width' = 1); h(2)\nh(3, colour = h(width = 4))\n";
+    let uri2 = insert_file(&mut state, test_path("script.R").as_str(), code2);
+    place_in_workspace(&mut state, &[&uri1, &uri2]);
+
+    let params = make_rename_params(&uri1, 0, 26, "size");
+    let edit = rename(params, &state).unwrap().unwrap();
+
+    let text_edit = |start, end, new_text: &str| TextEdit {
+        range: range(start, end),
+        new_text: new_text.to_string(),
+    };
+    let changes = HashMap::from([
+        (uri1, vec![
+            text_edit((0, 14), (0, 19), "size"),
+            text_edit((0, 26), (0, 31), "size"),
+            text_edit((1, 2), (1, 3), "size"),
+        ]),
+        (uri2, vec![
+            text_edit((1, 2), (1, 9), "'size'"),
+            text_edit((2, 16), (2, 21), "size"),
+        ]),
+    ]);
+    assert_eq!(edit, WorkspaceEdit {
+        changes: Some(changes),
+        document_changes: None,
+        change_annotations: None,
+    });
 }
 
 #[test]

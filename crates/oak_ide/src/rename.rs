@@ -20,8 +20,10 @@ use oak_types::Resolver;
 
 use crate::find_references::is_library_file;
 use crate::find_references::rename_sites;
+use crate::find_references::sort_file_ranges;
 use crate::find_references::RenameSites;
 use crate::parameter_callers::ParameterRename;
+use crate::FileRange;
 use crate::RenameEdit;
 
 /// Identify the renamable identifier at `offset`, returning its range and
@@ -64,19 +66,47 @@ pub fn prepare_rename(
 /// If typed lookup would stop at a binding but the scan saw a bare call
 /// skip it, rename covers both that binding and any outer candidates.
 ///
-/// Rename can't update argument names such as `p` in `h(p = 0)`. It refuses
-/// if a parameter is linked to a binding in another scope. Within one scope
-/// it checks workspace calls where the type of the call head includes the
-/// function that declares the parameter. It compares the arguments written
-/// in each call as if forwarded `...` were empty. It refuses if a match
-/// changes or if Oak can't check the call, as when renaming `p` in a
-/// function called by `x |> h(p = 0)`.
+/// Renaming a parameter can also change argument names in direct calls.
+/// For example, renaming `width` to `size` changes both `h(width = 10)` and
+/// `h(w = 10)` to `h(size = 10)` when `w` abbreviates `width`. An argument
+/// name isn't a variable reference, so it can't start a rename and doesn't
+/// appear in the references to the parameter.
+///
+/// Oak edits an argument name only when the call head's type is exactly the
+/// function that declares the parameter. Even then, Oak leaves the call as
+/// written if it forwards `...`, if R rejects its arguments, or if the
+/// function may forward its caller's arguments through `UseMethod()` or
+/// `NextMethod()`. For example, `UseMethod()` passes `width = 10` to the
+/// method, which matches `width` against its own parameters. Renaming the
+/// generic's parameter doesn't rename the method's.
+///
+/// Oak checks each workspace call whose head type includes the function, or a
+/// declaration that can stand for it, even if it can't edit the call. A head
+/// whose type is only `Unknown`, as in `function(h) h(width = 10)`, says
+/// nothing about the function, so Oak neither checks nor edits the call. It
+/// also misses a `UseMethod()` call through such a head.
+///
+/// Apart from expanding the renamed parameter's abbreviation,
+/// every argument must match as before. Otherwise Oak refuses the whole
+/// rename. For example, renaming `p` to `q` can make `h(q = 0)` supply the
+/// parameter instead of `...`. Oak also refuses if it can't check a relevant
+/// call, as in `x |> h(p = 0)`.
 ///
 /// In `h(1, ...)`, the check can miss a change in which parameter gets a
 /// forwarded `p = 0`. Since R matches names before positions, that can also
-/// change which parameter gets `1`. The check can also miss indirect calls
-/// such as `do.call(h, args)` and calls of a function modified in place, as by
+/// change which parameter gets `1`. Oak checks only the written arguments,
+/// as if `...` were empty. It doesn't check or edit indirect calls such as
+/// `do.call(h, args)`, `lapply(xs, h, p = 0)` or `Recall(p = 0)`. It can also
+/// miss calls after an in-place change to the function, such as
 /// `environment(h) <- env`.
+///
+/// Oak can miss a change in behavior when `h()` captures its call, replaces
+/// the head with another function and evaluates the call. With `sys.call()`,
+/// the other function gets the new argument name only if Oak edits the call.
+/// With `match.call()`, even `h(10)` supplies the new name because R names
+/// the positional argument.
+///
+/// Oak refuses to rename a parameter linked to a binding in another scope.
 ///
 /// Even without callers, rename refuses to change a parameter name if Oak
 /// can't read the whole parameter list or if the function literal is assigned
@@ -101,12 +131,19 @@ pub fn rename(
     let new_name = RName::parse(new_name)?;
 
     let name = variable.name;
-    let RenameSites { sites, parameter } = rename_sites(db, file, variable)?;
+    let RenameSites {
+        mut sites,
+        parameter,
+    } = rename_sites(db, file, variable)?;
     if sites.is_empty() {
         return Err(anyhow!(
             "Can't rename: symbol has no binding in the workspace."
         ));
     }
+    if let Some(parameter) = parameter {
+        sites.extend(caller_argument_names(db, parameter, &new_name)?);
+    }
+    sort_file_ranges(&mut sites, db, file);
 
     // A package namespace can link a definition in the cursor's file to a
     // use in a file that reloads itself, even without a `source()` edge.
@@ -121,16 +158,17 @@ pub fn rename(
         .find(|site| site.file.overlaps_also_captured(db, site.range))
     {
         let location = site_location(db, site.file, Some(site.range));
+        // An argument name can abbreviate the parameter.
+        let written = &site.file.source_text(db)[site.range];
         return Err(anyhow!(
-            "Can't rename: `{name}` at {location} may be captured as code rather than evaluated, so renaming it would change the captured expression.",
-            name = name.text(db)
+            "Can't rename: `{written}` at {location} may be captured as code rather than evaluated, so renaming it would change the captured expression."
         ));
     }
 
     // Refuse the whole rename if any site can't be rewritten in place, as with
     // the computed name in `assign(c("x"), 1)`. Skipping that binding would
     // leave it under the old name while renaming its uses.
-    let edits = sites
+    sites
         .into_iter()
         .map(|site| {
             let delimiter = editable_delimiter(db, name, site.file, site.range)?;
@@ -140,45 +178,41 @@ pub fn rename(
                 new_text: render(delimiter, &new_name),
             })
         })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-
-    if let Some(parameter) = parameter {
-        check_parameter_callers(db, parameter, &new_name)?;
-    }
-    Ok(edits)
+        .collect()
 }
 
-fn check_parameter_callers(
+fn caller_argument_names(
     db: &dyn Db,
     parameter: Definition,
     new_name: &RName,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<FileRange>> {
     let Some(renaming) = ParameterRename::new(db, parameter, new_name)? else {
-        return Ok(());
+        return Ok(Vec::new());
     };
-    let first = renaming.blockers(&|call| renaming.may_affect(call)).next();
-    match first {
-        Some(blocker) => {
-            let old = parameter.name(db).text(db);
-            let new = new_name.semantic();
-            Err(anyhow!("Can't rename `{old}` to `{new}`: {blocker}"))
-        },
-        None => Ok(()),
-    }
+    let names = renaming
+        .affected_calls(&|call| renaming.may_affect(call))
+        .collect::<Result<Vec<_>, _>>();
+    names.map_err(|reason| {
+        let old = parameter.name(db).text(db);
+        let new = new_name.semantic();
+        anyhow!("Can't rename `{old}` to `{new}`: {reason}")
+    })
 }
 
-/// One reason for each call that prevents the rename of the parameter at
-/// `offset`, where [`rename()`] reports only the first call's. With `filter`,
-/// skip the calls that [`rename()`] skips without looking up their function.
-/// Both searches should give the same reasons.
+/// Lists the argument names to edit and all calls that prevent renaming the
+/// parameter at `offset`. [`rename()`] stops at the first such call.
+///
+/// With `filter` set to `false`, the search looks up every analyzed call's
+/// head. The filter used by [`rename()`] must give the same edits and reasons
+/// for refusal.
 #[cfg(feature = "testing")]
-pub fn parameter_rename_blockers(
+pub fn parameter_rename_calls(
     db: &dyn Db,
     file: File,
     offset: TextSize,
     new_name: &str,
     filter: bool,
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<Vec<Result<FileRange, String>>> {
     let new_name = RName::parse(new_name)?;
     let Some(variable) = renamable_at(db, file, offset)? else {
         return Ok(Vec::new());
@@ -189,10 +223,10 @@ pub fn parameter_rename_blockers(
     let Some(renaming) = ParameterRename::new(db, parameter, &new_name)? else {
         return Ok(Vec::new());
     };
-    let blockers = renaming
-        .blockers(&|call| !filter || renaming.may_affect(call))
+    let calls = renaming
+        .affected_calls(&|call| !filter || renaming.may_affect(call))
         .collect();
-    Ok(blockers)
+    Ok(calls)
 }
 
 /// Preserve quoted bindings because removing their quotes changes a binding name
@@ -212,12 +246,12 @@ fn editable_delimiter(
     file: File,
     range: TextRange,
 ) -> anyhow::Result<Option<char>> {
-    let source = file.source_text(db);
-    let text = &source[usize::from(range.start())..usize::from(range.end())];
+    let text = &file.source_text(db)[range];
+    let location = || site_location(db, file, Some(range));
     match file.name_spelling_at(db, range) {
         Some(NameSpelling::ReplacementCall) => {
             let name = name.text(db);
-            let location = site_location(db, file, Some(range));
+            let location = location();
             Err(anyhow!(
                 "Can't rename: `{name}` at {location} is the function of a replacement call, which R evaluates by calling `{name}<-` rather than `{name}`."
             ))
@@ -228,10 +262,12 @@ fn editable_delimiter(
         // so raw strings are not rewritten, whether they bind the name or
         // name it in a lookup.
         Some(NameSpelling::RawString) => Err(anyhow!(
-            "Can't rename: symbol is written as a raw string (`{text}`)."
+            "Can't rename: the symbol at {} is written as a raw string (`{text}`).",
+            location()
         )),
         None => Err(anyhow!(
-            "Can't rename: symbol is bound by a computed name (`{text}`)."
+            "Can't rename: the symbol is bound by a computed name (`{text}`) at {}.",
+            location()
         )),
     }
 }
@@ -377,7 +413,7 @@ pub(crate) fn ensure_parameters_stay_local<'db>(
     let name = name.text(db);
     let location = write_location(db, parameter);
     let other_location = write_location(db, other);
-    Err(anyhow!("Can't rename: the parameter `{name}` at {location} is linked to a definition of `{name}` in another scope at {other_location}, and a call can name the parameter as an argument, which rename doesn't edit."))
+    Err(anyhow!("Can't rename: the parameter `{name}` at {location} is linked to a definition of `{name}` in another scope at {other_location}, and Oak doesn't rename them together."))
 }
 
 pub(crate) fn write_location(db: &dyn Db, write: Definition) -> String {

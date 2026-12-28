@@ -11,7 +11,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-# Exposes the search for calls that prevent a parameter rename.
+# Exposes the calls that need edits or prevent a parameter rename.
 testing = []
 
 [lints]

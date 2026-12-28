@@ -3,6 +3,7 @@ use biome_rowan::AstNode;
 
 use crate::Db;
 use crate::File;
+use crate::FunctionId;
 use crate::Scope;
 
 impl<'db> File {
@@ -31,6 +32,29 @@ impl<'db> File {
                 // A hole that holds only the start of the call leaves the
                 // rest captured.
                 analyzed.contains_range(range).then_some((scope, call))
+            })
+    }
+}
+
+impl<'db> FunctionId<'db> {
+    /// The calls from [`File::analyzed_calls()`] that run in this function's
+    /// frame, including calls in parameter defaults. Calls inside `local()`
+    /// or a nested function run in a different frame.
+    ///
+    /// Each call comes with the scope that looks up its head. For example,
+    /// `f()` in `on.exit(f())` has a separate scope but runs in this
+    /// function's frame.
+    pub fn frame_calls(self, db: &'db dyn Db) -> impl Iterator<Item = (Scope<'db>, RCall)> {
+        let file = self.file(db);
+        let function = self.range(db);
+        // Without the range filter, each invocation of `frame_calls()` would
+        // look up the scope of every call in the file.
+        let in_function =
+            move |call: &RCall| function.contains_range(call.syntax().text_trimmed_range());
+        file.analyzed_calls(db, in_function)
+            .filter(move |(scope, _)| {
+                let frame = file.semantic_index(db).frame_scope_id(scope.scope_id(db));
+                frame == self.scope_id(db)
             })
     }
 }

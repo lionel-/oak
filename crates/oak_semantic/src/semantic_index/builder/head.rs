@@ -68,7 +68,7 @@ pub(super) fn assignment_root(target: &AnyRExpression) -> Option<String> {
 
 /// An assignment operator called directly as a function.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum AssignmentOperator {
+pub(crate) enum AssignmentOperator {
     /// `<-` or `=`.
     Local,
     /// `<<-`.
@@ -130,7 +130,7 @@ impl CallHead {
     }
 
     /// R evaluates `` `<<-`(x, v) `` as `x <<- v`.
-    pub(super) fn assignment_operator(&self) -> Option<AssignmentOperator> {
+    pub(crate) fn assignment_operator(&self) -> Option<AssignmentOperator> {
         match self {
             CallHead::Bare { name: function, .. } | CallHead::Qualified { function, .. } => {
                 AssignmentOperator::from_name(function)

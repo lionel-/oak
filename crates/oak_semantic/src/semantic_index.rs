@@ -948,6 +948,15 @@ impl SemanticIndex {
         }
     }
 
+    /// The scope that owns the frame where code in `scope` runs. This is
+    /// `scope` itself unless it shares the bindings of an ancestor, as the
+    /// argument of `on.exit()` does (see [`ScopeKind::owns_bindings()`]).
+    pub fn frame_scope_id(&self, scope: ScopeId) -> ScopeId {
+        self.ancestor_scope_ids(scope)
+            .find(|&ancestor| self.scope(ancestor).kind().owns_bindings())
+            .unwrap_or(scope)
+    }
+
     /// Resolve a name starting from `scope`, walking up the scope chain.
     /// Returns the scope that owns the binding, the `DefinitionId` of the
     /// first matching [`Definition`] in that scope (source-order first),

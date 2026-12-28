@@ -1,8 +1,13 @@
-//! Whether calls still match their arguments after a parameter is renamed.
+//! The argument names to edit when a parameter is renamed, and the calls that
+//! prevent the rename.
 
+use std::cell::OnceCell;
+
+use aether_syntax::AnyRArgumentName;
 use aether_syntax::RCall;
 use anyhow::anyhow;
 use biome_rowan::AstNode;
+use biome_rowan::TextRange;
 use oak_core::identifier::is_dot_dot_n;
 use oak_core::identifier::RName;
 use oak_core::syntax_ext::RCallExt;
@@ -11,6 +16,8 @@ use oak_db::Db;
 use oak_db::Definition;
 use oak_db::File;
 use oak_db::FunctionId;
+use oak_semantic::replacement::replacement;
+use oak_semantic::replacement::Replacement;
 use oak_semantic::signature::match_supplied;
 use oak_semantic::signature::ArgumentMap;
 use oak_semantic::signature::ArgumentMatch;
@@ -24,9 +31,12 @@ use oak_types::Type;
 use crate::name_resolution::candidate_functions;
 use crate::rename::site_location;
 use crate::rename::write_location;
+use crate::FileRange;
 
-/// Changing the name of one formal, and nothing else, in a function whose
-/// definition Oak can read well enough to compare the calls.
+/// The signatures before and after renaming one parameter. Oak checks calls
+/// that may run this function against both signatures. Apart from expanding
+/// an abbreviation of the renamed parameter, every argument must match as
+/// before, even in calls Oak can't edit.
 pub(crate) struct ParameterRename<'a, 'db> {
     db: &'db dyn Db,
     owner: FunctionId<'db>,
@@ -36,6 +46,10 @@ pub(crate) struct ParameterRename<'a, 'db> {
     after: Signature,
     /// The renamed formal.
     slot: usize,
+    /// Checking whether the owner forwards its caller's arguments requires
+    /// searching the calls in its frame. Skip that search unless a call needs
+    /// an edit.
+    forwards: OnceCell<bool>,
 }
 
 impl<'a, 'db> ParameterRename<'a, 'db> {
@@ -116,15 +130,17 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
             before,
             after,
             slot,
+            forwards: OnceCell::new(),
         }))
     }
 
-    /// Whether the rename could change how the written arguments match if a
-    /// forwarded `...` is empty. An exact or partial match can change only if
-    /// an argument name is a prefix of the old or new parameter name. R
-    /// matches by position last, so unchanged named matches also preserve
-    /// positional matches. Keep calls with unreadable arguments because we
-    /// can't rule out such a name.
+    /// Whether the call needs a head lookup. Only a full or abbreviated form
+    /// of the old or new parameter name can need an edit or gain or lose a
+    /// match. R matches by position last, so unchanged named matches also
+    /// preserve positional matches.
+    ///
+    /// Keep calls with unreadable arguments because we can't rule out such a
+    /// name. Treat forwarded `...` as empty, just as the matcher does.
     ///
     /// This skips `h(1, ...)` even if `...` could supply a named argument
     /// that matches differently after the rename.
@@ -149,23 +165,30 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
         }
     }
 
-    /// One reason per blocking call, in file URL order and then source order.
+    /// Yields the range of each argument name to replace or the reason a call
+    /// prevents the rename, in file URL order and then source order. Skips
+    /// calls that can stay as written.
+    ///
     /// Only calls accepted by `keep` need a head lookup. Stopping at the first
     /// reason skips the remaining lookups.
-    pub(crate) fn blockers<'s>(
+    pub(crate) fn affected_calls<'s>(
         &'s self,
         keep: &'s dyn Fn(&RCall) -> bool,
-    ) -> impl Iterator<Item = String> + use<'s, 'a, 'db> {
+    ) -> impl Iterator<Item = Result<FileRange, String>> + use<'s, 'a, 'db> {
         let db = self.db;
         let mut files = workspace_files(db).clone();
         files.sort_by_cached_key(|file| file.path(db).to_url().to_string());
         files.into_iter().flat_map(move |file| {
             let model = SemanticModel::new(db, file);
             file.analyzed_calls(db, keep)
-                .filter(move |(scope, call)| {
-                    self.may_call_owner(model.call_head_type(*scope, call))
+                .filter_map(move |(scope, call)| {
+                    let head = model.call_head_type(scope, &call);
+                    if !self.may_call_owner(head) {
+                        return None;
+                    }
+                    self.check_call(file, &call, head).transpose()
                 })
-                .filter_map(move |(_, call)| self.blocker(file, &call))
+                .map(move |name| name.map(|range| FileRange { file, range }))
         })
     }
 
@@ -181,12 +204,19 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
         })
     }
 
-    fn blocker(&self, file: File, call: &RCall) -> Option<String> {
+    /// The argument name to edit in `call`, `None` when the call can stay as
+    /// written, or a reason that prevents the rename.
+    fn check_call(
+        &self,
+        file: File,
+        call: &RCall,
+        head: Type<'db>,
+    ) -> Result<Option<TextRange>, String> {
         let at = |range| site_location(self.db, file, Some(range));
         let call_range = call.syntax().text_trimmed_range();
         let arguments = CallArguments::new(call).filter(|arguments| !arguments.has_syntax_error());
         let Some(arguments) = arguments else {
-            return Some(format!(
+            return Err(format!(
                 "Oak can't read the arguments of the call at {}.",
                 at(call_range)
             ));
@@ -199,7 +229,7 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
         };
 
         if let Some(reason) = unreadable_argument(&supplied, location) {
-            return Some(reason);
+            return Err(reason);
         }
 
         let relevant = supplied
@@ -215,14 +245,22 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
         // replacement assignment can supply others implicitly.
         if let Some(argument) = &relevant {
             if call.is_piped() {
-                return Some(format!(
+                return Err(format!(
                     "{argument} is in a pipe stage, which can receive arguments that aren't written in the call."
                 ));
             }
-            if call.is_replacement_target() {
-                return Some(format!(
-                    "{argument} is in the target of an assignment, which Oak doesn't check."
-                ));
+            match replacement(call) {
+                None => {},
+                Some(Replacement::Certain) => {
+                    return Err(format!(
+                        "{argument} is in the target of an assignment, which Oak doesn't check."
+                    ));
+                },
+                Some(Replacement::Possible) => {
+                    return Err(format!(
+                        "{argument} may be in the target of an assignment, which Oak doesn't check."
+                    ));
+                },
             }
         }
 
@@ -233,29 +271,104 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
             true => "could",
             false => "would",
         };
-        // The arguments stay the same and only one parameter changes name.
-        // Only that parameter can join or leave the set an ambiguous name
-        // abbreviates, so comparing candidate counts is enough.
         let before = match_supplied(self.before, &supplied);
-        let after = match_supplied(&self.after, &supplied);
-        if before != after {
-            return Some(
-                self.changed_name(&supplied, &before, &after, modal, location)
-                    .unwrap_or_else(|| {
-                        format!(
-                            "the call at {} {modal} match its arguments differently.",
-                            at(call_range)
-                        )
-                    }),
-            );
+        let edited = self.argument_to_edit(head, &supplied, &before);
+        let mut renamed = supplied.clone();
+        if let Some(SuppliedArgument::Named { name, .. }) =
+            edited.and_then(|index| renamed.get_mut(index))
+        {
+            *name = self.new;
+        }
+        // `ArgumentMap` counts the formals an ambiguous name could match.
+        // Without an edit, only the renamed formal can enter or leave that
+        // set, so the count suffices. We never edit an ambiguous call.
+        let expected = match edited {
+            Some(index) => before.with_exact_match(index),
+            None => before.clone(),
+        };
+        let after = match_supplied(&self.after, &renamed);
+        if expected != after {
+            return Err(self
+                .changed_name(&supplied, &expected, &after, modal, location)
+                .unwrap_or_else(|| {
+                    format!(
+                        "the call at {} {modal} match its arguments differently.",
+                        at(call_range)
+                    )
+                }));
         }
         if relevant.is_some() && before.is_rejected() {
-            return Some(format!(
+            return Err(format!(
                 "R rejects the arguments of the call at {}, so Oak can't check it.",
                 at(call_range)
             ));
         }
-        None
+
+        let Some(index) = edited.filter(|&index| supplied[index] != renamed[index]) else {
+            return Ok(None);
+        };
+        let name = arguments
+            .syntax(index)
+            .and_then(|argument| argument.name_clause()?.name().ok());
+        match name {
+            Some(AnyRArgumentName::RIdentifier(_) | AnyRArgumentName::RStringValue(_)) => {
+                Ok(name.map(|name| name.syntax().text_trimmed_range()))
+            },
+            // R accepts `NULL =`, `... =` and `..1 =`, and they can match a
+            // parameter, as `..1 =` abbreviates `..1st`. `editable_delimiter()`
+            // can't rewrite these tokens.
+            _ => Err(format!(
+                "Oak can't rewrite the argument name at {}, which is written as a special token.",
+                location(index)
+            )),
+        }
+    }
+
+    /// The index of the argument that names the renamed parameter, in full or
+    /// in part, if Oak can edit it. With `None`, the arguments must still
+    /// match as written. Oak never expands even an abbreviation if:
+    ///
+    /// - The call head's type isn't exactly the function being renamed. A union
+    ///   with `Unknown` or a shipped declaration can also represent a function
+    ///   that keeps the old parameter name.
+    ///
+    /// - The call forwards `...`. A forwarded argument can supply the new name
+    ///   too, or take an exact match before R tries an abbreviation.
+    ///
+    /// - R rejects the call. The name may be meant for another parameter.
+    ///
+    /// - The function may forward its caller's arguments. For example,
+    ///   `UseMethod()` passes the written names to a method whose parameters
+    ///   Oak isn't renaming.
+    ///
+    /// In `h(width = , 42)`, the empty argument names `width` but `42` supplies
+    /// its value. That's why we look at each argument's match rather than
+    /// [`ArgumentMap::formal_argument()`].
+    fn argument_to_edit(
+        &self,
+        head: Type<'db>,
+        supplied: &[SuppliedArgument],
+        before: &ArgumentMap,
+    ) -> Option<usize> {
+        if head != Type::Function(self.owner) ||
+            supplied.contains(&SuppliedArgument::ForwardedDots) ||
+            before.is_rejected()
+        {
+            return None;
+        }
+        let index = before.arguments().iter().position(|matched| {
+            matches!(
+                matched,
+                ArgumentMatch::Formal {
+                    index,
+                    kind: MatchKind::Exact | MatchKind::Partial,
+                } if *index == self.slot
+            )
+        })?;
+        let forwards = self
+            .forwards
+            .get_or_init(|| may_forward_caller_arguments(self.db, self.owner));
+        (!forwards).then_some(index)
     }
 
     /// Report the first named argument whose match changes. A positional
@@ -328,6 +441,26 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
             ArgumentMatch::Unknown => None,
         }
     }
+}
+
+/// `UseMethod()` forwards the arguments of the function whose frame it
+/// runs in. A call inside `on.exit()` counts, but a call inside a nested
+/// function forwards that function's arguments instead.
+///
+/// Oak misses dispatch through an infix operator. With
+/// `` `%u%` <- UseMethod ``, `"h" %u% x` dispatches on `x`, but the index
+/// records no use of `%u%` at the operator. Oak recognizes the equivalent call
+/// `` `%u%`("h", x) ``.
+fn may_forward_caller_arguments(db: &dyn Db, function: FunctionId) -> bool {
+    let model = SemanticModel::new(db, function.file(db));
+    function.frame_calls(db).any(|(scope, call)| {
+        candidate_functions(db, &model.call_head_type(scope, &call)).any(|callee| {
+            callee
+                .declaration(db)
+                .as_ref()
+                .is_some_and(|declaration| declaration.forwards_caller_arguments())
+        })
+    })
 }
 
 /// The position of the only formal called `old`, and the signature that calls

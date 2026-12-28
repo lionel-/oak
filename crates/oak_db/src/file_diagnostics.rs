@@ -513,14 +513,10 @@ fn published_lookups(
         .collect()
 }
 
-/// Whether code in `scope` runs in the file's top-level frame, as the scan
-/// decides it: the nearest enclosing scope that owns bindings is the file's.
+/// Whether the scan places `scope` in the file's top-level frame.
 fn runs_at_file_scope(index: &SemanticIndex, scope: ScopeId) -> bool {
-    index
-        .ancestor_scope_ids(scope)
-        .map(|ancestor| index.scope(ancestor).kind())
-        .find(|kind| kind.owns_bindings())
-        .is_some_and(|kind| matches!(kind, ScopeKind::File))
+    let frame = index.frame_scope_id(scope);
+    matches!(index.scope(frame).kind(), ScopeKind::File)
 }
 
 /// The call whose whole range is `range`.

@@ -7,6 +7,7 @@ pub mod effects;
 #[cfg(feature = "testing")]
 pub mod fuzz;
 pub mod name_set;
+pub mod replacement;
 pub mod resolver;
 pub mod semantic_index;
 pub mod signature;

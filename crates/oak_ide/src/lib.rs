@@ -60,7 +60,7 @@ pub use namespace_completions::NamespaceItem;
 use oak_db::File;
 pub use oak_semantic::signature::Signature;
 #[cfg(feature = "testing")]
-pub use rename::parameter_rename_blockers;
+pub use rename::parameter_rename_calls;
 pub use rename::prepare_rename;
 pub use rename::rename;
 pub use signature_help::signature_label;
@@ -83,8 +83,11 @@ pub struct FileRange {
 
 /// One edit produced by [`rename`]: a span to replace and the text to write.
 ///
+/// When `w` in `h(w = 1)` abbreviates the parameter being renamed, the edit
+/// replaces `w` with the full new name.
+///
 /// The text is already rendered in the site's own spelling, a bare identifier,
-/// or a quoted string when the site binds the name in string form. So the LSP
+/// or a quoted string when the site writes the name in string form. So the LSP
 /// layer only converts ranges and wires files, it makes no decision about how
 /// the name should appear.
 #[derive(Debug, Clone, PartialEq, Eq)]
