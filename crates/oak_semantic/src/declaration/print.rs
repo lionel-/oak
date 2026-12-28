@@ -283,6 +283,7 @@ impl Declaration {
                 CallPart::Operand(Some("recursive"), recursive.as_ref()),
                 CallPart::Operand(Some("use.names"), use_names.as_ref()),
             ]),
+            Operation::ForwardCallerArguments => self.write_call(f, "ForwardCallerArguments", &[]),
             Operation::Hole(hole) => self.write_hole(f, hole),
             Operation::Qualified(operation) => self.write_qualified(f, operation),
         }

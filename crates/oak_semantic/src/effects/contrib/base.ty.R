@@ -344,6 +344,18 @@ Vectorize <- function(
     }))
 }
 
+UseMethod <- function(generic, object) {
+    declare(oak({
+        ForwardCallerArguments
+    }))
+}
+
+NextMethod <- function(generic = NULL, object = NULL, ...) {
+    declare(oak({
+        ForwardCallerArguments
+    }))
+}
+
 library <- function(
     package,
     help,

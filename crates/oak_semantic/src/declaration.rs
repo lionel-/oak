@@ -192,6 +192,15 @@ enum Operation {
         recursive: Option<Operand>,
         use_names: Option<Operand>,
     },
+    /// The declared function may forward its caller's arguments to another
+    /// function, which matches them again. For example, if `h()` calls
+    /// `UseMethod("h")`, the method receives `width = 10` from `h(width = 10)`,
+    /// whatever `h()` calls its own parameter.
+    ///
+    /// The declared function's own arguments are separate. For example,
+    /// arguments in `NextMethod()`'s `...` can override forwarded arguments.
+    /// The scan ignores this operation.
+    ForwardCallerArguments,
     /// A hole written as a statement: `.(x)` consumes the value of `x`, and
     /// `.(substitute(x))` retains the written expression.
     Hole(Hole),

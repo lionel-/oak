@@ -85,6 +85,7 @@ const OPERATIONS: &[&str] = &[
     "GetFunction",
     "MatchFun",
     "Combine",
+    "ForwardCallerArguments",
     "Returns",
     "ReturnEarly",
 ];
@@ -619,6 +620,10 @@ impl Parser {
                     false => TargetAccess::Write,
                 };
                 Some(Operation::BindingOperator { access })
+            },
+            "ForwardCallerArguments" => {
+                self.operation_arguments(&name, range, call, &[], &[])?;
+                Some(Operation::ForwardCallerArguments)
             },
             "Eval" => self.eval(range, call),
             "Bquote" => {
@@ -1589,6 +1594,7 @@ fn statement_name(statement: &Statement) -> String {
         Operation::Substitute { .. } => String::from("Substitute()"),
         Operation::Lookup { lookup, .. } => format!("{}()", lookup.kind().name()),
         Operation::Combine { .. } => String::from("Combine()"),
+        Operation::ForwardCallerArguments => String::from("ForwardCallerArguments"),
         Operation::Hole(_) => String::from(".(substitute())"),
         Operation::Qualified(qualified) => format!("{}::{}()", qualified.package, qualified.name),
     }

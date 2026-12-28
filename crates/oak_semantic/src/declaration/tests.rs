@@ -915,6 +915,54 @@ fn test_lookups_are_not_handlers() {
     );
 }
 
+/// `ForwardCallerArguments` tells rename about forwarding without giving
+/// the scan an effect to apply or specifying a return value.
+#[test]
+fn test_forward_caller_arguments() {
+    let source = "function(generic, object) declare(oak({ ForwardCallerArguments }))";
+    let declaration = parse_clean(source);
+    assert!(declaration.forwards_caller_arguments());
+    assert!(!declaration.is_semantic());
+    assert!(!declaration.has_effects());
+    assert!(!declaration.has_argument_lookups());
+    assert_eq!(visits(&declaration), []);
+    assert_eq!(declaration.return_operand(), None);
+    assert_canonical(source);
+
+    // Using the function's own `...` doesn't imply that it forwards its
+    // caller's arguments.
+    let source = "function(...) declare(oak({ Returns(Combine(...)) }))";
+    assert!(!parse_clean(source).forwards_caller_arguments());
+
+    let forwarding: Vec<String> = packages()
+        .flat_map(|package| {
+            let Some(source) = text(package) else {
+                panic!("no stub for `{package}`");
+            };
+            let stub = parse_stub(&parse(source, RParserOptions::default()).tree());
+            let names: Vec<String> = stub
+                .declarations()
+                .filter(|(_, declaration)| declaration.forwards_caller_arguments())
+                .map(|(name, _)| format!("{package}::{name}"))
+                .collect();
+            names
+        })
+        .collect();
+    assert_eq!(forwarding, ["base::NextMethod", "base::UseMethod"]);
+}
+
+#[test]
+fn test_forward_caller_arguments_rejections() {
+    assert_eq!(
+        messages("function(x) declare(oak({ ForwardCallerArguments(.(x)) }))"),
+        ["The arguments don't match `ForwardCallerArguments()`."]
+    );
+    assert_eq!(
+        messages("function(x) declare(oak(x = ForwardCallerArguments))"),
+        ["Operations go in the final block, as in `oak({ MatchFun(.(FUN)) })`, not in a named entry."]
+    );
+}
+
 #[test]
 fn test_get_function_needs_its_character_guard() {
     let guard = "`GetFunction(.(what))` is written under `if (.(is.character(what)))`: R looks up a string as a function and uses a function as it is.";
@@ -1991,6 +2039,7 @@ fn test_round_trip_every_construct() {
         "function(what) declare(oak({ if (.(is.character(what))) GetFunction(.(what), envir = .(environment())) }))",
         "function(FUN) declare(oak({ if (.(is.character(FUN))) GetFunction(.(FUN), envir = .(asNamespace(\"base\"))) }))",
         "function(FUN) declare(oak({ if (.(is.character(FUN))) GetFunction(.(FUN), envir = .(asNamespace(\"my \\\"pkg\\\"\"))) }))",
+        "function(generic, object) declare(oak({ ForwardCallerArguments }))",
         // Results
         "function(...) declare(oak({ Returns(Never) }))",
         "function(x) declare(oak({ Returns(.(x)) }))",
@@ -2029,7 +2078,7 @@ fn test_round_trip_every_stub() {
             count += 1;
         }
     }
-    assert_eq!(count, 66);
+    assert_eq!(count, 68);
 }
 
 /// The `sourceDir()` idiom is shipped too, outside the stubs.

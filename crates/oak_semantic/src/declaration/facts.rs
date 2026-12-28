@@ -163,6 +163,14 @@ impl Declaration {
             })
     }
 
+    /// Whether the declared function may forward its caller's arguments to
+    /// another function. For example, `UseMethod()` lets the method match
+    /// the argument names written in the call to the generic.
+    pub fn forwards_caller_arguments(&self) -> bool {
+        self.operations()
+            .any(|(operation, _)| matches!(operation, Operation::ForwardCallerArguments))
+    }
+
     pub(crate) fn attach_operand(&self) -> Option<&Operand> {
         self.operations()
             .find_map(|(operation, _)| match operation {
@@ -411,7 +419,9 @@ fn operation_uses(operation: &Operation, add: &mut impl FnMut(FormalRef, FormalU
             add(*formal, FormalUse::Value);
             Vec::new()
         },
-        Operation::Hole(Hole::Environment(_)) | Operation::BindingOperator { .. } => Vec::new(),
+        Operation::Hole(Hole::Environment(_)) |
+        Operation::BindingOperator { .. } |
+        Operation::ForwardCallerArguments => Vec::new(),
         Operation::Qualified(qualified) => qualified
             .arguments
             .iter()
