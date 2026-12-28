@@ -278,4 +278,5 @@ fn only_a_file_binding_searches_other_files_that_spell_the_name() {
     assert_eq!(search(global, miss), (1, 1));
     // `rare(1)` takes two steps in each file.
     assert_eq!(search(global, hit), (11, 11));
+    assert_eq!(search(global, r#""r\x61re"(1)"#), (11, 11));
 }

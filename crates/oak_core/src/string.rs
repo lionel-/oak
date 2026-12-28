@@ -55,6 +55,45 @@ pub fn decode_string_prefix(prefix: &str) -> Option<String> {
     decode(prefix, Extent::Prefix)
 }
 
+/// Whether `source` may contain `name`, either as written or as the value of a
+/// string literal.
+///
+/// If [`decode_string()`] gives `name` for a literal anywhere in `source`, the
+/// answer is `true`. It can also be `true` when no literal has that value: one
+/// escape for a character of `name` is enough, wherever it is. Use this to
+/// skip files, never as evidence that the name occurs.
+///
+/// If the literal's body doesn't contain `name` verbatim, decoding must
+/// interpret an escape or normalize a `\r\n` line break. Each escape
+/// contributes a character, a UTF-8 byte or a UTF-16 code unit of `name`,
+/// so the search need not find the literal's boundaries.
+pub fn may_spell(source: &str, name: &str) -> bool {
+    if source.contains(name) {
+        return true;
+    }
+    // Any `\r\n` will do, because a literal can mix both kinds of line breaks.
+    if name.contains('\n') && source.contains("\r\n") {
+        return true;
+    }
+    source.match_indices('\\').any(|(backslash, _)| {
+        // In `"\\x41"`, this also reads the second backslash as the start of an
+        // escape. That can only add a match.
+        let mut chars = source[backslash + 1..].chars().peekable();
+        match escape(&mut chars) {
+            Some(Escape::Byte(byte)) => name.as_bytes().contains(&byte),
+            Some(Escape::CodePoint(code_point)) => match char::from_u32(code_point) {
+                Some(c) => name.contains(c),
+                // Two surrogate escapes can form one character of `name`.
+                None => name
+                    .encode_utf16()
+                    .any(|unit| u32::from(unit) == code_point),
+            },
+            Some(Escape::Char(c)) => name.contains(c),
+            None => false,
+        }
+    })
+}
+
 /// Whether the decoded text is a whole literal or may stop before its end.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Extent {
@@ -308,6 +347,7 @@ fn string_from_code_points(code_points: &[u32]) -> Option<String> {
 mod tests {
     use crate::string::decode_string;
     use crate::string::decode_string_prefix;
+    use crate::string::may_spell;
 
     fn some(value: &str) -> Option<String> {
         Some(value.to_string())
@@ -553,5 +593,146 @@ mod tests {
     fn test_prefix_malformed_starts() {
         assert_eq!(decode_string_prefix(""), None);
         assert_eq!(decode_string_prefix("abc"), None);
+    }
+
+    /// Candidate spellings of `c`. The caller checks the whole literal
+    /// because byte and Unicode escapes cannot mix, and a following digit
+    /// can become part of an escape.
+    fn spellings(c: char) -> Vec<String> {
+        let code_point = c as u32;
+        let mut utf8 = [0; 4];
+        let bytes = c.encode_utf8(&mut utf8).as_bytes();
+        let escape_bytes = |write: fn(&u8) -> String| bytes.iter().map(write).collect::<String>();
+        let mut utf16 = [0; 2];
+        let units = c.encode_utf16(&mut utf16);
+        let mut out = vec![
+            c.to_string(),
+            escape_bytes(|byte| format!("\\{byte:o}")),
+            escape_bytes(|byte| format!("\\{byte:03o}")),
+            escape_bytes(|byte| format!("\\x{byte:x}")),
+            escape_bytes(|byte| format!("\\x{byte:02X}")),
+            units.iter().map(|unit| format!("\\u{unit:04x}")).collect(),
+            units
+                .iter()
+                .map(|unit| format!("\\u{{{unit:X}}}"))
+                .collect(),
+            format!("\\U{code_point:08X}"),
+            format!("\\U{{{code_point:x}}}"),
+        ];
+        let simple = match c {
+            '\x07' => Some("\\a"),
+            '\t' => Some("\\t"),
+            '\r' => Some("\\r"),
+            '\n' => Some("\\n"),
+            _ => None,
+        };
+        out.extend(simple.map(str::to_string));
+        if matches!(c, '\\' | '"' | '\'' | '`' | ' ' | '\n') {
+            out.push(format!("\\{c}"));
+        }
+        if c == '\n' {
+            out.extend(["\r\n".to_string(), "\\\r\n".to_string()]);
+        }
+        out
+    }
+
+    #[test]
+    fn test_may_spell_admits_every_generated_spelling() {
+        // A backslash just before the opening quote must not hide a match.
+        let contexts = [
+            ("", ""),
+            ("\"\\\\\"; ", "()"),
+            ("g(\"\\\\d+\", r\"(\\)\", ", ")\r\n# \\"),
+            ("# \\\r\n\\", "41} \\x"),
+        ];
+        for name in [
+            "A1",
+            "a b",
+            "a\nb",
+            "\n\n",
+            "\r\n",
+            "\\x",
+            "\\\\",
+            "\"'`",
+            "\t\x07",
+            "\u{e9}f",
+            "\u{1F600}1",
+        ] {
+            let mut bodies = vec![String::new()];
+            for c in name.chars() {
+                let spellings = spellings(c);
+                bodies = bodies
+                    .iter()
+                    .flat_map(|body| spellings.iter().map(move |next| format!("{body}{next}")))
+                    .collect();
+            }
+            let mut escaped = 0;
+            for body in bodies {
+                for literal in [
+                    format!("\"{body}\""),
+                    format!("'{body}'"),
+                    format!("r\"-({body})-\""),
+                ] {
+                    if decode_string(&literal).as_deref() != Some(name) {
+                        continue;
+                    }
+                    escaped += usize::from(!literal.contains(name));
+                    for (before, after) in contexts {
+                        let source = format!("{before}{literal}{after}");
+                        assert!(may_spell(&source, name), "{source:?} spells {name:?}");
+                    }
+                }
+            }
+            // Each name can be written entirely with byte, `\u` or `\U`
+            // escapes, each with either kind of quote.
+            assert!(escaped >= 6, "{name:?} has {escaped} escaped spellings");
+        }
+    }
+
+    // The previous test starts from the name. Here the value comes from
+    // `decode_string()`, so a spelling that `spellings()` lacks is covered too.
+    #[test]
+    fn test_may_spell_admits_every_short_literal() {
+        let alphabet = [
+            "\\", "x", "u", "U", "{", "}", "4", "1", "0", "n", " ", "'", "\r", "\n",
+        ];
+        let mut bodies = vec![String::new()];
+        let mut decoded = 0;
+        for _ in 0..5 {
+            bodies = bodies
+                .iter()
+                .flat_map(|body| alphabet.iter().map(move |next| format!("{body}{next}")))
+                .collect();
+            for body in &bodies {
+                let literal = format!("\"{body}\"");
+                let Some(value) = decode_string(&literal) else {
+                    continue;
+                };
+                decoded += 1;
+                assert!(may_spell(&literal, &value), "{literal:?} is {value:?}");
+            }
+        }
+        assert!(decoded > 100_000);
+    }
+
+    #[test]
+    fn test_may_spell_looks_for_escapes_of_the_name() {
+        for source in [
+            r#"other <- \(x) paste(x, "\n", "\\d+", '\"')"#,
+            r#""\u00e9\U{1F600}\x41\101""#,
+            r#""\uD83D\uDE00""#,
+            "\"a\\\r\nb\"",
+            r#""C:\\Users""#,
+            "\\",
+        ] {
+            assert!(!may_spell(source, "rare"));
+        }
+        for source in [r"\x72", r"\162", r"\u0072", r"\U{72}", "rare"] {
+            assert!(may_spell(source, "rare"));
+        }
+        // The second backslash looks like the start of `\x72` even though
+        // the literal decodes to the four characters `\x72`.
+        assert!(may_spell(r#""\\x72""#, "rare"));
+        assert!(may_spell("x\r\n", "a\nb"));
     }
 }

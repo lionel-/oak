@@ -28,6 +28,7 @@ use salsa::Setter;
 use super::support::add_workspace_package;
 use super::support::default_package;
 use super::support::edit_pairs;
+use super::support::edited_text;
 use super::support::install_library_package;
 use super::support::install_library_package_files;
 use super::support::offset;
@@ -100,6 +101,16 @@ fn check(
             .map_err(String::as_str),
         edits
     );
+}
+
+/// Check a definition and a use in different files from both cursor
+/// positions. References and edits list the cursor's file first.
+fn check_both_ends(db: &OakDatabase, definition: Site, call: Site) {
+    let targets = [definition];
+    let sites = [definition, call];
+    check(db, definition, &targets, &sites, Ok(&sites));
+    let sites = [call, definition];
+    check(db, call, &targets, &sites, Ok(&sites));
 }
 
 fn refuse(db: &OakDatabase, (file, range): Site, message: &str) {
@@ -1081,9 +1092,149 @@ fn simple_escape_in_a_string_head_without_the_literal_name() {
         .map(|target| (target.file, target.focus_range))
         .collect();
     assert_eq!(targets, [function]);
-    // Lookup decodes the head. Cross-file search admits numeric escapes
-    // but not a simple escaped space without the literal name.
-    check(&db, function, &[function], &[function], Ok(&[function]));
+    // The index records the decoded name, but the cross-file search must
+    // find `h.R` without the literal text `a b`.
+    check_both_ends(&db, function, call);
+}
+
+#[test]
+fn every_spelling_of_a_string_head_is_renamed_from_both_ends() {
+    for (definition, head) in [
+        ("`a b`", r#""a\ b""#),
+        ("`a b`", r#""\x61\x20\x62""#),
+        ("`a b`", r#"'\141 b'"#),
+        ("`a b`", r#""\u0061\u{20}\U00000062""#),
+        ("`a\"b`", r#""a\"b""#),
+        ("`a\nb`", r#""a\nb""#),
+        ("`a\nb`", "\"a\r\nb\""),
+        ("`a\nb`", "\"a\\\r\nb\""),
+        ("`\u{e9}`", r#""\xc3\xa9""#),
+        ("`\u{1F600}`", r#""\uD83D\uDE00""#),
+    ] {
+        let mut db = OakDatabase::new();
+        let source = format!("{definition} <- function() 42\r\nsource('h.R')\r\n");
+        let main = upsert(&mut db, "main.R", &source);
+        let child = upsert(&mut db, "h.R", &format!("1\r\n{head}()\r\n"));
+        let name = |start: usize, text: &str| {
+            TextRange::at(offset(start as u32), offset(text.len() as u32))
+        };
+        let sites = [(main, name(0, definition)), (child, name(3, head))];
+        check_both_ends(&db, sites[0], sites[1]);
+        for cursor in sites {
+            let edits = rename(&db, cursor.0, cursor.1.start(), "g").unwrap();
+            assert_eq!(
+                edited_text(&db, main, &edits),
+                "g <- function() 42\r\nsource('h.R')\r\n"
+            );
+            assert_eq!(edited_text(&db, child, &edits), "1\r\ng()\r\n");
+        }
+    }
+}
+
+#[test]
+fn an_escaped_spelling_is_not_evidence_of_a_use() {
+    let mut db = OakDatabase::new();
+    let main = upsert(
+        &mut db,
+        "main.R",
+        "`a b` <- function() 42; source('h.R'); source('data.R'); source('other.R')",
+    );
+    let child = upsert(&mut db, "h.R", r#""a\ b"(); print("a\ b")"#);
+    // `print()` reads its string as a value.
+    let data = upsert(&mut db, "data.R", r#"x <- "a\ b"; print("\x61 b")"#);
+    let other = upsert(&mut db, "other.R", r#"`a b` <- function() 1; "a\ b"()"#);
+    let site = |file, start, end| (file, TextRange::new(offset(start), offset(end)));
+
+    let sites = [site(main, 0, 5), site(child, 0, 6)];
+    check_both_ends(&db, sites[0], sites[1]);
+    for cursor in sites {
+        let edits = rename(&db, cursor.0, cursor.1.start(), "g").unwrap();
+        assert_eq!(edited_text(&db, child, &edits), r#"g(); print("a\ b")"#);
+        assert!(!edits
+            .iter()
+            .any(|edit| edit.file == data || edit.file == other));
+    }
+    let sites = [site(other, 0, 5), site(other, 23, 29)];
+    for cursor in sites {
+        check(&db, cursor, &sites[..1], &sites, Ok(&sites));
+    }
+}
+
+#[test]
+fn a_string_binding_stays_quoted_when_its_escaped_call_is_renamed() {
+    let mut db = OakDatabase::new();
+    let main = upsert(
+        &mut db,
+        "main.R",
+        "assign(\"a b\", function() 42); source('h.R')",
+    );
+    let child = upsert(&mut db, "h.R", r#""a\ b"()"#);
+    let sites = [
+        (main, TextRange::new(offset(7), offset(12))),
+        (child, TextRange::new(offset(0), offset(6))),
+    ];
+    check_both_ends(&db, sites[0], sites[1]);
+    for cursor in sites {
+        let edits = rename(&db, cursor.0, cursor.1.start(), "g").unwrap();
+        assert_eq!(
+            edited_text(&db, main, &edits),
+            "assign(\"g\", function() 42); source('h.R')"
+        );
+        assert_eq!(edited_text(&db, child, &edits), "g()");
+    }
+
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "main.R", "assign(\"a b\", 42); `a b`");
+    let edits = rename(&db, file, offset(7), "g").unwrap();
+    assert_eq!(edited_text(&db, file, &edits), "assign(\"g\", 42); g");
+}
+
+// Count index executions during rename group expansion. A candidate file
+// with no use of `rare` adds no lookup steps. Calling `rename()` would
+// also check every workspace file for analysis limits in this fixture.
+#[test]
+fn ordinary_escapes_do_not_admit_a_file_to_the_search() {
+    let work = |source: &str| {
+        let (mut db, executions) = counting_db();
+        let main = add_workspace_package(&mut db, "home", "", &[("a.R", "rare <- 1; rare")])[0];
+        for index in 0..5 {
+            let files = [("b.R", source)];
+            add_workspace_package(&mut db, &format!("other{index}"), "", &files);
+        }
+        reset_lookup_counts();
+        let model = SemanticModel::new(&db, main);
+        let cursor = model.rename_cursor_at(offset(0)).unwrap().unwrap();
+        cursor.expand().unwrap();
+        (
+            executions(&db, "semantic_index"),
+            lookup_counts().step_evaluations,
+        )
+    };
+    let ordinary = r#"other <- \(x) paste(x, "\n", "\\d+", "\u00e9")"#;
+    assert_eq!(work(ordinary), (1, 1));
+    // `\x72` decodes to the `r` in `rare`, so all five files qualify
+    // even though none uses `rare`.
+    assert_eq!(work(r#"other <- "\x72""#), (6, 1));
+}
+
+#[test]
+fn an_escaped_function_name_argument_is_renamed_and_stays_quoted() {
+    let mut db = OakDatabase::new();
+    let main = upsert(&mut db, "main.R", "`a b` <- function(x) x; source('h.R')");
+    let child = upsert(&mut db, "h.R", r#"lapply(1, "a\ b")"#);
+    let sites = [
+        (main, TextRange::new(offset(0), offset(5))),
+        (child, TextRange::new(offset(10), offset(16))),
+    ];
+    check_both_ends(&db, sites[0], sites[1]);
+    for cursor in sites {
+        let edits = rename(&db, cursor.0, cursor.1.start(), "g").unwrap();
+        assert_eq!(
+            edited_text(&db, main, &edits),
+            "g <- function(x) x; source('h.R')"
+        );
+        assert_eq!(edited_text(&db, child, &edits), r#"lapply(1, "g")"#);
+    }
 }
 
 #[test]

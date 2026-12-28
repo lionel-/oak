@@ -18,6 +18,7 @@ use std::collections::HashSet;
 
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
+use oak_core::string::may_spell;
 use oak_db::all_used_files;
 use oak_db::navigation_targets;
 use oak_db::workspace_files;
@@ -476,7 +477,7 @@ fn linked_uses<'db>(
             let source = candidate_file.source_text(db);
             if source.contains(text) {
                 qualified_files.push(candidate_file);
-            } else if !locally_scoped && !has_name_escape(source) {
+            } else if !locally_scoped && !may_spell(source, text) {
                 continue;
             }
             for resolved in resolver.resolve_uses_of(candidate_file, name, Some(cursor)) {
@@ -583,9 +584,9 @@ fn reference_files<'db>(
         vec![file]
     } else {
         let text = name.text(db).as_str();
-        matching_files(db, file, |source| {
-            source.contains(text) || has_name_escape(source)
-        })
+        // String call heads and function-name arguments can spell the name
+        // with escapes. Resolution decides whether a use reaches a target.
+        matching_files(db, file, |source| may_spell(source, text))
     }
 }
 
@@ -728,17 +729,6 @@ fn namespace_references<'db>(
     References::SameSpelling { sites }
 }
 
-/// Only bare uses include decoded string heads. A lambda or a newline
-/// escape is not evidence that the file could contain the missing name.
-fn has_name_escape(source: &str) -> bool {
-    source.split('\\').skip(1).any(|tail| {
-        matches!(
-            tail.as_bytes().first(),
-            Some(b'x' | b'u' | b'U' | b'0'..=b'7')
-        )
-    })
-}
-
 fn all_matching_files(db: &dyn Db, cursor_file: File, text: &str) -> Vec<File> {
     matching_files(db, cursor_file, |source| source.contains(text))
 }
@@ -765,12 +755,12 @@ fn matching_files(db: &dyn Db, cursor_file: File, matches: impl Fn(&str) -> bool
 #[cfg(test)]
 mod tests {
     use aether_path::FilePath;
+    use oak_core::string::may_spell;
     use oak_db::OakDatabase;
     use oak_scan::DbScan;
     use url::Url;
 
     use super::all_matching_files;
-    use super::has_name_escape;
 
     #[test]
     fn ordinary_escapes_do_not_trigger_searches() {
@@ -779,10 +769,10 @@ mod tests {
             FilePath::from_url(&Url::parse("file:///main.R").unwrap()),
             r#"g <- \(x) paste(x, "\n", "\\d+")"#.to_owned(),
         );
-        assert!(!has_name_escape(file.source_text(&db)));
+        assert!(!may_spell(file.source_text(&db), "rare"));
         assert_eq!(all_matching_files(&db, file, "rare"), []);
         for escape in [r"\x66", r"\u0066", r"\U00000066", r"\146"] {
-            assert!(has_name_escape(escape));
+            assert!(may_spell(escape, "f"));
         }
     }
 }
