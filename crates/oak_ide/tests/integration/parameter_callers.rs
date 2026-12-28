@@ -142,34 +142,17 @@ fn test_rename_compares_the_whole_match() {
             Some("R rejects the arguments of the call at test.R:2:1, so Oak can't check it.".to_string()),
         ),
         ("width, height", "h(1, zzz = 2)", "size", None),
+        // R rejects this call before and after.
+        (
+            "width, start, stop",
+            "h(s = 1)",
+            "size",
+            Some("`s =` at test.R:2:3 would abbreviate a different set of parameters.".to_string()),
+        ),
         // A formal after `...` takes only its exact name.
         ("..., width = 1", "h(w = 10, s = 1)", "size", None),
         ("..., width = 1", "h(width = 10)", "size", Some(format!("`width =` at test.R:2:3 {loses}"))),
         ("..., width = 1", "h(size = 10)", "size", Some(format!("`size =` at test.R:2:3 {gains}"))),
-        // Forwarded dots, also under a name, in backticks or through a pipe.
-        (
-            EXAMPLE,
-            "f <- function(...) h(...)",
-            "size",
-            Some("`...` at test.R:2:22 can forward arguments under either name.".to_string()),
-        ),
-        (
-            EXAMPLE,
-            "f <- function(...) h(junk = ...)",
-            "size",
-            Some("`...` at test.R:2:29 can forward arguments under either name.".to_string()),
-        ),
-        (EXAMPLE, "f <- function(...) h(`...`)", "size", Some("`...` at test.R:2:22 can forward arguments under either name.".to_string())),
-        (EXAMPLE, r"f <- function(...) h(junk = `\x2e..`)", "size", Some("`...` at test.R:2:29 can forward arguments under either name.".to_string())),
-        (EXAMPLE, "f <- function(...) ... |> h()", "size", Some("`...` at test.R:2:20 can forward arguments under either name.".to_string())),
-        (EXAMPLE, "f <- function(...) ... |> h(w = 2)", "wide", Some("`...` at test.R:2:20 can forward arguments under either name.".to_string())),
-        (EXAMPLE, "f <- function(...) ... |> h(junk = _)", "size", Some("`...` at test.R:2:20 can forward arguments under either name.".to_string())),
-        (EXAMPLE, "f <- function(...) `...` |> h()", "size", Some("`...` at test.R:2:20 can forward arguments under either name.".to_string())),
-        (EXAMPLE, r"f <- function(...) `\x2e..` |> h(junk = _)", "size", Some("`...` at test.R:2:20 can forward arguments under either name.".to_string())),
-        (EXAMPLE, "h('...'); h(junk = '...'); '...' |> h()", "size", None),
-        (EXAMPLE, "f <- function(...) ... |> g() |> h()", "size", None),
-        // `%>%` takes `...` as its own arguments.
-        (EXAMPLE, "f <- function(...) ... %>% h()", "size", None),
         // R rejects an empty name, but not an empty value.
         (EXAMPLE, "h('' = 10)", "size", Some("the argument at test.R:2:3 has an empty name.".to_string())),
         (EXAMPLE, "h(1, `` = 10)", "size", Some("the argument at test.R:2:6 has an empty name.".to_string())),
@@ -234,6 +217,120 @@ fn test_rename_compares_the_whole_match() {
         assert_eq!(
             (formals, call, new_name, blocker(formals, call, new_name)),
             (formals, call, new_name, expected)
+        );
+    }
+}
+
+/// Arguments that `...` adds don't block the rename, though a forwarded name
+/// can then match differently. Only what is written beside `...` counts.
+/// Oak says "could" because it checks the written arguments as if `...`
+/// were empty.
+#[test]
+fn test_rename_checks_the_arguments_beside_dots() {
+    let ambiguous = "width, weight, ...";
+    let set = "could abbreviate a different set of parameters.";
+    let gains = "could supply the renamed parameter instead of `...`.";
+    let loses = "could supply `...` instead of the renamed parameter.";
+    let piped = "is in a pipe stage, which can receive arguments that aren't written in the call.";
+    let rows: &[(&str, &str, &str, Option<String>)] = &[
+        // R ignores the name given to `...`, however `...` is spelled.
+        (EXAMPLE, "h(...)", "size", None),
+        (EXAMPLE, "h(junk = ...)", "size", None),
+        (EXAMPLE, "h(width = ...)", "size", None),
+        (EXAMPLE, "h(size = ...)", "size", None),
+        (EXAMPLE, "h(`...`)", "size", None),
+        (EXAMPLE, "h(width = `...`)", "size", None),
+        (EXAMPLE, r"h(size = `\x2e..`)", "size", None),
+        (EXAMPLE, r"h(`\x77idth` = ...)", "size", None),
+        (EXAMPLE, "... |> h()", "size", None),
+        (EXAMPLE, "... |> h(junk = _)", "size", None),
+        (EXAMPLE, "... |> h(width = _)", "size", None),
+        (EXAMPLE, r"`\x2e..` |> h(width = _)", "size", None),
+        (EXAMPLE, "... |> g() |> h()", "size", None),
+        (EXAMPLE, "x %>% h(...)", "size", None),
+        (EXAMPLE, "h(obj, ...)[1] <- 3", "size", None),
+        // `%>%` takes `...` as its own arguments.
+        (EXAMPLE, "... %>% h()", "size", None),
+        // A string isn't `...`, and a backticked `_` isn't the placeholder.
+        (EXAMPLE, "h('...'); h(junk = '...'); '...' |> h()", "size", None),
+        (EXAMPLE, "h(width = '...')", "size", Some("`width =` at test.R:2:22 would supply `...` instead of the renamed parameter.".to_string())),
+        (EXAMPLE, "'...' |> h(width = _)", "size", Some(format!("`width =` at test.R:2:31 {piped}"))),
+        (EXAMPLE, "... |> h(width = `_`)", "size", Some(format!("`width =` at test.R:2:29 {piped}"))),
+        // R rejects the empty name, but Oak ignores any name on forwarded
+        // `...`, so it doesn't block the rename.
+        (EXAMPLE, "h('' = ...)", "size", None),
+        // Other arguments written in the call.
+        (EXAMPLE, "h(10, ...)", "size", None),
+        (EXAMPLE, "h(height = 10, ...)", "size", None),
+        (EXAMPLE, "h(w = 2, ...)", "wide", None),
+        (EXAMPLE, "h(width = 10, ...)", "size", Some(format!("`width =` at test.R:2:22 {loses}"))),
+        (EXAMPLE, "h(..., size = 10)", "size", Some(format!("`size =` at test.R:2:27 {gains}"))),
+        (EXAMPLE, "h(width = `...`, size = 3)", "size", Some(format!("`size =` at test.R:2:37 {gains}"))),
+        (EXAMPLE, "h(junk = ..., w = 3)", "size", Some(format!("`w =` at test.R:2:34 {loses}"))),
+        (EXAMPLE, "... |> h(width = 3)", "size", Some(format!("`width =` at test.R:2:29 {piped}"))),
+        (EXAMPLE, "... |> h(w = 2)", "wide", Some(format!("`w =` at test.R:2:29 {piped}"))),
+        (EXAMPLE, "... |> h(width = _, size = 3)", "size", Some(format!("`size =` at test.R:2:40 {piped}"))),
+        (
+            EXAMPLE,
+            "h(obj, width = 2, ...)[1] <- 3",
+            "size",
+            Some("`width =` at test.R:2:27 is in the target of an assignment, which Oak doesn't check.".to_string()),
+        ),
+        // `w` matches alike here, so only the assignment is the reason.
+        (
+            EXAMPLE,
+            "h(obj, w = 2, ...)[1] <- 3",
+            "wide",
+            Some("`w =` at test.R:2:27 is in the target of an assignment, which Oak doesn't check.".to_string()),
+        ),
+        (EXAMPLE, "{ h(...); h(width = 1) }", "size", Some("`width =` at test.R:2:32 would supply `...` instead of the renamed parameter.".to_string())),
+        (EXAMPLE, "h(... 1)", "size", Some("Oak can't read the arguments of the call at test.R:2:20.".to_string())),
+        // With empty `...`, `w` is ambiguous both before and after the
+        // rename to `wide`. If `...` supplies `width`, R matches it exactly
+        // before the rename, leaving only `weight` for `w`.
+        (ambiguous, "h(w = 1, ...)", "wide", None),
+        // If `...` supplies `weight`, `w` goes to `...` after this rename.
+        (ambiguous, "h(w = 1, ...)", "size", Some("`w =` at test.R:2:22 could supply `weight`.".to_string())),
+        // With `start = 3, stop = 2` in `...`, `s` goes to `...` before this
+        // rename and to `size` after it.
+        ("width, start, stop, ...", "h(s = 1, ...)", "size", Some(format!("`s =` at test.R:2:22 {set}"))),
+        // If `...` supplies `weight` and `wool`, `w` supplies `width`
+        // before the rename and goes to `...` afterwards.
+        ("width, weight, wool, ...", "h(w = 1, ...)", "size", Some(format!("`w =` at test.R:2:22 {set}"))),
+        ("width, start, stop, ...", "h(s = 1, ...)", "wide", None),
+        // R never abbreviates a formal after `...`.
+        ("start, stop, ..., width", "h(s = 1, ...)", "size", None),
+        // The exact match for `start` leaves it out of the candidates for `s`.
+        (
+            "width, start, stop, ...",
+            "h(start = 3, s = 1, ...)",
+            "size",
+            Some("`s =` at test.R:2:33 could abbreviate several parameters.".to_string()),
+        ),
+        ("width, start, stop, step, ...", "h(start = 3, s = 1, ...)", "size", Some(format!("`s =` at test.R:2:33 {set}"))),
+        ("width, start, stop, step, ...", "h(start = 3, s = 1, ...)", "wide", None),
+        // Before and after the rename, R rejects two arguments for the
+        // only parameter. Oak allows the rename because it treats partial
+        // matches like these as potentially valid whenever the call
+        // forwards `...`, even when the function has no `...` parameter.
+        ("width", "h(w = 1, wi = 2, ...)", "wide", None),
+        // R accepts the first call when `...` is empty, and never the second.
+        ("width, height", "h(w = 1, 2, `...`)", "wide", None),
+        (
+            "width, height",
+            "h(w = 1, 2, 3, ...)",
+            "wide",
+            Some("R rejects the arguments of the call at test.R:2:20, so Oak can't check it.".to_string()),
+        ),
+    ];
+    for (formals, body, new_name, reason) in rows {
+        let calls = format!("f <- function(...) {body}");
+        let expected = reason
+            .as_ref()
+            .map(|reason| format!("`width` to `{new_name}`: {reason}"));
+        assert_eq!(
+            (formals, body, new_name, blocker(formals, &calls, new_name)),
+            (formals, body, new_name, expected)
         );
     }
 }
@@ -332,7 +429,7 @@ fn test_rename_finds_the_calls_of_the_function() {
         ("is.function(h); lapply(1, h); list(width = h); h", None),
         // Captured code counts only in a hole or where a known call evaluates it.
         ("quote(h(width = 1))", None),
-        ("substitute(h(...))", None),
+        ("substitute(h(width = 1, ...))", None),
         ("bquote(.(h(width = 1)))", Some("2:12")),
         ("bquote(h(width = .(h(size = 1))))", Some("2:22")),
         ("eval(quote(h(width = 1)))", Some("2:14")),
@@ -376,7 +473,7 @@ fn test_rename_finds_the_calls_of_the_function() {
 
     assert_eq!(
         blocker(EXAMPLE, "1 |> h(width = 2)", "size").as_deref(),
-        Some("`width` to `size`: `width =` at test.R:2:8 is in a pipe stage, which receives arguments that aren't written in the call.")
+        Some("`width` to `size`: `width =` at test.R:2:8 is in a pipe stage, which can receive arguments that aren't written in the call.")
     );
     assert_eq!(
         blocker(EXAMPLE, "h(obj, width = 2)[1] <- 3", "size").as_deref(),

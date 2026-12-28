@@ -105,7 +105,7 @@ impl CallSite {
             ArgumentMatch::Formal { index, .. } => Some(ActiveFormal::Matched(index)),
             ArgumentMatch::Dots => signature.dots().map(ActiveFormal::Matched),
             ArgumentMatch::Duplicate { index } => Some(ActiveFormal::Recovered(index)),
-            ArgumentMatch::AmbiguousPartial | ArgumentMatch::Unused
+            ArgumentMatch::AmbiguousPartial { .. } | ArgumentMatch::Unused
                 if supplied[active] != SuppliedArgument::Positional =>
             {
                 supplied[active] = SuppliedArgument::Positional;
@@ -113,14 +113,14 @@ impl CallSite {
                     ArgumentMatch::Formal { index, .. } => Some(ActiveFormal::Recovered(index)),
                     ArgumentMatch::Dots => signature.dots().map(ActiveFormal::Recovered),
                     ArgumentMatch::Duplicate { .. } |
-                    ArgumentMatch::AmbiguousPartial |
+                    ArgumentMatch::AmbiguousPartial { .. } |
                     ArgumentMatch::Unused |
                     ArgumentMatch::Unknown => None,
                 }
             },
-            ArgumentMatch::AmbiguousPartial | ArgumentMatch::Unused | ArgumentMatch::Unknown => {
-                None
-            },
+            ArgumentMatch::AmbiguousPartial { .. } |
+            ArgumentMatch::Unused |
+            ArgumentMatch::Unknown => None,
         }
     }
 }

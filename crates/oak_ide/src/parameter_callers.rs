@@ -119,15 +119,16 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
         }))
     }
 
-    /// A rename can change an exact or partial match only if an argument
-    /// name is a prefix of the old or new parameter name. R matches by
-    /// position last, so unchanged named matches also preserve positional
-    /// matches. Keep calls with unreadable arguments or forwarded `...`
-    /// because we can't rule out such a name.
+    /// Whether the rename could change how the written arguments match if a
+    /// forwarded `...` is empty. An exact or partial match can change only if
+    /// an argument name is a prefix of the old or new parameter name. R
+    /// matches by position last, so unchanged named matches also preserve
+    /// positional matches. Keep calls with unreadable arguments because we
+    /// can't rule out such a name.
+    ///
+    /// This skips `h(1, ...)` even if `...` could supply a named argument
+    /// that matches differently after the rename.
     pub(crate) fn may_affect(&self, call: &RCall) -> bool {
-        if call.forwarded_dots().is_some() {
-            return true;
-        }
         let Some(arguments) = CallArguments::new(call) else {
             return true;
         };
@@ -140,7 +141,6 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
 
     fn may_name_parameter(&self, argument: &SuppliedArgument) -> bool {
         match argument {
-            // `RCallExt::forwarded_dots()` finds every forwarded `...`.
             SuppliedArgument::Positional | SuppliedArgument::ForwardedDots => false,
             SuppliedArgument::Named { name, .. } => {
                 is_uncertain(name) || self.old.starts_with(name) || self.new.starts_with(name)
@@ -191,12 +191,6 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
                 at(call_range)
             ));
         };
-        if let Some(dots) = call.forwarded_dots() {
-            return Some(format!(
-                "`...` at {} can forward arguments under either name.",
-                at(dots.syntax().text_trimmed_range())
-            ));
-        }
         let supplied = arguments.supplied();
         let location = |index: usize| {
             at(arguments.syntax(index).map_or(call_range, |argument| {
@@ -222,7 +216,7 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
         if let Some(argument) = &relevant {
             if call.is_piped() {
                 return Some(format!(
-                    "{argument} is in a pipe stage, which receives arguments that aren't written in the call."
+                    "{argument} is in a pipe stage, which can receive arguments that aren't written in the call."
                 ));
             }
             if call.is_replacement_target() {
@@ -232,14 +226,24 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
             }
         }
 
+        // Both matches assume `...` is empty. Say "could" because a
+        // forwarded name can match a parameter exactly before R tries
+        // to match a written abbreviation.
+        let modal = match supplied.contains(&SuppliedArgument::ForwardedDots) {
+            true => "could",
+            false => "would",
+        };
+        // The arguments stay the same and only one parameter changes name.
+        // Only that parameter can join or leave the set an ambiguous name
+        // abbreviates, so comparing candidate counts is enough.
         let before = match_supplied(self.before, &supplied);
         let after = match_supplied(&self.after, &supplied);
         if before != after {
             return Some(
-                self.changed_name(&supplied, &before, &after, location)
+                self.changed_name(&supplied, &before, &after, modal, location)
                     .unwrap_or_else(|| {
                         format!(
-                            "the call at {} would match its arguments differently.",
+                            "the call at {} {modal} match its arguments differently.",
                             at(call_range)
                         )
                     }),
@@ -261,6 +265,7 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
         supplied: &[SuppliedArgument],
         before: &ArgumentMatches,
         after: &ArgumentMatches,
+        modal: &str,
         location: impl Fn(usize) -> String,
     ) -> Option<String> {
         supplied
@@ -272,7 +277,10 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
                 {
                     let change =
                         self.describe_change(before.arguments()[index], after.arguments()[index]);
-                    Some(format!("`{name} =` at {} would {change}.", location(index)))
+                    Some(format!(
+                        "`{name} =` at {} {modal} {change}.",
+                        location(index)
+                    ))
                 },
                 _ => None,
             })
@@ -289,11 +297,17 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
             },
             (Some(before), Some(after)) => format!("supply {after} instead of {before}"),
             (None, Some(after)) => format!("supply {after}"),
-            (_, None) => match after {
-                ArgumentMatch::Duplicate { .. } => {
+            (_, None) => match (before, after) {
+                (_, ArgumentMatch::Duplicate { .. }) => {
                     "name a parameter that already has an argument".to_string()
                 },
-                ArgumentMatch::AmbiguousPartial => "abbreviate several parameters".to_string(),
+                (
+                    ArgumentMatch::AmbiguousPartial { .. },
+                    ArgumentMatch::AmbiguousPartial { .. },
+                ) => "abbreviate a different set of parameters".to_string(),
+                (_, ArgumentMatch::AmbiguousPartial { .. }) => {
+                    "abbreviate several parameters".to_string()
+                },
                 _ => "not match any parameter".to_string(),
             },
         }
@@ -309,7 +323,7 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
             },
             ArgumentMatch::Dots => Some("`...`".to_string()),
             ArgumentMatch::Duplicate { .. } |
-            ArgumentMatch::AmbiguousPartial |
+            ArgumentMatch::AmbiguousPartial { .. } |
             ArgumentMatch::Unused |
             ArgumentMatch::Unknown => None,
         }

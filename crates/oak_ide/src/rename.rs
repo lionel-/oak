@@ -67,10 +67,16 @@ pub fn prepare_rename(
 /// Rename can't update argument names such as `p` in `h(p = 0)`. It refuses
 /// if a parameter is linked to a binding in another scope. Within one scope
 /// it checks workspace calls where the type of the call head includes the
-/// function that declares the parameter. It refuses if any argument would
-/// match differently or if Oak can't check the call, as in `h(...)`. This
-/// check can miss indirect calls such as `do.call(h, args)`, and calls of a
-/// function that was modified in place, as by `environment(h) <- env`.
+/// function that declares the parameter. It compares the arguments written
+/// in each call as if forwarded `...` were empty. It refuses if a match
+/// changes or if Oak can't check the call, as when renaming `p` in a
+/// function called by `x |> h(p = 0)`.
+///
+/// In `h(1, ...)`, the check can miss a change in which parameter gets a
+/// forwarded `p = 0`. Since R matches names before positions, that can also
+/// change which parameter gets `1`. The check can also miss indirect calls
+/// such as `do.call(h, args)` and calls of a function modified in place, as by
+/// `environment(h) <- env`.
 ///
 /// Even without callers, rename refuses to change a parameter name if Oak
 /// can't read the whole parameter list or if the function literal is assigned

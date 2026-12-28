@@ -402,7 +402,8 @@ fn test_rename_parameter_named_by_a_call_errors() {
 
 #[test]
 fn test_rename_parameter_with_unaffected_calls() {
-    let code = "h <- function(width, ...) width\nh(1)\nh(1, colour = 2)\n";
+    let code =
+        "h <- function(width, ...) width\nh(1)\nh(1, colour = 2)\nf <- function(...) h(...)\n";
     let (state, uri) = make_state(test_path("test.R").as_str(), code);
 
     let params = make_rename_params(&uri, 0, 26, "size");
@@ -419,4 +420,17 @@ fn test_rename_parameter_with_unaffected_calls() {
         })
         .to_vec();
     assert_eq!(edits, expected);
+}
+
+#[test]
+fn test_rename_parameter_named_beside_dots_errors() {
+    let code = "h <- function(width, ...) width\nf <- function(...) h(width = 1, ...)\n";
+    let (state, uri) = make_state(test_path("test.R").as_str(), code);
+
+    let params = make_rename_params(&uri, 0, 26, "size");
+    let err = rename(params, &state).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Can't rename `width` to `size`: `width =` at test.R:2:22 could supply `...` instead of the renamed parameter."
+    );
 }

@@ -16,6 +16,7 @@ use biome_rowan::AstNode;
 use biome_rowan::AstSeparatedList;
 use oak_core::identifier::is_valid_symbol;
 use oak_core::string::decode_string;
+use oak_core::syntax_ext::RArgumentExt;
 use oak_core::syntax_ext::RIdentifierExt;
 
 use crate::value::Value;
@@ -307,7 +308,7 @@ pub(crate) fn is_generation(argument: &RArgument, depth: i32) -> bool {
     }
 }
 
-/// How a call supplies one argument, as the matcher reads it.
+/// How a call supplies one argument, as [`match_supplied()`] reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SuppliedArgument<'a> {
     /// `f(value)`, or an empty argument as in `f(1, )`.
@@ -341,10 +342,15 @@ pub enum ArgumentMatch {
     Formal { index: usize, kind: MatchKind },
     /// The argument goes to `...`.
     Dots,
-    /// The formal at `index` already has an argument. R rejects the call.
+    /// The formal at `index` already has an argument. R rejects the call,
+    /// unless a forwarded `...` settles the match (see
+    /// [`ArgumentMatches::is_rejected()`]).
     Duplicate { index: usize },
-    /// The name partially matches several formals. R rejects the call.
-    AmbiguousPartial,
+    /// The name partially matches several formals. R rejects the call, unless
+    /// a forwarded `...` settles the match. `candidates` counts the formals
+    /// the name abbreviates, excluding those after `...` and those already
+    /// matched by an exact name.
+    AmbiguousPartial { candidates: usize },
     /// No formal takes the argument and the signature has no `...`. R
     /// rejects the call.
     Unused,
@@ -383,8 +389,10 @@ impl ArgumentMatches {
         self.formals.get(index).copied().flatten()
     }
 
-    /// Whether R rejects the call before evaluating any argument, for every
-    /// expansion of a forwarded `...`.
+    /// Whether the match shows that R rejects the call before evaluating any
+    /// argument, for every expansion of a forwarded `...`. This can be false
+    /// for a call that R always rejects, such as `f(a = 1, ab = 2, ...)` when
+    /// `abc` is the only formal of `f`.
     ///
     /// The match is computed for the empty expansion. An unused argument
     /// stays unused whatever the dots add: they supply no formal, and the
@@ -399,7 +407,7 @@ impl ArgumentMatches {
         self.duplicates_exact_name ||
             self.arguments.iter().any(|matched| match matched {
                 ArgumentMatch::Unused => true,
-                ArgumentMatch::Duplicate { .. } | ArgumentMatch::AmbiguousPartial => {
+                ArgumentMatch::Duplicate { .. } | ArgumentMatch::AmbiguousPartial { .. } => {
                     !self.forwards_dots
                 },
                 _ => false,
@@ -472,8 +480,11 @@ pub fn match_supplied(signature: &Signature, supplied: &[SuppliedArgument<'_>]) 
             let Some(index) = candidates.next() else {
                 continue;
             };
-            arguments[argument] = if candidates.next().is_some() {
-                ArgumentMatch::AmbiguousPartial
+            let others = candidates.count();
+            arguments[argument] = if others > 0 {
+                ArgumentMatch::AmbiguousPartial {
+                    candidates: others + 1,
+                }
             } else if by_formal[index].is_some() {
                 ArgumentMatch::Duplicate { index }
             } else {
@@ -628,7 +639,7 @@ fn match_call<'s>(signature: &'s Signature, call: &RCall, slots: Slots) -> Match
         };
     };
     let supplied = match slots {
-        Slots::Closure => supplied_arguments(&items, &names),
+        Slots::Closure => supplied_arguments(&items, &names, is_dots),
         Slots::Written => items
             .iter()
             .map(|item| match item {
@@ -694,8 +705,13 @@ impl CallArguments {
     }
 
     /// The arguments as a closure call supplies them, in call order.
+    ///
+    /// [`match_arguments()`] recognizes only a bare `...` as the argument
+    /// value. This method also reports [`SuppliedArgument::ForwardedDots`]
+    /// for backticked `...` and for `_` in `... |> f(x = _)` (see
+    /// [`RArgumentExt::expands_dots()`]).
     pub fn supplied(&self) -> Vec<SuppliedArgument<'_>> {
-        supplied_arguments(&self.items, &self.names)
+        supplied_arguments(&self.items, &self.names, RArgumentExt::expands_dots)
     }
 
     /// The syntax of the argument at `index`, `None` when it didn't parse.
@@ -723,6 +739,7 @@ impl CallArguments {
 fn supplied_arguments<'a>(
     items: &[Option<RArgument>],
     names: &'a [Option<Option<String>>],
+    is_forwarded_dots: fn(&RArgument) -> bool,
 ) -> Vec<SuppliedArgument<'a>> {
     items
         .iter()
@@ -731,7 +748,7 @@ fn supplied_arguments<'a>(
             (None, _) => SuppliedArgument::Malformed,
             // R expands `...` whatever name it is given, so `junk = ...` may
             // supply nothing.
-            (Some(item), _) if is_dots(item) => SuppliedArgument::ForwardedDots,
+            (Some(item), _) if is_forwarded_dots(item) => SuppliedArgument::ForwardedDots,
             (Some(_), None) => SuppliedArgument::Positional,
             (Some(item), Some(Some(name))) => SuppliedArgument::Named {
                 name,
@@ -742,9 +759,8 @@ fn supplied_arguments<'a>(
         .collect()
 }
 
-/// Whether the value is a bare `...`. The matcher takes a backticked spelling
-/// for an ordinary value, though R expands it too. `RCallExt::forwarded_dots()`
-/// finds both.
+/// Whether the value is a bare `...`. Use [`RArgumentExt::expands_dots()`]
+/// to recognize backticked and piped `...` too.
 fn is_dots(item: &RArgument) -> bool {
     matches!(item.value(), Some(AnyRExpression::RDots(_)))
 }
@@ -941,11 +957,13 @@ mod tests {
     use super::ArgumentMatch::Duplicate;
     use super::ArgumentMatch::Unknown;
     use super::ArgumentMatch::Unused;
+    use super::CallArguments;
     use super::EnvOperation;
     use super::Formal;
     use super::FormalDefault;
     use super::MatchKind;
     use super::Signature;
+    use super::SuppliedArgument;
     use crate::value::Value;
 
     /// An incomplete [`Signature`] in a `'static`, from formal names. Each formal
@@ -1085,7 +1103,7 @@ mod tests {
             (
                 "function(abc, abd) NULL",
                 "f(ab = 1)",
-                &[AmbiguousPartial],
+                &[AmbiguousPartial { candidates: 2 }],
                 true,
                 &["abc", "abd"],
             ),
@@ -1273,6 +1291,22 @@ mod tests {
             ("function(x, ...) NULL", "f(..1 = 1)", &[Dots], false, &[
                 "x",
             ]),
+            // `abf` follows `...`, so it never counts. The exact match for
+            // `abd` in the second call rules it out too.
+            (
+                "function(abc, abd, abe, ..., abf) NULL",
+                "f(ab = 1)",
+                &[AmbiguousPartial { candidates: 3 }],
+                true,
+                &["abc", "abd", "abe", "abf"],
+            ),
+            (
+                "function(abc, abd, abe, ..., abf) NULL",
+                "f(ab = 1, abd = 2)",
+                &[AmbiguousPartial { candidates: 2 }, exact(1)],
+                true,
+                &["abc", "abe", "abf"],
+            ),
             // Forwarded dots, named or not, may hold an exact name that takes
             // a formal from partial matching, but can't undo a duplicate
             // exact name.
@@ -1313,6 +1347,31 @@ mod tests {
                 ),
                 (*call_source, *expected, *rejected, missing.to_vec()),
                 "{function_source}"
+            );
+        }
+    }
+
+    /// R expands `...` in every call here, as `CallArguments::supplied()`
+    /// reports. `match_arguments()` has a known gap. It should return `Dots`
+    /// for each one, but treats backticked and piped `...` as ordinary values.
+    #[test]
+    fn test_spellings_of_forwarded_dots() {
+        let signature = Signature::from_function(&function("function(a, ...) NULL"));
+        for (source, expected) in [
+            ("f(...)", Dots),
+            ("f(a = ...)", Dots),
+            ("f(`...`)", position(0)),
+            ("f(a = `...`)", exact(0)),
+            ("... |> f(a = _)", exact(0)),
+        ] {
+            let call = call(source);
+            let matched = match_arguments(&signature, &call);
+            assert_eq!((source, matched.matches()), (source, [expected].as_slice()));
+
+            let arguments = CallArguments::new(&call).unwrap();
+            assert_eq!(
+                (source, arguments.supplied()),
+                (source, vec![SuppliedArgument::ForwardedDots])
             );
         }
     }

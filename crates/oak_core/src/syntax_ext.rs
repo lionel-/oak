@@ -3,6 +3,7 @@ use std::iter::successors;
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRSelector;
 use aether_syntax::AnyRStatement;
+use aether_syntax::RArgument;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
 use aether_syntax::RFunctionDefinition;
@@ -92,16 +93,6 @@ pub trait RCallExt {
     /// The pipe whose right-hand side is this call, if any.
     fn pipe(&self) -> Option<Pipe>;
 
-    /// The first `...` that R expands into this call's arguments: an argument
-    /// value, under a name or not, or the input of a native pipe, which R's
-    /// parser puts among the arguments (`... |> f()` is `f(...)`). `%>%` is a
-    /// function that expands `...` into its own arguments, so `... %>% f()`
-    /// forwards nothing to `f()`.
-    ///
-    /// This finds every spelling that R reads as the symbol, including
-    /// `` `...` `` and `` `\x2e..` ``.
-    fn forwarded_dots(&self) -> Option<AnyRExpression>;
-
     /// Whether this call is part of what an assignment modifies. Both
     /// `h(x) <- v` and `h(x)[1] <- v` call `h<-` with an implicit `value`
     /// argument. In `x[h(1)] <- v`, `h(1)` only computes the index.
@@ -136,26 +127,6 @@ impl RCallExt for RCall {
         (binary.right().ok()?.syntax() == self.syntax()).then_some(pipe)
     }
 
-    fn forwarded_dots(&self) -> Option<AnyRExpression> {
-        let piped = match self.pipe() {
-            Some(Pipe::Native) => self
-                .syntax()
-                .parent()
-                .and_then(RBinaryExpression::cast)
-                .and_then(|pipe| pipe.left().ok()),
-            Some(Pipe::Magrittr) | None => None,
-        };
-        if let Some(dots) = piped.filter(is_dots_symbol) {
-            return Some(dots);
-        }
-        self.arguments()
-            .ok()?
-            .items()
-            .iter()
-            .filter_map(|item| item.ok()?.value())
-            .find(is_dots_symbol)
-    }
-
     fn is_replacement_target(&self) -> bool {
         let target = self
             .syntax()
@@ -165,6 +136,48 @@ impl RCallExt for RCall {
             .and_then(|assignment| assignment.assignment_target());
         successors(target, |target| modified_expression(target).flatten())
             .any(|target| target.syntax() == self.syntax())
+    }
+}
+
+pub trait RArgumentExt {
+    /// Whether R expands this argument into the contents of `...` when
+    /// calling a closure. R ignores the name on `...` during argument
+    /// matching, so `f(x = ...)` and `f(...)` supply the same arguments.
+    /// R parses `... |> f(x = _)` as `f(x = ...)`. In `... |> f()`, the
+    /// pipe also forwards `...`, but `f()` has no argument node to check.
+    ///
+    /// This holds for every spelling that R reads as the symbol, including
+    /// `` `...` `` and `` `\x2e..` ``, but not for the string `"..."`.
+    fn expands_dots(&self) -> bool;
+}
+
+impl RArgumentExt for RArgument {
+    fn expands_dots(&self) -> bool {
+        let Some(value) = self.value() else {
+            return false;
+        };
+        match &value {
+            // Compare the source text, because `_` in backticks is an ordinary
+            // name.
+            AnyRExpression::RIdentifier(identifier)
+                if identifier.syntax().text_trimmed() == "_" =>
+            {
+                native_pipe_input(self).is_some_and(|input| is_dots_symbol(&input))
+            },
+            _ => is_dots_symbol(&value),
+        }
+    }
+}
+
+/// `x` in `x |> f(argument)`.
+fn native_pipe_input(argument: &RArgument) -> Option<AnyRExpression> {
+    // The argument is in a list, which is in the parentheses of the call.
+    let call = RCall::cast(argument.syntax().ancestors().nth(3)?)?;
+    match call.pipe()? {
+        Pipe::Native => RBinaryExpression::cast(call.syntax().parent()?)?
+            .left()
+            .ok(),
+        Pipe::Magrittr => None,
     }
 }
 
@@ -433,30 +446,31 @@ mod tests {
         });
     }
 
-    /// The start of the `...` that reaches `h()`.
+    /// Only arguments written in `h()` have entries, so `... |> h(w = 2)`
+    /// has one entry for `w = 2` and none for the pipe input.
     #[test]
-    fn forwarded_dots() {
+    fn arguments_that_expand_dots() {
         for (code, expected) in [
-            ("h(...)", Some(2)),
-            ("h(1, junk = ...)", Some(12)),
-            ("h(`...`)", Some(2)),
-            (r"h(junk = `\x2e..`)", Some(9)),
-            ("... |> h()", Some(0)),
-            ("... |> h(w = 2)", Some(0)),
-            ("... |> h(junk = _)", Some(0)),
-            ("`...` |> h()", Some(0)),
-            (r"`\x2e..` |> h(junk = _)", Some(0)),
-            ("x |> h(...)", Some(7)),
-            ("h('...')", None),
-            ("h(junk = '...')", None),
-            ("'...' |> h()", None),
-            (r"'\x2e..' |> h()", None),
-            ("h(`....`, ..1)", None),
-            ("x |> h()", None),
-            ("... |> g() |> h()", None),
-            ("h(g(...))", None),
-            ("(...) |> h()", None),
-            ("... %>% h()", None),
+            ("h(...)", vec![true]),
+            ("h(1, junk = ...)", vec![false, true]),
+            ("h(`...`)", vec![true]),
+            (r"h(junk = `\x2e..`)", vec![true]),
+            ("x |> h(...)", vec![true]),
+            ("h(..., 1, ...)", vec![true, false, true]),
+            ("... |> h(junk = _)", vec![true]),
+            ("... |> h(junk = _, 1)", vec![true, false]),
+            (r"`\x2e..` |> h(junk = _)", vec![true]),
+            ("... |> h(w = 2)", vec![false]),
+            ("... |> h(junk = `_`)", vec![false]),
+            ("x |> h(junk = _)", vec![false]),
+            ("'...' |> h(junk = _)", vec![false]),
+            ("(...) |> h(junk = _)", vec![false]),
+            ("... |> g() |> h(junk = _)", vec![false]),
+            ("... %>% h(junk = _)", vec![false]),
+            ("h(junk = _)", vec![false]),
+            ("h('...', junk = '...')", vec![false, false]),
+            ("h(`....`, ..1, g(...))", vec![false, false, false]),
+            ("h(junk = )", vec![false]),
         ] {
             let call = parse_single_expr(code)
                 .syntax()
@@ -464,10 +478,14 @@ mod tests {
                 .filter_map(RCall::cast)
                 .find(|call| call.syntax().text_trimmed().to_string().starts_with("h("))
                 .unwrap();
-            let start = call
-                .forwarded_dots()
-                .map(|dots| usize::from(dots.syntax().text_trimmed_range().start()));
-            assert_eq!((code, start), (code, expected));
+            let found: Vec<bool> = call
+                .arguments()
+                .unwrap()
+                .items()
+                .iter()
+                .map(|item| item.unwrap().expands_dots())
+                .collect();
+            assert_eq!((code, found), (code, expected));
         }
     }
 
