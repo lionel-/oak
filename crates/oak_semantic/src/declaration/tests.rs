@@ -1733,6 +1733,10 @@ fn test_malformed_holes() {
             "...",
             "The dots are not one value. Only an operation that takes the dots, such as `Combine(...)`, accepts a bare `...`.",
         ),
+        (
+            "`...`",
+            "The dots are not one value. Only an operation that takes the dots, such as `Combine(...)`, accepts a bare `...`.",
+        ),
     ] {
         let source = format!("function(pkg, only, ...) declare(oak({{ Attach({operand}) }}))");
         let parsed = parse_source(&source);

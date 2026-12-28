@@ -634,6 +634,9 @@ base::library("literal", character.only = TRUE)
 base::library(package = partial, char = TRUE)
 base::library(dynamic, character.only = flag)
 f <- function(...) base::library(package = forwarded, ...)
+f <- function(...) base::library(package = backticked, `...`)
+f <- function(...) base::library(`...`, positional)
+f <- function(...) base::library(package = tagged, character.only = `...`)
 "#,
     )]);
     // Test the domain hints separately from the existing attach handler.

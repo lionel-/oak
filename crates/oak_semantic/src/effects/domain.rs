@@ -81,7 +81,7 @@ impl CalleeDomains {
             return Vec::new();
         };
         let args = args.items();
-        let Some(exact_strings_only) = exact_strings_only(bound.signature(), &args) else {
+        let Some(exact_strings_only) = exact_strings_only(bound, &args) else {
             return Vec::new();
         };
         if bound.is_rejected() {
@@ -116,15 +116,13 @@ impl CalleeDomains {
 
 /// Whether to skip positional and bare-name hints because the exact binder
 /// cannot account for all arguments. `None` means the syntax is malformed.
-fn exact_strings_only(signature: &Signature, args: &RArgumentList) -> Option<bool> {
+fn exact_strings_only(bound: &MatchedArguments, args: &RArgumentList) -> Option<bool> {
+    let signature = bound.signature();
     let formals = signature.formals();
     let dots = signature.dots();
-    let mut exact_only = false;
+    let mut exact_only = bound.forwards_dots();
     for item in args.iter() {
         let argument = item.ok()?;
-        if matches!(argument.value(), Some(AnyRExpression::RDots(_))) {
-            exact_only = true;
-        }
         if argument.name_clause().is_some() {
             let name = argument_name(&argument)?;
             // `argument_name()` leaves escapes undecoded, so a name with

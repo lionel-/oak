@@ -107,6 +107,10 @@ fn test_attach_loaders_take_bare_names_and_strings() {
         "library(dp<|>, character.only = FALSE)",
         // An empty value leaves `character.only` missing.
         "library(dp<|>, character.only = )",
+        // R ignores the tag on `...`. Oak matches the call with empty
+        // dots, so `character.only` is missing.
+        "f <- function(...) library(dp<|>, character.only = ...)",
+        "f <- function(...) library(dp<|>, character.only = `...`)",
     ] {
         assert_eq!(values_at(&mut db, code), packages(ValueSyntax::Name, true));
     }

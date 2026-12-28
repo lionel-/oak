@@ -639,8 +639,7 @@ fn match_call<'s>(signature: &'s Signature, call: &RCall, slots: Slots) -> Match
         true => supplied_name,
         false => written_name,
     };
-    let Some(CallArguments { items, names, .. }) = CallArguments::with_names(call, read_name)
-    else {
+    let Some(arguments) = CallArguments::with_names(call, read_name) else {
         return MatchedArguments {
             signature,
             matches: ArgumentMap {
@@ -655,8 +654,9 @@ fn match_call<'s>(signature: &'s Signature, call: &RCall, slots: Slots) -> Match
         };
     };
     let supplied = match slots {
-        Slots::Closure => supplied_arguments(&items, &names, is_dots),
-        Slots::Written => items
+        Slots::Closure => arguments.supplied(),
+        Slots::Written => arguments
+            .items
             .iter()
             .map(|item| match item {
                 Some(_) => SuppliedArgument::Positional,
@@ -666,12 +666,14 @@ fn match_call<'s>(signature: &'s Signature, call: &RCall, slots: Slots) -> Match
     };
 
     let evaluation_fails = slots == Slots::Written &&
-        items
+        arguments
+            .items
             .iter()
             .flatten()
             .any(|item| is_dots(item) || item.value().is_none());
     let matches = match_supplied(signature, &supplied);
-    let values = items
+    let values = arguments
+        .items
         .into_iter()
         .map(|item| SuppliedValue {
             is_named: item
@@ -721,13 +723,25 @@ impl CallArguments {
     }
 
     /// The arguments as a closure call supplies them, in call order.
-    ///
-    /// [`match_arguments()`] recognizes only a bare `...` as the argument
-    /// value. This method also reports [`SuppliedArgument::ForwardedDots`]
-    /// for backticked `...` and for `_` in `... |> f(x = _)` (see
-    /// [`RArgumentExt::expands_dots()`]).
+    /// Both `` `...` `` and the `_` in `... |> f(x = _)` count as
+    /// [`SuppliedArgument::ForwardedDots`] (see [`RArgumentExt::expands_dots()`]).
     pub fn supplied(&self) -> Vec<SuppliedArgument<'_>> {
-        supplied_arguments(&self.items, &self.names, RArgumentExt::expands_dots)
+        self.items
+            .iter()
+            .zip(&self.names)
+            .map(|(item, name)| match (item, name) {
+                (None, _) => SuppliedArgument::Malformed,
+                // R expands `...` whatever name it is given, so `junk = ...` may
+                // supply nothing.
+                (Some(item), _) if item.expands_dots() => SuppliedArgument::ForwardedDots,
+                (Some(_), None) => SuppliedArgument::Positional,
+                (Some(item), Some(Some(name))) => SuppliedArgument::Named {
+                    name,
+                    empty: item.value().is_none(),
+                },
+                (Some(_), Some(None)) => SuppliedArgument::UnreadableName,
+            })
+            .collect()
     }
 
     /// The syntax of the argument at `index`, `None` when it didn't parse.
@@ -752,31 +766,8 @@ impl CallArguments {
     }
 }
 
-fn supplied_arguments<'a>(
-    items: &[Option<RArgument>],
-    names: &'a [Option<Option<String>>],
-    is_forwarded_dots: fn(&RArgument) -> bool,
-) -> Vec<SuppliedArgument<'a>> {
-    items
-        .iter()
-        .zip(names)
-        .map(|(item, name)| match (item, name) {
-            (None, _) => SuppliedArgument::Malformed,
-            // R expands `...` whatever name it is given, so `junk = ...` may
-            // supply nothing.
-            (Some(item), _) if is_forwarded_dots(item) => SuppliedArgument::ForwardedDots,
-            (Some(_), None) => SuppliedArgument::Positional,
-            (Some(item), Some(Some(name))) => SuppliedArgument::Named {
-                name,
-                empty: item.value().is_none(),
-            },
-            (Some(_), Some(None)) => SuppliedArgument::UnreadableName,
-        })
-        .collect()
-}
-
-/// Whether the value is a bare `...`. Use [`RArgumentExt::expands_dots()`]
-/// to recognize backticked and piped `...` too.
+/// Whether the value is a bare `...`, for calls matched by position. A
+/// closure call expands `...`, so it uses [`RArgumentExt::expands_dots()`].
 fn is_dots(item: &RArgument) -> bool {
     matches!(item.value(), Some(AnyRExpression::RDots(_)))
 }
@@ -973,13 +964,11 @@ mod tests {
     use super::ArgumentMatch::Duplicate;
     use super::ArgumentMatch::Unknown;
     use super::ArgumentMatch::Unused;
-    use super::CallArguments;
     use super::EnvOperation;
     use super::Formal;
     use super::FormalDefault;
     use super::MatchKind;
     use super::Signature;
-    use super::SuppliedArgument;
     use crate::value::Value;
 
     /// An incomplete [`Signature`] in a `'static`, from formal names. Each formal
@@ -1367,27 +1356,26 @@ mod tests {
         }
     }
 
-    /// R expands `...` in every call here, as `CallArguments::supplied()`
-    /// reports. `match_arguments()` has a known gap. It should return `Dots`
-    /// for each one, but treats backticked and piped `...` as ordinary values.
     #[test]
     fn test_spellings_of_forwarded_dots() {
         let signature = Signature::from_function(&function("function(a, ...) NULL"));
         for (source, expected) in [
             ("f(...)", Dots),
             ("f(a = ...)", Dots),
-            ("f(`...`)", position(0)),
-            ("f(a = `...`)", exact(0)),
-            ("... |> f(a = _)", exact(0)),
+            ("f(`...`)", Dots),
+            (r"f(`\x2e..`)", Dots),
+            ("f(a = `...`)", Dots),
+            ("... |> f(a = _)", Dots),
+            // R matches `(...)` to `a` as one argument. Only the inner
+            // call expands `...`, and only if `f()` forces `a`.
+            ("f((...))", position(0)),
+            ("f('...')", position(0)),
         ] {
             let call = call(source);
             let matched = match_arguments(&signature, &call);
-            assert_eq!((source, matched.matches()), (source, [expected].as_slice()));
-
-            let arguments = CallArguments::new(&call).unwrap();
             assert_eq!(
-                (source, arguments.supplied()),
-                (source, vec![SuppliedArgument::ForwardedDots])
+                (source, matched.matches(), matched.forwards_dots()),
+                (source, [expected].as_slice(), expected == Dots)
             );
         }
     }

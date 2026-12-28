@@ -35,10 +35,12 @@ use self::From::Pkg;
 use self::KnownGap::CharacterOnlyAttach;
 use self::KnownGap::DirectMatchFun;
 use self::KnownGap::DoCallEnvir;
+use self::KnownGap::ExactNameBesideDots;
 use self::KnownGap::KroneckerFrame;
 use self::KnownGap::UncoveredSkipOverRefusal;
 use self::KnownGap::VectorizeFrame;
 use crate::support::default_package;
+use crate::support::edited_text;
 use crate::support::install_library_package;
 use crate::support::install_library_package_files;
 use crate::support::place_in_workspace_scripts;
@@ -127,6 +129,11 @@ enum KnownGap {
     /// global lookup walk, so it records no lookup: the string links to
     /// nothing, and renaming the global `g` leaves the string behind.
     DoCallEnvir,
+    /// In `lapply(xs, FUN = "g", ...)`, R looks up `g` in every call that
+    /// succeeds. If the dots contain `FUN` too, R rejects the call. Oak can't
+    /// place all the arguments beside dots, so it records no lookup for any of
+    /// them: the string links to nothing, and renaming `g` leaves it behind.
+    ExactNameBesideDots,
     /// `library(nm, character.only = TRUE)` and its `require()` form attach a
     /// package Oak can't name. Neither the value walk nor the function walk
     /// records a gap for it: only the file-level checks do
@@ -769,6 +776,49 @@ fn declared_lookups_at_arguments_for_navigation_and_rename() {
                 check(&main, loader, &probes, &format!("{code} [{context}]"));
             }
         }
+    }
+}
+
+/// In `lapply(xs, FUN = "target", ...)`, the string names the function
+/// whenever the call succeeds. In `lapply(xs, "target", ...)`, the dots can
+/// supply `FUN`, in which case `lapply()` passes the string to that function.
+#[test]
+fn function_lookups_beside_forwarded_dots() {
+    let program =
+        |call: &str| format!("^target <- function(x) x; f <- function(...) lapply(xs, {call})");
+    let check_all = |call: &str, probes: Vec<Probe>| {
+        for (context, main, loader) in contexts(&program(call)) {
+            check(&main, loader, &probes, &format!("{call} [{context}]"));
+        }
+    };
+    check_all("FUN = ^'target'", helper_lookup());
+    for dots in ["...", "`...`"] {
+        check_all(&format!("FUN = ^'target', {dots}"), vec![
+            goto(Mark(1), &["^0"]).today(ExactNameBesideDots, &[]),
+            refs(Mark(0), &["^0", "^1"]).today(ExactNameBesideDots, &["^0"]),
+            rename_to(Mark(0), "g", &["^0=>g", "^1=>'g'"]).today(ExactNameBesideDots, &["^0=>g"]),
+        ]);
+        check_all(&format!("^'target', {dots}"), vec![
+            goto(Mark(1), &[]),
+            refs(Mark(0), &["^0"]),
+            rename_to(Mark(0), "g", &["^0=>g"]),
+        ]);
+    }
+}
+
+/// The parameter version of [`KnownGap::ExactNameBesideDots`]. Without the edit
+/// of the string, R doesn't find the function.
+#[test]
+#[ignore = "known gap: a rename leaves the string in `lapply(xs, FUN = \"width\", ...)` behind"]
+fn a_parameter_named_in_a_string_beside_dots() {
+    for dots in ["...", "`...`"] {
+        let source = |name: &str| {
+            format!("h <- function({name}, ...) lapply(1, FUN = \"{name}\", {dots})\nh({name} = function(x) x + 1)\n")
+        };
+        let mut db = OakDatabase::new();
+        let file = upsert(&mut db, "test.R", &source("width"));
+        let edits = rename(&db, file, TextSize::from(14), "size").unwrap();
+        assert_eq!(edited_text(&db, file, &edits), source("size"));
     }
 }
 

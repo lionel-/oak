@@ -1157,15 +1157,15 @@ impl Parser {
                     self.error(range, format!("The arguments don't match `{usage}`."));
                     return None;
                 }
-                // The matcher reads a bare `...` as forwarded dots, which
-                // take no parameter. In an operation that has no `...` of its own,
-                // it is an operand that the dots can't be.
+                // With a complete signature, an argument with a value can be
+                // `Unknown` only if it forwards dots and the operation has no
+                // `...` parameter. The dots can't stand for a single operand.
                 let stray_dots =
                     matched
                         .arguments()
                         .zip(matched.matches())
                         .find_map(|(argument, kind)| match (argument.value, kind) {
-                            (Some(AnyRExpression::RDots(dots)), ArgumentMatch::Unknown) => {
+                            (Some(dots), ArgumentMatch::Unknown) => {
                                 Some(dots.syntax().text_trimmed_range())
                             },
                             _ => None,

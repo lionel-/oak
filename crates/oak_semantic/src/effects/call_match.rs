@@ -595,6 +595,7 @@ mod tests {
     use super::FrameReads;
     use super::JoinedUses;
     use super::LookupFrames;
+    use super::Placement;
     use crate::builder::CallHead;
     use crate::effects::DeclaredResult;
     use crate::effects::ResolvedArgumentEffect;
@@ -968,10 +969,15 @@ mod tests {
         assert!(!declaration.matches_by_position());
         assert!(CallMatch::new(declaration, &first_call("f(params = x)")).is_rejected());
         // A closure expands a written `...`, which may supply nothing.
-        let call = first_call("f(..., x)");
-        let matched = CallMatch::new(declaration, &call);
-        assert!(!matched.is_rejected());
-        assert!(matched.matched.forwards_dots());
+        for source in ["f(..., x)", "f(`...`, x)", "f(value = `...`, x)"] {
+            let call = first_call(source);
+            let matched = CallMatch::new(declaration, &call);
+            assert_eq!(
+                (source, matched.placement()),
+                (source, Placement::Uncertain)
+            );
+            assert!(matched.matched.forwards_dots());
+        }
     }
 
     fn first_call(source: &str) -> RCall {
