@@ -72,9 +72,9 @@ pub fn prepare_rename(
 /// name isn't a variable reference, so it can't start a rename and doesn't
 /// appear in the references to the parameter.
 ///
-/// Oak edits an argument name only when the call head's type is exactly the
-/// function that declares the parameter. Even then, Oak leaves the call as
-/// written if it forwards `...`, if R rejects its arguments, or if the
+/// Oak edits an argument name in a direct call only if the head's type is
+/// exactly the function that declares the parameter. Even then, Oak leaves the
+/// call as written if it forwards `...`, if R rejects its arguments, or if the
 /// function may forward its caller's arguments through `UseMethod()` or
 /// `NextMethod()`. For example, `UseMethod()` passes `width = 10` to the
 /// method, which matches `width` against its own parameters. Renaming the
@@ -92,13 +92,50 @@ pub fn prepare_rename(
 /// parameter instead of `...`. Oak also refuses if it can't check a relevant
 /// call, as in `x |> h(p = 0)`.
 ///
+/// Oak also follows arguments through the `...` of one wrapper. Given
+/// `relay <- function(...) h(...)`, renaming `width` to `size` changes
+/// `relay(width = 10)` to `relay(size = 10)`. Oak edits the name only when it
+/// can show that the arguments go to a single call of `h()` and the edit
+/// preserves the matches in both `relay()` and `h()`. Otherwise it checks the
+/// call as written.
+///
+/// Oak refuses if a known match would change, or if it knows that a relevant
+/// name may reach `h()` but can't check it. For example, Oak may be unable to
+/// read the wrapper's parameters, or the calls may have too many arguments and
+/// parameters to match. An unknown destination alone doesn't prevent the
+/// rename.
+///
+/// `relay(x, width = 10)[1] <- v` calls `relay()` to get the value to modify,
+/// so Oak checks this call. It never edits it, because R also passes `width` to
+/// `relay<-`. In `` `<-`(relay(x, width = 10), v) ``, Oak refuses. It can't tell
+/// whether the operator is R's own or a function that evaluates its arguments.
+/// It misses other names for the operator, as in `` set <- `<-` ``.
+///
+/// Oak doesn't follow arguments through a second wrapper, through a pipe such
+/// as `0 |> relay(width = 10)`, or through a replacement function such as the
+/// `relay<-` that `relay(x, width = 10) <- v` calls. It can miss a change in how
+/// those arguments match.
+///
+/// In `relay(w = 10, ...)`, Oak relies only on matches that hold for every
+/// expansion of `...`. If `h()` has parameters `width` and `...`, a forwarded
+/// `width = 5` already sends `w` to `...`. Renaming `width` to `size` need not
+/// change that match, so Oak stays silent. Without `...` in `h()`, R rejects
+/// `w` after the rename, so Oak refuses.
+///
+/// Oak searches only workspace files for calls. If an installed wrapper calls
+/// `h(w = 3, ...)`, Oak can miss a change in what `w` matches. For example, it
+/// skips `relay(20)` because the call has no argument name that could match the
+/// old or new parameter name.
+///
 /// In `h(1, ...)`, the check can miss a change in which parameter gets a
 /// forwarded `p = 0`. Since R matches names before positions, that can also
-/// change which parameter gets `1`. Oak checks only the written arguments,
-/// as if `...` were empty. It doesn't check or edit indirect calls such as
-/// `do.call(h, args)`, `lapply(xs, h, p = 0)` or `Recall(p = 0)`. It can also
-/// miss calls after an in-place change to the function, such as
-/// `environment(h) <- env`.
+/// change which parameter gets `1`. Oak checks `h(1, ...)` as if `...` were
+/// empty. It checks a forwarded `p = 0` separately at calls to the wrapper that
+/// it can follow.
+///
+/// Oak doesn't check or edit indirect calls such as `do.call(h, args)`,
+/// `lapply(xs, h, p = 0)` or `Recall(p = 0)`. It can also miss calls after an
+/// in-place change to the function, such as `environment(h) <- env`.
 ///
 /// Oak can miss a change in behavior when `h()` captures its call, replaces
 /// the head with another function and evaluates the call. With `sys.call()`,
@@ -203,8 +240,15 @@ fn caller_argument_names(
 /// parameter at `offset`. [`rename()`] stops at the first such call.
 ///
 /// With `filter` set to `false`, the search looks up every analyzed call's
-/// head. The filter used by [`rename()`] must give the same edits and reasons
-/// for refusal.
+/// head. When the wrappers are in the workspace, the filtered and full searches
+/// must give the same edits and agree on whether to refuse. The full search can
+/// give more reasons. For example, with `relay <- function(...) h(w = 3, ...)`,
+/// it can report a change to the match of `w` both inside `relay()` and at
+/// calls to `relay()`.
+///
+/// If the wrapper is installed, only its workspace callers can reveal the
+/// change. The filter used by [`rename()`] can skip all of them and miss the
+/// refusal.
 #[cfg(feature = "testing")]
 pub fn parameter_rename_calls(
     db: &dyn Db,

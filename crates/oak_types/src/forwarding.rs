@@ -436,17 +436,15 @@ impl<'db> ForwardedCall<'db> {
         &self.unresolved
     }
 
-    /// The calls that may receive the arguments, with the function that makes
-    /// each. This includes the sites without a known receiver.
+    /// The calls that may receive the arguments, including those without a known
+    /// receiver.
     ///
     /// Other uses of `...`, such as `x[...]`, aren't sites (see
     /// [`FunctionId::dots_sites()`]). So one site with one receiver doesn't
     /// prove that the arguments have no other destination. Use
     /// [`Self::complete_route()`] for that.
-    pub fn sites(&self) -> impl Iterator<Item = (FunctionId<'db>, &ForwardingSite<'db>)> {
-        self.wrappers
-            .iter()
-            .flat_map(|wrapper| wrapper.sites.iter().map(|site| (wrapper.function, site)))
+    pub fn sites(&self) -> impl Iterator<Item = &ForwardingSite<'db>> {
+        self.wrappers.iter().flat_map(|wrapper| &wrapper.sites)
     }
 
     /// How the arguments as written match each function that the outer call may

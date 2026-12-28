@@ -917,17 +917,19 @@ fn test_rename_ignores_a_call_that_the_function_evaluates_again_is_a_known_gap()
         ("match.call()", "10"),
         ("sys.call()", "width = 10"),
     ] {
-        let source = |formal: &str| {
-            let argument = argument.replace("width", formal);
-            format!("h <- function({formal} = 1, ...) {{ call <- {reader}; call[[1]] <- quote(other); eval(call, parent.frame()) }}\nother <- function(width = 1, ...) width\nh({argument})\n")
-        };
-        let mut db = OakDatabase::new();
-        let file = upsert(&mut db, "test.R", &source("width"));
-        let cursor = TextRange::at(TextSize::from(14), TextSize::from(5));
-        assert_eq!(
-            renamed(&db, &[file], file, cursor, "size"),
-            Ok(vec![source("size")])
-        );
+        for (wrapper, callee) in [("", "h"), ("relay <- function(...) h(...)\n", "relay")] {
+            let source = |formal: &str| {
+                let argument = argument.replace("width", formal);
+                format!("h <- function({formal} = 1, ...) {{ call <- {reader}; call[[1]] <- quote(other); eval(call, parent.frame()) }}\nother <- function(width = 1, ...) width\n{wrapper}{callee}({argument})\n")
+            };
+            let mut db = OakDatabase::new();
+            let file = upsert(&mut db, "test.R", &source("width"));
+            let cursor = TextRange::at(TextSize::from(14), TextSize::from(5));
+            assert_eq!(
+                renamed(&db, &[file], file, cursor, "size"),
+                Ok(vec![source("size")])
+            );
+        }
     }
 }
 
@@ -1709,4 +1711,1419 @@ fn test_rename_refuses_a_replacement_function_at_its_definition() {
         "Can't rename `value` to `val`: `h<-` at test.R:1:1 is a replacement function, and Oak doesn't check the assignments that call it."
     );
     assert_eq!(rename(&db, file, value, "value").unwrap().len(), 1);
+}
+
+const RELAY: &str = "relay <- function(...) h(...)\n";
+const WEIGHT: &str = "width = 1, weight = 2, ...";
+
+/// Rows of formals of `h()`, the code after its definition, the new name of
+/// `width`, and the expected code or the whole reason to refuse. `h()` is on
+/// line 1. A rename from the use of `width` in its body gives the same answer.
+fn check_forwarding(rows: &[(&str, &str, &str, Calls)]) {
+    for (formals, calls, new_name, expected) in rows {
+        let prefix = format!("`width` to `{new_name}`: ");
+        let actual = renamed_calls(formals, calls, new_name)
+            .map_err(|reason| reason.strip_prefix(&prefix).unwrap_or(&reason).to_string());
+        assert_eq!(
+            (calls, new_name, actual),
+            (calls, new_name, expected.of(calls))
+        );
+    }
+}
+
+/// Like [`check_forwarding()`] for a whole file whose first `width` is the
+/// parameter to rename. Each row gives the file, the new name, and the expected
+/// file or the whole error.
+fn check_files(rows: &[(&str, &str, Result<&str, &str>)]) {
+    for (source, new_name, expected) in rows {
+        let mut db = OakDatabase::new();
+        let file = upsert(&mut db, "test.R", source);
+        let start = TextSize::from(source.find("width").unwrap() as u32);
+        let cursor = TextRange::at(start, TextSize::from(5));
+        let actual = renamed(&db, &[file], file, cursor, new_name).map(|texts| texts.concat());
+        let expected = expected.map(str::to_string).map_err(str::to_string);
+        assert_eq!((source, actual), (source, expected));
+    }
+}
+
+/// `relay(width = 10)` supplies `width` to `h()`, so the name to edit is the one
+/// in the call to `relay()`.
+#[test]
+fn test_rename_edits_an_argument_that_a_wrapper_passes_on() {
+    let rows = [
+        ("relay(width = 10)", "size", "relay(size = 10)"),
+        ("relay(w = 10, 20)", "size", "relay(size = 10, 20)"),
+        ("relay(20, w = 10)", "size", "relay(20, size = 10)"),
+        // Oak writes the full new name, as in a direct call.
+        ("relay(w = 10)", "wide", "relay(wide = 10)"),
+        ("relay(wid = 10)", "wid", "relay(wid = 10)"),
+        ("relay(r\"(wid)\" = 10)", "wid", "relay(r\"(wid)\" = 10)"),
+        ("relay('w' = 10)", "size", "relay('size' = 10)"),
+        ("relay(`width` = 10)", "size", "relay(size = 10)"),
+        (
+            "relay(width = 1); relay('width' = 2)",
+            "new name",
+            "relay(`new name` = 1); relay('new name' = 2)",
+        ),
+        // The new name contains a backslash.
+        (
+            "relay(width = 1); relay('width' = 2)",
+            r"a\n",
+            r"relay(`a\\n` = 1); relay('a\\n' = 2)",
+        ),
+        // The name and the value are different arguments.
+        ("relay(w = , 42)", "size", "relay(size = , 42)"),
+        ("relay(, 42)", "size", "relay(, 42)"),
+        ("relay(10, height = 2)", "size", "relay(10, height = 2)"),
+        ("relay(width = 4, w = 5)", "size", "relay(size = 4, w = 5)"),
+        (
+            "relay(width = relay(w = 1)); relay(w = 2)",
+            "size",
+            "relay(size = relay(size = 1)); relay(size = 2)",
+        ),
+        (
+            "a <- relay; a(width = 10)",
+            "size",
+            "a <- relay; a(size = 10)",
+        ),
+        (
+            "h(width = 1); relay(w = 2)",
+            "size",
+            "h(size = 1); relay(size = 2)",
+        ),
+    ];
+    for (calls, new_name, expected) in rows {
+        assert_eq!(
+            (
+                calls,
+                renamed_calls(EXAMPLE, &format!("{RELAY}{calls}"), new_name)
+            ),
+            (calls, Ok(format!("{RELAY}{expected}")))
+        );
+    }
+}
+
+/// Each wrapper passes its `...` to a single call of `h()`.
+#[test]
+fn test_rename_edits_the_calls_of_different_wrappers() {
+    let rows = [
+        (EXAMPLE, "relay <- function(...) { h(...) }", "w = 10"),
+        (
+            EXAMPLE,
+            "relay <- function(...) h(height = 3, ...)",
+            "w = 10",
+        ),
+        (
+            EXAMPLE,
+            "relay <- function(...) h(..., height = 3)",
+            "20, w = 10",
+        ),
+        (EXAMPLE, "relay <- function(...) h(20, ...)", "width = 10"),
+        (
+            EXAMPLE,
+            "relay <- function(...) h(width = ...)",
+            "width = 10",
+        ),
+        (
+            EXAMPLE,
+            "g <- h; relay <- function(...) g(...)",
+            "width = 10",
+        ),
+        (
+            EXAMPLE,
+            "relay <- function(debug = FALSE, ...) h(height = 20, ...)",
+            "debug = TRUE, w = 10, 'red', extra = 4",
+        ),
+        // `sizes = 5` already supplies `sizes`, so `size = 10` goes to `...`
+        // rather than abbreviating `sizes`.
+        (
+            EXAMPLE,
+            "relay <- function(sizes = 0, ...) h(...)",
+            "sizes = 5, width = 10",
+        ),
+        // `width = 10` leaves only `weight` for the `w` of the wrapper.
+        (WEIGHT, "relay <- function(...) h(w = 3, ...)", "width = 10"),
+    ];
+    for (formals, relay, arguments) in rows {
+        // With `size`, the `w` of the last wrapper could change its match in
+        // another call.
+        let new_name = if formals == WEIGHT { "wide" } else { "size" };
+        let edited = match arguments.contains("width") {
+            true => arguments.replace("width", new_name),
+            false => arguments.replace("w =", &format!("{new_name} =")),
+        };
+        let calls = |arguments: &str| format!("{relay}\nrelay({arguments})");
+        assert_eq!(
+            renamed_calls(formals, &calls(arguments), new_name),
+            Ok(calls(&edited))
+        );
+    }
+}
+
+/// The wrapper has a parameter that takes the new name, so the edit would keep
+/// the argument from reaching `h()`.
+#[test]
+fn test_rename_checks_the_match_of_the_wrapper() {
+    let loses = |site: &str| {
+        format!("`width =` at test.R:3:7 would supply `...` instead of the renamed parameter when the call at {site} passes it on.")
+    };
+    let exact = loses("test.R:2:34");
+    let partial = loses("test.R:2:35");
+    let after = loses("test.R:2:34");
+    check_forwarding(&[
+        (
+            EXAMPLE,
+            "relay <- function(size = 0, ...) h(...)\nrelay(width = 10)",
+            "size",
+            Calls::Refused(&exact),
+        ),
+        (
+            EXAMPLE,
+            "relay <- function(sizes = 0, ...) h(...)\nrelay(width = 10)",
+            "size",
+            Calls::Refused(&partial),
+        ),
+        (
+            EXAMPLE,
+            "relay <- function(..., size = 0) h(...)\nrelay(width = 10)",
+            "size",
+            Calls::Refused(&after),
+        ),
+        // `w` still abbreviates the new name at `h()`, but the wrapper would
+        // take the full one.
+        (
+            EXAMPLE,
+            "relay <- function(wide = 0, ...) h(...)\nrelay(wide = 5, w = 10)",
+            "wide",
+            Calls::Same,
+        ),
+        (
+            EXAMPLE,
+            "relay <- function(..., wide = 0) h(...)\nrelay(w = 10)",
+            "wide",
+            Calls::Same,
+        ),
+        // The wrapper takes `w` for itself.
+        (
+            EXAMPLE,
+            "relay <- function(wides = 0, ...) h(...)\nrelay(w = 10)",
+            "wide",
+            Calls::Same,
+        ),
+        (
+            EXAMPLE,
+            "relay <- function(width = 0, ...) h(...)\nrelay(width = 10)",
+            "size",
+            Calls::Same,
+        ),
+        // An argument that went to `...` can now match the renamed parameter.
+        (
+            EXAMPLE,
+            "relay <- function(...) h(...)\nrelay(size = 10)",
+            "size",
+            Calls::Refused("`size =` at test.R:3:7 would supply the renamed parameter instead of `...` when the call at test.R:2:24 passes it on."),
+        ),
+    ]);
+}
+
+/// Oak can't establish that the arguments go to just one call of `h()`. It
+/// still checks each call of `h()` that it can follow.
+#[test]
+fn test_rename_checks_a_wrapper_with_several_calls() {
+    let other = "other <- function(width = 8, ...) width\n";
+    let bodies = [
+        ("c(h(...), other(...))", true),
+        ("c(other(...), h(...))", true),
+        ("{ h(...); h(...) }", true),
+        ("c(h(...), unknown(...))", true),
+        ("{ print(...names()); h(...) }", true),
+        ("if (k) h(...)", true),
+        ("h(..., ...elt(1))", true),
+        ("unknown(...)", false),
+        ("other(...)", false),
+        ("unknown(h, ...)", false),
+        // R never runs this call.
+        ("quote(h(...))", false),
+        // Oak follows one wrapper.
+        ("(function(...) h(...))(...)", false),
+        // The first inner function reads the wrapper's `...`. The second has
+        // its own.
+        ("lapply(1:2, function(i) h(i, ...))", true),
+        ("lapply(1:2, function(i, ...) h(i, ...))", false),
+    ];
+    for (body, reaches) in bodies {
+        let start = format!("{other}relay <- function(...) ");
+        let calls = |argument: &str| format!("{start}{body}\nrelay({argument})");
+        let column = 24 + body.find("h(").unwrap_or_default();
+        let reason = format!("`width =` at test.R:4:7 would supply `...` instead of the renamed parameter when the call at test.R:3:{column} passes it on.");
+        check_forwarding(&[
+            (EXAMPLE, &calls("width = 10"), "size", match reaches {
+                true => Calls::Refused(&reason),
+                false => Calls::Same,
+            }),
+            // Both names match alike, so nothing needs an edit.
+            (EXAMPLE, &calls("w = 10"), "wide", Calls::Same),
+        ]);
+    }
+}
+
+/// A known candidate is enough to check the match, but not to edit the name.
+#[test]
+fn test_rename_checks_uncertain_wrappers_and_receivers() {
+    let other = "other <- function(width = 8, ...) width\n";
+    for (start, column, arguments) in [
+        (
+            "relay <- function(...) h(...)\nf <- if (k) relay else other\nf(",
+            24,
+            3,
+        ),
+        (
+            "relay <- function(...) h(...)\nf <- if (k) other else relay\nf(",
+            24,
+            3,
+        ),
+        (
+            "relay <- function(...) h(...)\nf <- if (k) relay else unknown()\nf(",
+            24,
+            3,
+        ),
+        (
+            "relay <- function(...) h(...)\nf <- if (k) unknown() else relay\nf(",
+            24,
+            3,
+        ),
+        (
+            "relay <- function(...) r(...)\nr <- if (k) h else other\nrelay(",
+            24,
+            7,
+        ),
+        (
+            "relay <- function(...) r(...)\nr <- if (k) other else h\nrelay(",
+            24,
+            7,
+        ),
+        (
+            "relay <- function(...) r(...)\nr <- if (k) h else unknown()\nrelay(",
+            24,
+            7,
+        ),
+        (
+            "relay <- function(...) r(...)\nr <- if (k) unknown() else h\nrelay(",
+            24,
+            7,
+        ),
+    ] {
+        let reason = format!("`width =` at test.R:5:{arguments} would supply `...` instead of the renamed parameter when the call at test.R:3:{column} passes it on.");
+        check_forwarding(&[
+            (
+                EXAMPLE,
+                &format!("{other}{start}width = 10)"),
+                "size",
+                Calls::Refused(&reason),
+            ),
+            (
+                EXAMPLE,
+                &format!("{other}{start}w = 10)"),
+                "wide",
+                Calls::Same,
+            ),
+        ]);
+    }
+}
+
+/// Renaming `width` to `wide` preserves the match of `w` in a direct call. If
+/// `relay()` also supplies `wide = 3`, that exact name takes the renamed
+/// parameter and `w` goes to `...`.
+#[test]
+fn test_rename_checks_the_owner_and_its_wrapper_in_one_call() {
+    let calls = |fixed: &str| {
+        format!("user <- function() f(w = 10)\nrelay <- function(...) h({fixed}...)\nf <- if (k) h else relay")
+    };
+    check_forwarding(&[
+        (EXAMPLE, &calls(""), "wide", Calls::Same),
+        (
+            EXAMPLE,
+            &calls("wide = 3, "),
+            "wide",
+            Calls::Refused("`w =` at test.R:2:22 would supply `...` instead of the renamed parameter when the call at test.R:3:24 passes it on."),
+        ),
+    ]);
+
+    let mut db = OakDatabase::new();
+    let source = format!("h <- function({EXAMPLE}) width\n{}\n", calls("wide = 3, "));
+    let file = upsert(&mut db, "test.R", &source);
+    let reasons: Vec<_> = parameter_rename_calls(&db, file, TextSize::from(14), "wide", true)
+        .unwrap()
+        .into_iter()
+        .map(Result::unwrap_err)
+        .collect();
+    assert_eq!(reasons, [
+        "`w =` at test.R:2:22 would supply `...` instead of the renamed parameter when the call at test.R:3:24 passes it on.",
+        "`wide =` at test.R:3:26 could supply the renamed parameter instead of `...`.",
+    ]);
+}
+
+/// The call to the wrapper passes on a `...` too. Only what holds whatever it
+/// contains can prevent the rename, and Oak never edits a name beside it.
+#[test]
+fn test_rename_checks_a_wrapper_called_with_dots() {
+    let user =
+        |relay: &str, arguments: &str| format!("{relay}\nuser <- function(...) relay({arguments})");
+    let plain = "relay <- function(...) h(...)";
+    let refused = |text: &str, column: usize| {
+        format!("{text} when the call at test.R:2:{column} passes it on.")
+    };
+    let loses = "`width =` at test.R:3:29 would supply `...` instead of the renamed parameter";
+    let row = |formals, relay, arguments, new_name, reason: Option<(&str, usize)>| {
+        let calls = user(relay, arguments);
+        let reason = reason.map(|(text, column)| refused(text, column));
+        let expected = match &reason {
+            Some(reason) => Calls::Refused(reason),
+            None => Calls::Same,
+        };
+        check_forwarding(&[(formals, calls.as_str(), new_name, expected)]);
+    };
+    row(EXAMPLE, plain, "width = 10, ...", "size", Some((loses, 24)));
+    row(EXAMPLE, plain, "width = , ...", "size", Some((loses, 24)));
+    row(EXAMPLE, plain, "...", "size", None);
+    row(EXAMPLE, plain, "10, ...", "size", None);
+    // `width` can abbreviate `widths`, unless that comes after `...`.
+    let before = "relay <- function(widths = 0, ...) h(...)";
+    let after = "relay <- function(..., widths = 0) h(...)";
+    row(EXAMPLE, before, "width = 10, ...", "size", None);
+    row(EXAMPLE, after, "width = 10, ...", "size", Some((loses, 36)));
+    // The new name matches exactly whatever `...` contains.
+    row(
+        EXAMPLE,
+        plain,
+        "size = 10, ...",
+        "size",
+        Some((
+            "`size =` at test.R:3:29 would supply the renamed parameter instead of `...`",
+            24,
+        )),
+    );
+    row(
+        EXAMPLE,
+        plain,
+        "w = 10, ...",
+        "w",
+        Some((
+            "`w =` at test.R:3:29 would match the renamed parameter exactly",
+            24,
+        )),
+    );
+    // `width` abbreviates `widths` unless `...` contains `widths`, so its new
+    // destination isn't known.
+    row(
+        EXAMPLE,
+        plain,
+        "width = 10, ...",
+        "widths",
+        Some((
+            "`width =` at test.R:3:29 would no longer match the renamed parameter exactly",
+            24,
+        )),
+    );
+    // `w` goes to `...` if the outer `...` contains `width`, before the rename.
+    row(EXAMPLE, plain, "w = 10, ...", "size", None);
+    row(EXAMPLE, plain, "w = 10, ...", "wide", None);
+    // Without a `...` in `h()`, nothing can take `w` after the rename.
+    row(
+        "width = 1",
+        plain,
+        "w = 10, ...",
+        "size",
+        Some(("`w =` at test.R:3:29 would be rejected by R as unused", 24)),
+    );
+    row("width = 1", plain, "w = 10, ...", "wide", None);
+}
+
+/// R rejects these calls before the rename.
+#[test]
+fn test_rename_checks_rejected_calls_through_a_wrapper() {
+    let rejected = |argument: &str| {
+        format!("R rejects the arguments of the call at test.R:2:24 when it passes on {argument}, so Oak can't check it.")
+    };
+    let duplicate = rejected("`width =` at test.R:3:7");
+    let ambiguous = rejected("`w =` at test.R:3:7");
+    let unused = rejected("`s =` at test.R:3:29");
+    check_forwarding(&[
+        (
+            EXAMPLE,
+            "relay <- function(...) h(...)\nrelay(width = 1, width = 2)",
+            "size",
+            Calls::Refused(&duplicate),
+        ),
+        (
+            WEIGHT,
+            "relay <- function(...) h(...)\nrelay(w = 1)",
+            "wide",
+            Calls::Refused(&ambiguous),
+        ),
+        // `h()` has no `...`, so nothing can take `s` before the rename.
+        (
+            "width = 1",
+            "relay <- function(...) h(...)\nuser <- function(...) relay(s = 10, ...)",
+            "size",
+            Calls::Refused(&unused),
+        ),
+        // The wrapper itself rejects the call, so `h()` never runs.
+        (
+            EXAMPLE,
+            "relay <- function(x, ...) h(...)\nrelay(x = 1, x = 2, width = 3)",
+            "size",
+            Calls::Same,
+        ),
+        // `one()` rejects `20`, but the rename doesn't concern it.
+        (
+            EXAMPLE,
+            "one <- function(width) 1\nr <- if (k) h else one\nrelay <- function(...) r(...)\nrelay(w = 10, 20)",
+            "wide",
+            Calls::Same,
+        ),
+        // `x` doesn't concern the renamed parameter, and `w` still names it.
+        (
+            "width = 1, x = 0",
+            "relay <- function(...) h(w = 3, ...)\nrelay(x = 1, x = 2)",
+            "wide",
+            Calls::Same,
+        ),
+        (
+            "width = 1, x = 0",
+            "relay <- function(...) h(...)\nuser <- function(...) relay(x = 1, x = 2, ...)",
+            "size",
+            Calls::Same,
+        ),
+    ]);
+}
+
+/// Which parameter `w` abbreviates in `h(w = 3, ...)` depends on the arguments
+/// supplied by the caller. Oak refuses at the call inside the wrapper if the
+/// rename changes which parameters `w` can match.
+///
+/// The full search can also report the changed match at a caller that the
+/// filter skips. Both searches must find any argument name to edit. The last
+/// entry in each row gives the full search's result at the caller.
+#[test]
+fn test_rename_checks_a_fixed_argument_name_of_a_wrapper() {
+    let set = "could abbreviate a different set of parameters.";
+    let loses = "supply `...` instead of the renamed parameter";
+    let gains = "supply the renamed parameter instead of `...`";
+    for (formals, fixed, arguments, new_name, change, caller) in [
+        (
+            WEIGHT,
+            "w",
+            "weight = 20",
+            "size",
+            "could supply `weight`.",
+            Err(loses),
+        ),
+        (
+            WEIGHT,
+            "w",
+            "width = 10",
+            "size",
+            "could supply `weight`.",
+            Ok("width"),
+        ),
+        (
+            "weight = 0, width = 0, wonder = 0, ...",
+            "w",
+            "weight = 1, wonder = 2",
+            "mass",
+            set,
+            Err(loses),
+        ),
+        (
+            "width = 0, start = 0, stop = 0, ...",
+            "s",
+            "start = 3, stop = 2",
+            "size",
+            set,
+            Err(gains),
+        ),
+        (
+            "width = 0, weight = 0, wool = 0, ...",
+            "w",
+            "weight = 3, wool = 2",
+            "size",
+            set,
+            Err(loses),
+        ),
+    ] {
+        let owner = format!("h <- function({formals}) width\n");
+        let relay = format!("relay <- function(...) h({fixed} = 3, ...)\n");
+        let user = format!("user <- function() relay({arguments})\n");
+
+        // The wrapper and its caller, in the order of the search.
+        let check = |db: &OakDatabase, file: File, relay_at: &str, user_at: &str, user_first| {
+            let reason = format!("`{fixed} =` at {relay_at}:26 {change}");
+            let at_relay = Err(reason.clone());
+            let at_user = caller.map(str::to_string).map_err(|change| {
+                format!("`{fixed} =` at {relay_at}:26 would {change} with the arguments of the call at {user_at}:20.")
+            });
+            let filtered = match (&at_user, user_first) {
+                (Err(_), _) => vec![at_relay.clone()],
+                (Ok(_), true) => vec![at_user.clone(), at_relay.clone()],
+                (Ok(_), false) => vec![at_relay.clone(), at_user.clone()],
+            };
+            let unfiltered = match user_first {
+                true => vec![at_user, at_relay],
+                false => vec![at_relay, at_user],
+            };
+
+            for start in [owner.find("width"), owner.rfind("width")] {
+                let cursor = TextSize::from(start.unwrap() as u32);
+                let calls = |filter| {
+                    parameter_rename_calls(db, file, cursor, new_name, filter)
+                        .unwrap()
+                        .into_iter()
+                        .map(|call| {
+                            call.map(|name| name.file.source_text(db)[name.range].to_string())
+                        })
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(calls(true), filtered);
+                assert_eq!(calls(false), unfiltered);
+                assert_eq!(
+                    rename(db, file, cursor, new_name)
+                        .map_err(|err| err.to_string())
+                        .unwrap_err(),
+                    format!("Can't rename `width` to `{new_name}`: {reason}")
+                );
+            }
+        };
+
+        for user_first in [false, true] {
+            let (calls, relay_at, user_at) = match user_first {
+                false => (format!("{relay}{user}"), "test.R:2", "test.R:3"),
+                true => (format!("{user}{relay}"), "test.R:3", "test.R:2"),
+            };
+            let mut db = OakDatabase::new();
+            let file = upsert(&mut db, "test.R", &format!("{owner}{calls}"));
+            check(&db, file, relay_at, user_at, user_first);
+
+            let [relay_name, user_name] = match user_first {
+                false => ["a.R", "b.R"],
+                true => ["b.R", "a.R"],
+            };
+            let mut db = OakDatabase::new();
+            let files = install_workspace_package_files(&mut db, "pkg", &["h"], &[
+                ("h.R", owner.as_str()),
+                (relay_name, relay.as_str()),
+                (user_name, user.as_str()),
+            ]);
+            let [relay_at, user_at] = [relay_name, user_name].map(|name| format!("R/{name}:1"));
+            check(&db, files[0], &relay_at, &user_at, user_first);
+        }
+    }
+
+    // The name in the wrapper keeps its match in every call.
+    check_forwarding(&[(
+        WEIGHT,
+        "relay <- function(...) h(w = 3, ...)\nrelay(width = 10); relay(weight = 20)",
+        "wide",
+        Calls::Edited("relay <- function(...) h(w = 3, ...)\nrelay(wide = 10); relay(weight = 20)"),
+    )]);
+}
+
+/// The reasons to refuse from the filtered search and from the full search, in
+/// that order. With workspace wrappers, both must give the same edits and both
+/// refuse or neither does. The full search can give more reasons for a name
+/// written in the wrapper.
+///
+/// `source` starts with the definition of `h()`, whose first parameter is
+/// `width`.
+fn refusals(source: &str, new_name: &str) -> [Vec<String>; 2] {
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "test.R", source);
+    [true, false].map(|filter| {
+        parameter_rename_calls(&db, file, TextSize::from(14), new_name, filter)
+            .unwrap()
+            .into_iter()
+            .map(Result::unwrap_err)
+            .collect()
+    })
+}
+
+/// Only `w = 9` in the wrapper names the renamed parameter. `relay()` keeps the
+/// argument that `user()` supplies, so Oak must not edit it. In the second row,
+/// changing `wi = 20` to `w = 20` would preserve its match with `wings`, but
+/// the edit is still wrong.
+#[test]
+fn test_rename_never_edits_an_argument_that_the_wrapper_keeps() {
+    for (relay, argument, column) in [
+        ("function(width = 0, ...) h(10, w = 9, ...)", "width", 41),
+        ("function(wings = 0, ...) h(w = 9, ...)", "wi", 37),
+    ] {
+        let source = format!(
+            "h <- function({EXAMPLE}) width\nuser <- function() relay({argument} = 20)\nrelay <- {relay}\n"
+        );
+        let exact = "match the renamed parameter exactly instead of partially";
+        let reasons = vec![
+            format!("`w =` at test.R:3:{column} would {exact} with the arguments of the call at test.R:2:20."),
+            format!("`w =` at test.R:3:{column} could {exact}."),
+        ];
+        assert_eq!(refusals(&source, "w"), [reasons.clone(), reasons]);
+    }
+}
+
+/// Before the rename, `w` abbreviates both `width` and `weight`. Afterwards,
+/// `w` and `we` compete for `weight`. R rejects both calls, but for different
+/// reasons.
+///
+/// Both searches report the change to `w` in the wrapper. Only the full search
+/// reports the conflict at `we` in the caller, because `we` abbreviates neither
+/// `width` nor `size`.
+#[test]
+fn test_rename_checks_a_name_that_a_fixed_argument_name_displaces() {
+    let source = format!(
+        "h <- function({WEIGHT}) width\nuser <- function() relay(we = 20)\nrelay <- function(...) h(w = 3, ...)\n"
+    );
+    let caller = "`we =` at test.R:2:26 would name a parameter that already has an argument when the call at test.R:3:24 passes it on.";
+    let fixed = "`w =` at test.R:3:26 could supply `weight`.";
+    assert_eq!(refusals(&source, "size"), [vec![fixed], vec![
+        caller, fixed
+    ]]);
+}
+
+/// `h()` can pass the name on to a method that keeps its parameter's name.
+#[test]
+fn test_rename_keeps_a_forwarded_name_that_the_function_passes_on() {
+    let source = |formal: &str, argument: &str| {
+        format!("h <- function({formal} = 1, ...) UseMethod('h')\nrelay <- function(...) h(...)\nrelay({argument} = 10)\n")
+    };
+    check_files(&[
+        (
+            &source("width", "width"),
+            "size",
+            Err("Can't rename `width` to `size`: `width =` at test.R:3:7 would supply `...` instead of the renamed parameter when the call at test.R:2:24 passes it on."),
+        ),
+        (&source("width", "w"), "wide", Ok(&source("wide", "w"))),
+    ]);
+}
+
+/// With 1,000 arguments and 2,000 splices, Oak doesn't match any argument of the
+/// outer call. It refuses only if it knows that `h()` may get a relevant one.
+#[test]
+fn test_rename_with_too_many_forwarded_arguments() {
+    let splices = vec!["..."; 2000].join(", ");
+    let others = vec!["1"; 999].join(", ");
+    let rows = [
+        (format!("h({splices})"), true),
+        (format!("{{ other({splices}); h(...) }}"), true),
+        (format!("other({splices})"), false),
+        (format!("unknown({splices})"), false),
+        (format!("{{ unknown({splices}); unknown(...) }}"), false),
+    ];
+    for (body, reaches) in rows {
+        let calls = |argument: &str| {
+            format!("other <- function(...) 1\nrelay <- function(...) {body}\nrelay({argument}, {others})")
+        };
+        let column = 24 + body.find("h(").unwrap_or_default();
+        let reason = format!("Oak can't check `width =` at test.R:4:7 because there are too many arguments and parameters to match in the calls that may get it, such as the one at test.R:3:{column}.");
+        let expected = match reaches {
+            true => Calls::Refused(&reason),
+            false => Calls::Same,
+        };
+        check_forwarding(&[
+            (EXAMPLE, &calls("width = 10"), "size", expected),
+            (EXAMPLE, &calls("height = 10"), "size", Calls::Same),
+            (EXAMPLE, &calls("10"), "size", Calls::Same),
+        ]);
+    }
+
+    // The arguments of an unknown function don't count.
+    let start = format!("relay <- function(...) {{ unknown({splices}); ");
+    let calls = |argument: &str| format!("{start}h(...) }}\nrelay({argument}, {others})");
+    let reason = format!("`width =` at test.R:3:7 would supply `...` instead of the renamed parameter when the call at test.R:2:{} passes it on.", start.len() + 1);
+    check_forwarding(&[
+        (
+            EXAMPLE,
+            &calls("width = 10"),
+            "size",
+            Calls::Refused(&reason),
+        ),
+        (EXAMPLE, &calls("w = 10"), "wide", Calls::Same),
+    ]);
+}
+
+#[test]
+fn test_rename_refuses_a_forwarded_name_it_cannot_write() {
+    let raw = "Can't rename: the symbol at test.R:3:7 is written as a raw string (`r\"(width)\"`).";
+    let special = |old: &str| {
+        format!("Can't rename `{old}` to `size`: Oak can't rewrite the argument name at test.R:3:7, which is written as a special token.")
+    };
+    let rows = [
+        ("width", "width", "r\"(width)\"", Err(raw.to_string())),
+        ("`NULL`", "NULL", "NULL", Err(special("NULL"))),
+        ("..1st", "..1st", "..1", Err(special("..1st"))),
+        ("`NULL`", "NULL", "'NULL'", Ok("'size'")),
+    ];
+    for (formal, name, argument, expected) in rows {
+        let mut db = OakDatabase::new();
+        let source = |formal: &str, argument: &str| {
+            format!("h <- function({formal}) 1\n{RELAY}relay({argument} = 10)\n")
+        };
+        let file = upsert(&mut db, "test.R", &source(formal, argument));
+        let cursor = TextRange::at(TextSize::from(14), TextSize::from(name.len() as u32));
+        let expected = expected.map(|argument| vec![source("size", argument)]);
+        assert_eq!(
+            (argument, renamed(&db, &[file], file, cursor, "size")),
+            (argument, expected)
+        );
+    }
+}
+
+/// Oak skips captured calls but checks the call evaluated inside `.(...)` in
+/// `bquote()`.
+#[test]
+fn test_rename_ignores_a_captured_call_of_a_wrapper() {
+    check_forwarding(&[
+        (
+            EXAMPLE,
+            "relay <- function(...) h(...)\nquote(relay(width = 10)); bquote(relay(width = .(relay(width = 1))))",
+            "size",
+            Calls::Edited("relay <- function(...) h(...)\nquote(relay(width = 10)); bquote(relay(width = .(relay(size = 1))))"),
+        ),
+        (
+            EXAMPLE,
+            "relay <- function(...) quote(h(...))\nrelay(width = 10)",
+            "size",
+            Calls::Same,
+        ),
+    ]);
+}
+
+/// `h()` passes its `...` to itself, so one call can match `h()` twice. The
+/// second match must hold with the edit that the first one needs.
+#[test]
+fn test_rename_checks_a_function_that_forwards_to_itself() {
+    let source = |formal: &str, arguments: &str| {
+        format!(
+            "h <- function({formal} = 1, ...) if ({formal}) {formal} else h(...)\nh({arguments})\n"
+        )
+    };
+    check_files(&[
+        (
+            &source("width", "width = 0, 10"),
+            "size",
+            Ok(&source("size", "size = 0, 10")),
+        ),
+        (
+            &source("width", "width = 0, w = 10"),
+            "wide",
+            Ok(&source("wide", "wide = 0, w = 10")),
+        ),
+        (
+            &source("width", "width = 0, w = 10"),
+            "size",
+            Err("Can't rename `width` to `size`: `w =` at test.R:2:14 would supply `...` instead of the renamed parameter when the call at test.R:1:53 passes it on."),
+        ),
+    ]);
+    check_forwarding(&[
+        (
+            EXAMPLE,
+            "relay <- function(...) { relay(...); h(...) }\nrelay(width = 10)",
+            "size",
+            Calls::Refused("`width =` at test.R:3:7 would supply `...` instead of the renamed parameter when the call at test.R:2:38 passes it on."),
+        ),
+        (
+            EXAMPLE,
+            "relay <- function(...) { relay(...); h(...) }\nrelay(w = 10)",
+            "wide",
+            Calls::Same,
+        ),
+        (
+            EXAMPLE,
+            "relay <- function(...) relay(...)\nrelay(width = 10)",
+            "size",
+            Calls::Same,
+        ),
+    ]);
+}
+
+#[test]
+fn test_rename_edits_callers_of_a_wrapper_in_another_file() {
+    let mut db = OakDatabase::new();
+    let files = install_workspace_package_files(&mut db, "pkg", &["h"], &[
+        (
+            "h.R",
+            "h <- function(width, ...) width\nother <- function(width) 1\n",
+        ),
+        ("relay.R", "relay <- function(...) h(...)\n"),
+        ("a.R", "user <- function() relay(w = 10)\n"),
+    ]);
+    let cursor = TextRange::at(TextSize::from(14), TextSize::from(5));
+    let owner = "h <- function(size, ...) size\nother <- function(width) 1\n";
+    let texts =
+        |relay: &str, user: &str| Ok(vec![owner.to_string(), relay.to_string(), user.to_string()]);
+    let edited = texts(
+        "relay <- function(...) h(...)\n",
+        "user <- function() relay(size = 10)\n",
+    );
+    assert_eq!(renamed(&db, &files, files[0], cursor, "size"), edited);
+
+    // The wrapper now calls another function.
+    let relay = "relay <- function(...) other(...)\n";
+    files[1]
+        .set_source_text_override(&mut db)
+        .to(Some(relay.to_string()));
+    assert_eq!(
+        renamed(&db, &files, files[0], cursor, "size"),
+        texts(relay, "user <- function() relay(w = 10)\n")
+    );
+
+    let relay = "relay <- function(...) c(other(...), h(...))\n";
+    files[1]
+        .set_source_text_override(&mut db)
+        .to(Some(relay.to_string()));
+    assert_eq!(
+        renamed(&db, &files, files[0], cursor, "size"),
+        Err("Can't rename `width` to `size`: `w =` at R/a.R:1:26 would supply `...` instead of the renamed parameter when the call at R/relay.R:1:38 passes it on.".to_string())
+    );
+}
+
+/// Known gap. Oak should refuse both renames. It doesn't follow the arguments
+/// when either the call to `relay()` or the call to `h()` takes piped input. In
+/// both cases, R gives `width` the value 10 and `height` the value 0 before the
+/// rename. Afterwards, `size` gets 0 and `height` keeps its default of 2.
+#[test]
+fn test_rename_ignores_a_pipe_and_a_wrapper_is_a_known_gap() {
+    check_forwarding(&[
+        (
+            EXAMPLE,
+            "relay <- function(...) h(...)\n0 |> relay(width = 10)",
+            "size",
+            Calls::Same,
+        ),
+        (
+            EXAMPLE,
+            "relay <- function(...) 0 |> h(...)\nrelay(width = 10)",
+            "size",
+            Calls::Same,
+        ),
+    ]);
+}
+
+/// `relay(x, width = 10)[1] <- v` calls `relay()` with `width` and then `relay<-`
+/// with the same name. Oak can't edit a name that both get.
+#[test]
+fn test_rename_checks_a_wrapper_that_an_assignment_calls() {
+    let outer = |call: &str| format!("relay <- function(...) h(...)\n{call}");
+    let inner = |body: &str| format!("relay <- function(x, ...) {body}\nrelay(2, width = 10)");
+    let refused = |from: &str, at: &str| {
+        format!("`width =` at test.R:{from} would supply `...` instead of the renamed parameter when the call at test.R:{at} passes it on.")
+    };
+    let rows = [
+        (
+            outer("relay(x, width = 10)[1] <- 1"),
+            Some(("3:10", "2:24")),
+        ),
+        (
+            outer("1 -> relay(x, width = 10)[1]"),
+            Some(("3:15", "2:24")),
+        ),
+        (outer("relay(x, width = 10)$a <- 1"), Some(("3:10", "2:24"))),
+        (
+            outer("names(relay(x, width = 10)) <- 'a'"),
+            Some(("3:16", "2:24")),
+        ),
+        // Only `relay<-` runs.
+        (outer("relay(x, width = 10) <- 1"), None),
+        (outer("relay(x, height = 10)[1] <- 1"), None),
+        // A pipe can supply what the assignment modifies.
+        (
+            outer("relay(x, width = 10) |> names() <- 'a'"),
+            Some(("3:10", "2:24")),
+        ),
+        (
+            outer("relay(x, width = 10) |> _[1] <- 1"),
+            Some(("3:10", "2:24")),
+        ),
+        (
+            outer("z |> take(relay(x, width = 10), i = _) <- 1"),
+            Some(("3:20", "2:24")),
+        ),
+        (inner("h(x, ...)[1] <- 1"), Some(("3:10", "2:27"))),
+        // The interpreter fails before it calls `h()`.
+        (inner("h(...)[1] <- 1"), None),
+    ];
+    for (calls, expected) in rows {
+        let reason = expected.map(|(from, at)| refused(from, at));
+        let expected = match &reason {
+            Some(reason) => Calls::Refused(reason),
+            None => Calls::Same,
+        };
+        check_forwarding(&[(EXAMPLE, &calls, "size", expected)]);
+    }
+
+    // R drops the first operand's name. Otherwise `w` would match both `what`
+    // and `where`, and the second call would supply `tag` twice. Oak would then
+    // skip the arguments forwarded to `h()`.
+    check_forwarding(&[
+        (
+            EXAMPLE,
+            "relay <- function(what = 0, where = 0, ...) h(...)\nrelay(w = x, width = 10)[1] <- 1",
+            "size",
+            Calls::Refused(&refused("3:14", "2:45")),
+        ),
+        (
+            EXAMPLE,
+            "relay <- function(tag, ...) h(...)\nrelay(tag = x, tag = 5, width = 10)[1] <- 1",
+            "size",
+            Calls::Refused(&refused("3:25", "2:29")),
+        ),
+        // `x` still supplies the renamed parameter, by position.
+        (
+            EXAMPLE,
+            &outer("relay(width = x, 10)[1] <- 1"),
+            "size",
+            Calls::Same,
+        ),
+    ]);
+
+    // A call that computes an index is an ordinary call.
+    check_forwarding(&[(
+        EXAMPLE,
+        &outer("x[relay(width = 10)] <- 1"),
+        "size",
+        Calls::Edited(&outer("x[relay(size = 10)] <- 1")),
+    )]);
+
+    // So is one that a pipe supplies to a later argument.
+    check_forwarding(&[(
+        EXAMPLE,
+        &outer("relay(width = 10) |> take(x, i = _) <- 1"),
+        "size",
+        Calls::Edited(&outer("relay(size = 10) |> take(x, i = _) <- 1")),
+    )]);
+}
+
+/// An unreadable argument or wrapper signature prevents the rename only when
+/// Oak knows that a relevant or unreadable name may reach `h()`.
+#[test]
+fn test_rename_refuses_a_forwarded_call_it_cannot_read() {
+    // The arguments of the outer call.
+    let name = r"Oak can't tell how R reads the argument name `\x77idth` at test.R:3:7.";
+    let outer = |body: &str, call: &str| format!("relay <- function(...) {body}\n{call}");
+    let unread = r"relay(`\x77idth` = 10)";
+    let rows = [
+        (outer("h(...)", unread), Some(name)),
+        (outer("{ unknown(...); h(...) }", unread), Some(name)),
+        (
+            outer("h(...)", "relay('' = 10)"),
+            Some("the argument at test.R:3:7 has an empty name."),
+        ),
+        (
+            outer("h(...)", "relay(width = 10"),
+            Some("Oak can't read the arguments of the call at test.R:3:1."),
+        ),
+        // Oak doesn't know that `h()` gets anything.
+        (outer("unknown(...)", unread), None),
+        (outer("unknown(...)", "relay(width = 10"), None),
+        (outer("1", unread), None),
+        (outer("{ if (k) `...` <- 1; h(...) }", unread), None),
+        (outer("1 |> h(...)", unread), None),
+        (outer("h(...)", &format!("1 |> {unread}")), None),
+        (outer("h(...)", &format!("{unread} <- 1")), None),
+    ];
+    for (calls, expected) in rows {
+        let expected = expected.map_or(Calls::Same, Calls::Refused);
+        check_forwarding(&[(EXAMPLE, &calls, "size", expected)]);
+    }
+
+    // Oak stops reading the parameters at an unfinished default. Whether it
+    // comes before or after `...`, Oak refuses only if `width` may reach `h()`.
+    for formals in ["dummy = , ...", "..., dummy = "] {
+        let calls = |body: &str, call: &str| format!("relay <- function({formals}) {body}\n{call}");
+        let reason = "Oak can't check `width =` at test.R:3:7 because it can't read all the parameters of the function that makes the call at test.R:2:34.";
+        check_forwarding(&[
+            (
+                EXAMPLE,
+                &calls("h(...)", "relay(width = 10)"),
+                "size",
+                Calls::Refused(reason),
+            ),
+            (
+                EXAMPLE,
+                &calls("h(...)", "relay(height = 10)"),
+                "size",
+                Calls::Same,
+            ),
+            (
+                EXAMPLE,
+                &calls("unknown(...)", "relay(width = 10)"),
+                "size",
+                Calls::Same,
+            ),
+        ]);
+    }
+
+    // The parameters of the wrapper. `relay()` may keep `width` for itself.
+    let reason = |argument: &str| {
+        format!("Oak can't check `{argument} =` at test.R:3:7 because it can't read all the parameters of the function that makes the call at test.R:2:36.")
+    };
+    let calls =
+        |body: &str, call: &str| format!("relay <- function(`\\x77idth`, ...) {body}\n{call}");
+    let (width, abbreviated) = (reason("width"), reason("w"));
+    check_forwarding(&[
+        (
+            EXAMPLE,
+            &calls("h(...)", "relay(width = 10)"),
+            "size",
+            Calls::Refused(&width),
+        ),
+        (
+            EXAMPLE,
+            &calls("h(...)", "relay(w = 10)"),
+            "size",
+            Calls::Refused(&abbreviated),
+        ),
+        (
+            EXAMPLE,
+            &calls("h(...)", "relay(height = 10, 5)"),
+            "size",
+            Calls::Same,
+        ),
+        (
+            EXAMPLE,
+            &calls("h(...)", "function(...) relay(...)"),
+            "size",
+            Calls::Same,
+        ),
+        (
+            EXAMPLE,
+            &calls("unknown(...)", "relay(width = 10)"),
+            "size",
+            Calls::Same,
+        ),
+    ]);
+}
+
+/// An unreadable signature or argument on another path doesn't prevent Oak from
+/// checking the match at `h()`.
+#[test]
+fn test_rename_ignores_what_it_cannot_read_on_another_path() {
+    let rows = [
+        // Another function that the outer call may run.
+        r"relay <- function(...) h(...)
+other <- function(`\x77idth`, ...) unknown(...)
+f <- if (k) relay else other
+f(ARGUMENT)",
+        // An unreadable argument in a separate call to `other()`.
+        r"other <- function(...) 1
+relay <- function(...) { other(`\x77idth` = 1, ...); h(...) }
+relay(ARGUMENT)",
+        // An unreadable signature of `other()`, which `r()` may call instead of
+        // `h()`.
+        r"other <- function(`\x77idth`) 1
+r <- if (k) other else h
+relay <- function(...) r(...)
+relay(ARGUMENT)",
+    ];
+    for row in rows {
+        let calls = row.replace("ARGUMENT", "w = 10");
+        check_forwarding(&[(EXAMPLE, &calls, "wide", Calls::Same)]);
+        let reason = renamed_calls(EXAMPLE, &row.replace("ARGUMENT", "width = 10"), "size");
+        assert!(reason
+            .unwrap_err()
+            .contains("would supply `...` instead of the renamed parameter when"));
+    }
+}
+
+/// The unreadable name is written in an installed wrapper, where Oak doesn't
+/// check the call to `h()` itself. Only a relevant name that reaches this call
+/// prevents the rename.
+#[test]
+fn test_rename_with_an_unreadable_name_in_an_installed_wrapper() {
+    let unread = r"pkg::h(`\x77idth` = 3, ...)";
+    let reason = |column: usize| {
+        format!("Oak can't check `width =` at script.R:1:14 because it can't read the other arguments of the call at relay.R:1:{column}.")
+    };
+    for (formals, call, column) in [
+        ("...", "front::relay(width = 10)\n", Some(24)),
+        ("...", "front::relay(height = 10)\n", None),
+        ("...", "front::relay(10)\n", None),
+        // The wrapper keeps the argument.
+        ("width, ...", "front::relay(width = 10)\n", None),
+        // R rejects the call before it runs the wrapper.
+        ("x, ...", "front::relay(width = 10, x = 1, x = 2)\n", None),
+    ] {
+        let relay = format!("relay <- function({formals}) {unread}\n");
+        let expected = match column.map(reason) {
+            Some(reason) => (
+                Err(format!("Can't rename `width` to `size`: {reason}")),
+                vec![Err(reason)],
+            ),
+            None => (Ok(call.to_string()), vec![]),
+        };
+        assert_eq!(
+            (call, renamed_through_a_package(EXAMPLE, &relay, call, true)),
+            (call, expected)
+        );
+    }
+}
+
+/// In `` `<-`(relay(x, width = 10), 1) ``, R's own operator passes `width` to
+/// `relay<-`. A local function named `<-` may evaluate `relay()` instead, which
+/// passes `width` to `h()`. Oak refuses if `width` may reach `h()`, whether the
+/// call to `relay()` or the call to `h()` is in such a target.
+#[test]
+fn test_rename_checks_a_wrapper_that_an_assignment_may_call() {
+    let outer = |call: &str| format!("relay <- function(x, ...) h(x, ...)\n{call}");
+    let reason = |at: &str| {
+        format!("`width =` at test.R:{at} may be in the target of an assignment, which Oak doesn't check.")
+    };
+    for (call, at) in [
+        ("`<-`(relay(x, width = 10), 1)", "3:15"),
+        ("base::`=`(names(relay(x, width = 10)), 'a')", "3:26"),
+        ("relay(x, width = 10) |> base::`<-`(1)", "3:10"),
+        (
+            "`<-` <- function(x, value) x; `<-`(relay(x, width = 10), 1)",
+            "3:45",
+        ),
+    ] {
+        check_forwarding(&[(EXAMPLE, &outer(call), "size", Calls::Refused(&reason(at)))]);
+    }
+    for call in [
+        "`<-`(relay(x, height = 10), 1)",
+        "`<-`(relay(x, ...), 1)",
+        "`<-`(x |> relay(width = 10), 1)",
+    ] {
+        check_forwarding(&[(EXAMPLE, &outer(call), "size", Calls::Same)]);
+    }
+
+    // `relay()` keeps `width`.
+    check_forwarding(&[(
+        EXAMPLE,
+        "relay <- function(x, width, ...) h(x, ...)\n`<-`(relay(x, width = 10), 1)",
+        "size",
+        Calls::Same,
+    )]);
+
+    // Inside the wrapper.
+    let inner = |formals: &str, body: &str, call: &str| {
+        format!("relay <- function({formals}) {body}\n{call}")
+    };
+    let reason = "Oak can't check `width =` at test.R:3:10 because an assignment may modify the result of the call at test.R:2:32.";
+    check_forwarding(&[
+        (
+            EXAMPLE,
+            &inner("x, ...", "`<-`(h(x, ...), 1)", "relay(2, width = 10)"),
+            "size",
+            Calls::Refused(reason),
+        ),
+        (
+            EXAMPLE,
+            &inner("x, ...", "`<-`(h(x, ...), 1)", "relay(2, height = 10)"),
+            "size",
+            Calls::Same,
+        ),
+        (
+            EXAMPLE,
+            &inner(
+                "x, width, ...",
+                "`<-`(h(x, ...), 1)",
+                "relay(2, width = 10)",
+            ),
+            "size",
+            Calls::Same,
+        ),
+        (
+            EXAMPLE,
+            &inner("x, ...", "`<-`(unknown(x, ...), 1)", "relay(2, width = 10)"),
+            "size",
+            Calls::Same,
+        ),
+        (
+            EXAMPLE,
+            &inner(
+                "x, ...",
+                "`<-`(h(x, ...), 1)",
+                "user <- function(...) relay(2, ...)",
+            ),
+            "size",
+            Calls::Same,
+        ),
+        (
+            EXAMPLE,
+            &inner("x, ...", "`<-`(h(x, ...), 1)", "0 |> relay(width = 10)"),
+            "size",
+            Calls::Same,
+        ),
+        (
+            EXAMPLE,
+            &inner("x, ...", "`<-`(0 |> h(...), 1)", "relay(2, width = 10)"),
+            "size",
+            Calls::Same,
+        ),
+    ]);
+}
+
+/// Known gap. `set()` is another name for `<-`, and so is an escaped spelling.
+/// `h<-` gets `width`, not `h()`. Oak should refuse because `x` becomes 1
+/// instead of 5 after the rename.
+#[test]
+fn test_rename_edits_the_target_of_an_operator_alias_is_a_known_gap() {
+    for operator in ["set", r"`\x3c-`", r"base::`\x3c-`"] {
+        let calls = |name: &str| {
+            format!("`h<-` <- function(x, width = 1, ..., value) width\nset <- `<-`\nx <- 0\n{operator}(h(x, {name} = 5), 0)")
+        };
+        check_forwarding(&[(
+            EXAMPLE,
+            &calls("width"),
+            "size",
+            Calls::Edited(&calls("size")),
+        )]);
+    }
+}
+
+/// Known gap. The interpreter rejects both assignments because it can't modify
+/// `...`. Compiled code replaces only the first `...`. In the first example,
+/// `relay()` forwards `width = 9`. In the second, the remaining `...` supplies
+/// it. Oak should refuse because the renamed parameter gets its default of 1
+/// in the first example and the positional argument 3 in the second.
+///
+/// To observe this in R, record `width` in `h()` and return `value` from the
+/// setter, because the assignment can still fail later.
+#[test]
+fn test_rename_ignores_a_compiled_assignment_to_dots_is_a_known_gap() {
+    for calls in [
+        "relay <- function(x, ...) h(...)\nrun <- function(...) relay(..., width = 9)[1] <- 42",
+        "run <- function(...) h(..., ...)[1] <- 42\nrun(3, width = 9)",
+    ] {
+        check_forwarding(&[("x, width = 1, ...", calls, "size", Calls::Same)]);
+    }
+}
+
+/// Known gap. The assignment calls `relay<-`, which passes `width` on to `h()`.
+/// Oak should refuse because `x` becomes 1 instead of 10 after the rename.
+#[test]
+fn test_rename_ignores_a_replacement_wrapper_is_a_known_gap() {
+    let calls = "`relay<-` <- function(x, ..., value) h(...)\nx <- 0\nrelay(x, width = 10) <- 5";
+    check_forwarding(&[(EXAMPLE, calls, "size", Calls::Same)]);
+}
+
+/// The wrapper takes `width` for itself, so there is nothing to refuse.
+#[test]
+fn test_rename_allows_a_pipe_into_a_wrapper_that_keeps_the_name() {
+    check_forwarding(&[(
+        EXAMPLE,
+        "relay <- function(width, ...) h(...)\n0 |> relay(width = 10)",
+        "size",
+        Calls::Same,
+    )]);
+}
+
+/// Rename a parameter of `pkg::h()`, a workspace function, which `relay()` in
+/// the package `front` calls. Return the edited script or the error, and the
+/// calls that the search finds without the filter.
+fn renamed_through_a_package(
+    formals: &str,
+    relay: &str,
+    call: &str,
+    installed: bool,
+) -> (Result<String, String>, Vec<Result<String, String>>) {
+    let mut db = OakDatabase::new();
+    let script = upsert(&mut db, "script.R", call);
+    place_in_workspace_scripts(&mut db, vec![script]);
+    let owner = format!("h <- function({formals}) c(width)\n");
+    let owner = add_workspace_package(&mut db, "pkg", "export(h)", &[("h.R", &owner)]);
+    let files = [("relay.R", relay)];
+    if installed {
+        add_library_package(&mut db, "front", "export(relay)", &files);
+    } else {
+        add_workspace_package(&mut db, "front", "export(relay)", &files);
+    }
+    let cursor = TextSize::from(14);
+    let calls = |filter| parameter_rename_calls(&db, owner[0], cursor, "size", filter).unwrap();
+    let edits = rename(&db, owner[0], cursor, "size");
+    let filtered = calls(true);
+    assert_eq!(
+        edits.as_ref().err().map(|err| err.to_string()),
+        filtered
+            .iter()
+            .find_map(|call| call.as_ref().err())
+            .map(|reason| format!("Can't rename `width` to `size`: {reason}"))
+    );
+    let text = edits
+        .map(|edits| {
+            // The package that has the wrapper is never edited.
+            assert!(edits
+                .iter()
+                .all(|edit| [script, owner[0]].contains(&edit.file)));
+            edited_text(&db, script, &edits)
+        })
+        .map_err(|err| err.to_string());
+    let mut unfiltered: Vec<_> = calls(false)
+        .into_iter()
+        .map(|call| call.map(|name| name.file.source_text(&db)[name.range].to_string()))
+        .collect();
+    // The script is also an open file without a root, so it is searched twice.
+    unfiltered.dedup();
+    (text, unfiltered)
+}
+
+/// Oak can edit the call in the script but not the installed wrapper. The edit
+/// must preserve the matches of arguments written in the wrapper.
+#[test]
+fn test_rename_checks_callers_of_an_installed_wrapper() {
+    let relay = "relay <- function(...) pkg::h(...)\n";
+    assert_eq!(
+        renamed_through_a_package(EXAMPLE, relay, "front::relay(width = 10)\n", true),
+        (Ok("front::relay(size = 10)\n".to_string()), vec![Ok(
+            "width".to_string()
+        )])
+    );
+
+    // With the edit, `h()` would get two arguments called `size`.
+    let relay = "relay <- function(...) pkg::h(size = 3, ...)\n";
+    let reason = "`width =` at script.R:1:14 would supply `...` instead of the renamed parameter when the call at relay.R:1:24 passes it on.";
+    assert_eq!(
+        renamed_through_a_package(EXAMPLE, relay, "front::relay(width = 10)\n", true),
+        (
+            Err(format!("Can't rename `width` to `size`: {reason}")),
+            vec![Err(reason.to_string())]
+        )
+    );
+}
+
+/// Known gap. Oak should refuse both renames because `w = 3` in the installed
+/// wrapper stops supplying the renamed parameter.
+///
+/// - In `relay(weight = 20)`, `size` gets its default of 1 instead of 3.
+/// - In `relay(42)`, `42` supplies `size` instead of `height`, which gets its
+///   default of 2.
+///
+/// The full search catches both changes at the calls in the script. The filter
+/// skips those calls because neither has a name that could match `width` or
+/// `size`. Only a workspace wrapper gets a separate check at `w = 3`.
+#[test]
+fn test_rename_ignores_a_fixed_name_of_an_installed_wrapper_is_a_known_gap() {
+    let relay = "relay <- function(...) pkg::h(w = 3, ...)\n";
+    let missed = "`w =` at relay.R:1:31 would supply `...` instead of the renamed parameter with the arguments of the call at script.R:1:1.";
+    for (formals, call, in_workspace) in [
+        (
+            WEIGHT,
+            "front::relay(weight = 20)\n",
+            "`w =` at R/relay.R:1:31 could supply `weight`.",
+        ),
+        (
+            EXAMPLE,
+            "front::relay(42)\n",
+            "`w =` at R/relay.R:1:31 could supply `...` instead of the renamed parameter.",
+        ),
+    ] {
+        assert_eq!(
+            renamed_through_a_package(formals, relay, call, true),
+            (Ok(call.to_string()), vec![Err(missed.to_string())])
+        );
+        let (text, _) = renamed_through_a_package(formals, relay, call, false);
+        assert_eq!(
+            text,
+            Err(format!("Can't rename `width` to `size`: {in_workspace}"))
+        );
+    }
 }

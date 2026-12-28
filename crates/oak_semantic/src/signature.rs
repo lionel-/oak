@@ -917,7 +917,7 @@ impl CallArguments {
 /// and a line break in the name can be `\r\n` where R reads `\n`. A decoded
 /// string name can also contain either character, which this treats the same
 /// way.
-fn is_uncertain_name(name: &str) -> bool {
+pub fn is_uncertain_name(name: &str) -> bool {
     name.contains(['\\', '\r'])
 }
 

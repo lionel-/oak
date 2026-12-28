@@ -442,6 +442,42 @@ fn test_rename_parameter_edits_callers_in_two_files() {
     });
 }
 
+/// The function, its wrapper and the callers are in three files. Only the
+/// callers and the function change.
+#[test]
+fn test_rename_parameter_edits_callers_of_a_wrapper() {
+    let code1 = "h <- function(width, ...) width\n";
+    let (mut state, uri1) = make_state(test_path("helpers.R").as_str(), code1);
+    let code2 = "source(\"helpers.R\")\nrelay <- function(...) h(...)\n";
+    let uri2 = insert_file(&mut state, test_path("relay.R").as_str(), code2);
+    let code3 = "source(\"relay.R\")\nrelay('width' = 1); relay(2)\nrelay(3, colour = h(w = 4))\n";
+    let uri3 = insert_file(&mut state, test_path("script.R").as_str(), code3);
+    place_in_workspace(&mut state, &[&uri1, &uri2, &uri3]);
+
+    let params = make_rename_params(&uri1, 0, 26, "size");
+    let edit = rename(params, &state).unwrap().unwrap();
+
+    let text_edit = |start, end, new_text: &str| TextEdit {
+        range: range(start, end),
+        new_text: new_text.to_string(),
+    };
+    let changes = HashMap::from([
+        (uri1, vec![
+            text_edit((0, 14), (0, 19), "size"),
+            text_edit((0, 26), (0, 31), "size"),
+        ]),
+        (uri3, vec![
+            text_edit((1, 6), (1, 13), "'size'"),
+            text_edit((2, 20), (2, 21), "size"),
+        ]),
+    ]);
+    assert_eq!(edit, WorkspaceEdit {
+        changes: Some(changes),
+        document_changes: None,
+        change_annotations: None,
+    });
+}
+
 #[test]
 fn test_rename_parameter_with_unaffected_calls() {
     let code =

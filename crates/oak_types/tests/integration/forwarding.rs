@@ -60,7 +60,7 @@ fn shown<'db>(db: &'db OakDatabase, answer: &ForwardedCall<'db>) -> Vec<String> 
     if !answer.unresolved().is_empty() {
         lines.push(format!("outer: {:?}", answer.unresolved()));
     }
-    for (_, site) in answer.sites() {
+    for site in answer.sites() {
         if !site.unresolved().is_empty() {
             let call = site.call().syntax().text_trimmed();
             lines.push(format!("  {call}: {:?}", site.unresolved()));
@@ -865,7 +865,7 @@ relay(width = 10)"
     };
     let functions: Vec<FunctionId> = answer
         .sites()
-        .flat_map(|(_, site)| site.receivers().to_vec())
+        .flat_map(|site| site.receivers().to_vec())
         .collect();
     let [h, other, g] = functions.as_slice() else {
         panic!("three receivers");
@@ -1054,7 +1054,7 @@ fn test_calls_share_the_facts_of_a_wrapper() {
     });
     let sites = first.sites().zip(second.sites());
     let shared: Vec<bool> = sites
-        .map(|((_, first), (_, second))| std::ptr::eq(first, second))
+        .map(|(first, second)| std::ptr::eq(first, second))
         .collect();
     assert_eq!(shared, vec![true]);
 }
