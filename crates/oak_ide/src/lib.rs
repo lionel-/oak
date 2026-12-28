@@ -59,6 +59,7 @@ pub use namespace_completions::NamespaceCompletions;
 pub use namespace_completions::NamespaceItem;
 use oak_db::File;
 pub use oak_index::signature::Signature;
+use oak_semantic::NameSite;
 #[cfg(feature = "testing")]
 pub use rename::parameter_rename_calls;
 pub use rename::prepare_rename;
@@ -79,6 +80,12 @@ pub use workspace_symbols::WorkspaceSymbolOptions;
 pub struct FileRange {
     pub file: File,
     pub range: TextRange,
+}
+
+impl From<NameSite> for FileRange {
+    fn from(NameSite { file, range }: NameSite) -> Self {
+        Self { file, range }
+    }
 }
 
 /// One edit produced by [`rename`]: a span to replace and the text to write.

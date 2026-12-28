@@ -18,6 +18,7 @@ mod help_topic_range;
 mod helper_expansion;
 mod lazy_sourcing_reads;
 mod loader_renames;
+mod name_questions;
 mod namespace_completions;
 mod observed_private_imports;
 mod parameter_callers;

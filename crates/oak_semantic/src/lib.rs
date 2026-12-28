@@ -1,9 +1,11 @@
 //! Typed questions about an R file, answered lazily over the finished semantic
 //! index.
 //!
-//! [`SemanticModel`] gives the inferred types of expressions and call heads.
+//! [`SemanticModel`] gives the inferred types of expressions and call heads,
+//! and the definition targets, references and rename group of a name.
 //! [`Resolver`] finds the bindings a name can refer to, using types to decide
-//! which lookups apply and where they stop.
+//! which lookups apply and where they stop. Its answers serve several
+//! questions, so an editor feature asks the model instead.
 //!
 //! The eager layers (`oak_index`, `oak_db`) never read these types. This
 //! crate consumes semantic information through `oak_db`. Per-scope queries
@@ -15,6 +17,7 @@ mod events;
 mod forwarding;
 mod infer;
 mod length;
+mod name_sites;
 mod place;
 mod place_load;
 mod printer;
@@ -38,6 +41,13 @@ pub use forwarding::Substitution;
 pub use forwarding::Unresolved;
 pub use forwarding::WrapperMatch;
 pub use length::Length;
+pub use name_sites::ConflictReason;
+pub use name_sites::DefinitionTargets;
+pub use name_sites::NameSite;
+pub use name_sites::References;
+pub use name_sites::RenameConflict;
+pub use name_sites::RenameCursor;
+pub use name_sites::RenameGroup;
 pub use printer::print_types;
 #[cfg(feature = "testing")]
 pub use resolver::assert_lookup_paths;

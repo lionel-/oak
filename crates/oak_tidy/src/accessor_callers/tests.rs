@@ -8,41 +8,187 @@ use super::CallerReport;
 use super::BROAD_ACCESSORS;
 use super::INDEX_ACCESSORS;
 
+const PACKAGE_SITES: CallerReport = CallerReport {
+    title: "package navigation in oak_semantic",
+    accessors: &[
+        Accessor::with_method_args("sites", 1),
+        Accessor::with_method_args("resolve", 3),
+    ],
+    skipped_crates: &[],
+};
+
+const RAW_NAVIGATION: CallerReport = CallerReport {
+    title: "raw navigation",
+    accessors: &[
+        Accessor::named("resolve_at"),
+        Accessor::named("resolve_variable_at"),
+        Accessor::named("resolve_uses_of"),
+        Accessor::named("suppliers_at"),
+    ],
+    skipped_crates: &[],
+};
+
+/// The entry points of `name_sites.rs` and the methods that expose them.
+const NAME_QUESTIONS: CallerReport = CallerReport {
+    title: "questions about a name",
+    accessors: &[
+        Accessor::named("definition_targets"),
+        Accessor::named("definition_targets_at"),
+        Accessor::named("references"),
+        Accessor::named("references_at"),
+        Accessor::named("rename_cursor"),
+        Accessor::named("rename_cursor_at"),
+    ],
+    skipped_crates: &[],
+};
+
 /// Inference needs `PackageResolution::value()`. Navigation sites can
 /// have different signatures from the shipped declarations. Only the
-/// request-time resolver may ask oak_db to project a walk to sites. No
-/// module in oak_semantic reads package sites directly.
+/// request-time resolver may ask oak_db to project a walk to sites.
+///
+/// Outside `resolver.rs`, only `name_sites.rs` may call the raw navigation
+/// methods. It also reads package sites directly. Only `SemanticModel` calls
+/// its three entry points.
+///
+/// These reports check direct callers in non-test code in `oak_semantic`.
+/// Before accepting a new caller, check that no inference query can reach it.
 #[test]
 fn inference_does_not_read_package_sites() {
-    const SITES: CallerReport = CallerReport {
-        title: "package navigation in oak_semantic",
-        accessors: &[
-            Accessor::with_method_args("sites", 1),
-            Accessor::with_method_args("resolve", 3),
-        ],
-        skipped_crates: &[],
-    };
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let files = read_sources(&crates, &[crates.join("oak_semantic")]);
     assert_eq!(
-        render_report(&files, &SITES),
-        "== package navigation in oak_semantic =="
+        render_report(&files, &PACKAGE_SITES),
+        "\
+== package navigation in oak_semantic ==
+oak_semantic/src/name_sites.rs: definition_targets -> sites
+oak_semantic/src/name_sites.rs: linked_uses -> resolve
+oak_semantic/src/name_sites.rs: namespace_references -> resolve"
     );
-    const RESOLUTION: CallerReport = CallerReport {
-        title: "navigation in inference",
-        accessors: &[
-            Accessor::named("resolve_at"),
-            Accessor::named("resolve_variable_at"),
-            Accessor::named("resolve_uses_of"),
-            Accessor::named("suppliers_at"),
-        ],
-        skipped_crates: &[],
-    };
-    let mut inference = files;
-    inference.retain(|(path, _)| path != "oak_semantic/src/resolver.rs");
     assert_eq!(
-        render_report(&inference, &RESOLUTION),
-        "== navigation in inference =="
+        render_report(&files, &NAME_QUESTIONS),
+        "\
+== questions about a name ==
+oak_semantic/src/semantic_model.rs: SemanticModel::definition_targets_at -> definition_targets
+oak_semantic/src/semantic_model.rs: SemanticModel::references_at -> references
+oak_semantic/src/semantic_model.rs: SemanticModel::rename_cursor_at -> rename_cursor"
+    );
+    assert_eq!(
+        render_report(&outside_resolver(files), &RAW_NAVIGATION),
+        "\
+== raw navigation ==
+oak_semantic/src/name_sites.rs: definition_targets -> resolve_at
+oak_semantic/src/name_sites.rs: linked_uses -> resolve_uses_of
+oak_semantic/src/name_sites.rs: reaching_uses -> resolve_uses_of
+oak_semantic/src/name_sites.rs: references -> resolve_at
+oak_semantic/src/name_sites.rs: rename_cursor -> resolve_variable_at"
+    );
+}
+
+/// The resolver defines the raw navigation methods and calls some of them.
+fn outside_resolver(mut files: Vec<(String, String)>) -> Vec<(String, String)> {
+    files.retain(|(path, _)| path != "oak_semantic/src/resolver.rs");
+    files
+}
+
+/// Editor features ask `SemanticModel` for definition targets, references
+/// or a rename cursor. At a bare argument, navigation can select the function
+/// lookup alone while references and rename need both lookups.
+/// Help and signatures use `Resolver::resolve_name()` because they start
+/// from an exact expression. Tests may compare the raw answers.
+#[test]
+fn ide_features_do_not_read_raw_navigation() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let files = read_sources(&crates, &[crates.join("oak_ide")]);
+    assert_eq!(
+        render_report(&files, &RAW_NAVIGATION),
+        "== raw navigation =="
+    );
+}
+
+#[test]
+fn lists_package_sites_read_by_any_oak_semantic_module() {
+    let source = "\
+fn infer(db: &dyn Db, package: Package, name: Name) {
+    let sites = resolution.sites(db);
+    let definitions = package.resolve(db, name, NamespaceVisibility::Internal);
+    let answer = resolver.resolve(&lookup);
+}
+";
+    let expected = "\
+== package navigation in oak_semantic ==
+oak_semantic/src/infer.rs: infer -> resolve
+oak_semantic/src/infer.rs: infer -> sites
+oak_semantic/src/name_sites.rs: infer -> resolve
+oak_semantic/src/name_sites.rs: infer -> sites
+oak_semantic/src/new_module.rs: infer -> resolve
+oak_semantic/src/new_module.rs: infer -> sites";
+    let files = [
+        ("oak_semantic/src/infer.rs", source),
+        ("oak_semantic/src/name_sites.rs", source),
+        ("oak_semantic/src/new_module.rs", source),
+    ];
+    assert_eq!(report_of(&files, &PACKAGE_SITES), expected);
+}
+
+#[test]
+fn lists_questions_about_a_name_asked_by_inference() {
+    let source = "\
+fn infer(db: &dyn Db, file: File, offset: TextSize) {
+    let references = name_sites::references(db, file, offset);
+    let targets = SemanticModel::new(db, file).definition_targets_at(offset);
+}
+";
+    let expected = "\
+== questions about a name ==
+oak_semantic/src/infer.rs: infer -> definition_targets_at
+oak_semantic/src/infer.rs: infer -> references";
+    assert_eq!(
+        report_of(&[("oak_semantic/src/infer.rs", source)], &NAME_QUESTIONS),
+        expected
+    );
+}
+
+#[test]
+fn lists_raw_navigation_in_any_module_but_the_resolver() {
+    let source = "\
+fn feature(db: &dyn Db, file: File, offset: TextSize) {
+    let resolver = Resolver::new(db);
+    let cursor = resolver.resolve_at(file, offset);
+    let variable = resolver.resolve_variable_at(file, offset);
+    let uses = files.iter().flat_map(|&file| resolver.resolve_uses_of(file, name, None));
+    let suppliers = Resolver::suppliers_at(&resolver, file, offset);
+    let name = resolver.resolve_name(file, range);
+}
+";
+    let files = [
+        "oak_ide/src/goto_definition.rs",
+        "oak_ide/src/new_feature.rs",
+        "oak_semantic/src/name_sites.rs",
+        "oak_semantic/src/new_module.rs",
+        "oak_semantic/src/resolver.rs",
+    ]
+    .map(|path| (path.to_string(), source.to_string()));
+    let expected = "\
+== raw navigation ==
+oak_ide/src/goto_definition.rs: feature -> resolve_at
+oak_ide/src/goto_definition.rs: feature -> resolve_uses_of
+oak_ide/src/goto_definition.rs: feature -> resolve_variable_at
+oak_ide/src/goto_definition.rs: feature -> suppliers_at
+oak_ide/src/new_feature.rs: feature -> resolve_at
+oak_ide/src/new_feature.rs: feature -> resolve_uses_of
+oak_ide/src/new_feature.rs: feature -> resolve_variable_at
+oak_ide/src/new_feature.rs: feature -> suppliers_at
+oak_semantic/src/name_sites.rs: feature -> resolve_at
+oak_semantic/src/name_sites.rs: feature -> resolve_uses_of
+oak_semantic/src/name_sites.rs: feature -> resolve_variable_at
+oak_semantic/src/name_sites.rs: feature -> suppliers_at
+oak_semantic/src/new_module.rs: feature -> resolve_at
+oak_semantic/src/new_module.rs: feature -> resolve_uses_of
+oak_semantic/src/new_module.rs: feature -> resolve_variable_at
+oak_semantic/src/new_module.rs: feature -> suppliers_at";
+    assert_eq!(
+        render_report(&outside_resolver(files.to_vec()), &RAW_NAVIGATION),
+        expected
     );
 }
 

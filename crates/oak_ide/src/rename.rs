@@ -3,7 +3,6 @@ use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_core::identifier::RName;
 use oak_db::connected_deferred_reload;
-use oak_db::navigation_targets;
 use oak_db::workspace_analysis_limit;
 use oak_db::AnalysisLimitReason;
 use oak_db::Db;
@@ -12,16 +11,14 @@ use oak_db::File;
 use oak_db::Name;
 use oak_db::NameSpelling;
 use oak_db::NoSite;
-use oak_db::Resolution;
 use oak_db::RootKind;
-use oak_index::semantic_index::DefinitionKind;
-use oak_semantic::ResolvedCursor;
-use oak_semantic::Resolver;
+use oak_semantic::ConflictReason;
+use oak_semantic::RenameConflict;
+use oak_semantic::RenameCursor;
+use oak_semantic::RenameGroup;
+use oak_semantic::SemanticModel;
 
-use crate::find_references::is_library_file;
-use crate::find_references::rename_sites;
 use crate::find_references::sort_file_ranges;
-use crate::find_references::RenameSites;
 use crate::parameter_callers::ParameterRename;
 use crate::FileRange;
 use crate::RenameEdit;
@@ -43,7 +40,7 @@ pub fn prepare_rename(
     offset: TextSize,
 ) -> anyhow::Result<Option<(TextRange, String)>> {
     Ok(renamable_at(db, file, offset)?
-        .map(|variable| (variable.range, variable.name.text(db).to_string())))
+        .map(|cursor| (cursor.range(), cursor.name().text(db).to_string())))
 }
 
 /// Rename the symbol at `offset` to `new_name`, returning one edit per site
@@ -161,24 +158,28 @@ pub fn rename(
     offset: TextSize,
     new_name: &str,
 ) -> anyhow::Result<Vec<RenameEdit>> {
-    let Some(variable) = renamable_at(db, file, offset)? else {
+    let Some(cursor) = renamable_at(db, file, offset)? else {
         return Err(anyhow!("Can't rename identifier at cursor."));
     };
-
     let new_name = RName::parse(new_name)?;
+    let group = cursor
+        .expand()
+        .map_err(|conflict| conflict_error(db, conflict))?;
+    group_edits(db, file, &group, &new_name)
+}
 
-    let name = variable.name;
-    let RenameSites {
-        mut sites,
-        parameter,
-    } = rename_sites(db, file, variable)?;
-    if sites.is_empty() {
-        return Err(anyhow!(
-            "Can't rename: symbol has no binding in the workspace."
-        ));
-    }
-    if let Some(parameter) = parameter {
-        sites.extend(caller_argument_names(db, parameter, &new_name)?);
+/// The edits for a complete group, starting with those in `file`. Every edit
+/// of a rename comes from here, so none is made from navigation targets or
+/// references, which can leave out a linked site.
+fn group_edits(
+    db: &dyn Db,
+    file: File,
+    group: &RenameGroup,
+    new_name: &RName,
+) -> anyhow::Result<Vec<RenameEdit>> {
+    let mut sites: Vec<FileRange> = group.sites().iter().copied().map(FileRange::from).collect();
+    if let Some(parameter) = group.parameter() {
+        sites.extend(caller_argument_names(db, parameter, new_name)?);
     }
     sort_file_ranges(&mut sites, db, file);
 
@@ -208,11 +209,11 @@ pub fn rename(
     sites
         .into_iter()
         .map(|site| {
-            let delimiter = editable_delimiter(db, name, site.file, site.range)?;
+            let delimiter = editable_delimiter(db, group.name(), site.file, site.range)?;
             Ok(RenameEdit {
                 file: site.file,
                 range: site.range,
-                new_text: render(delimiter, &new_name),
+                new_text: render(delimiter, new_name),
             })
         })
         .collect()
@@ -258,10 +259,15 @@ pub fn parameter_rename_calls(
     filter: bool,
 ) -> anyhow::Result<Vec<Result<FileRange, String>>> {
     let new_name = RName::parse(new_name)?;
-    let Some(variable) = renamable_at(db, file, offset)? else {
+    let Some(cursor) = renamable_at(db, file, offset)? else {
         return Ok(Vec::new());
     };
-    let Some(parameter) = rename_sites(db, file, variable)?.parameter else {
+    let group = match cursor.expand() {
+        Ok(group) => group,
+        Err(conflict) if conflict.reason == ConflictReason::NoBinding => return Ok(Vec::new()),
+        Err(conflict) => return Err(conflict_error(db, conflict)),
+    };
+    let Some(parameter) = group.parameter() else {
         return Ok(Vec::new());
     };
     let Some(renaming) = ParameterRename::new(db, parameter, &new_name)? else {
@@ -316,52 +322,33 @@ fn editable_delimiter(
     }
 }
 
-/// The checked cursor and the bindings behind any replacement writes.
-pub(crate) struct Renamable<'db> {
-    pub(crate) name: Name<'db>,
-    pub(crate) range: TextRange,
-    pub(crate) cursor: ResolvedCursor<'db>,
-    pub(crate) definitions: Vec<Definition<'db>>,
-}
-
+/// Checks the cursor's bindings and the analysis limits and reloads that
+/// can block the rename before the search for linked uses.
 fn renamable_at<'db>(
     db: &'db dyn Db,
     file: File,
     offset: TextSize,
-) -> anyhow::Result<Option<Renamable<'db>>> {
-    let Some(variable) = Resolver::new(db).resolve_variable_at(file, offset) else {
+) -> anyhow::Result<Option<RenameCursor<'db>>> {
+    let Some(cursor) = SemanticModel::new(db, file)
+        .rename_cursor_at(offset)
+        .map_err(|conflict| conflict_error(db, conflict))?
+    else {
         return Ok(None);
     };
-    // Every lookup that applies at the cursor takes part, as in the
-    // argument of `t <- 5; lapply(xs, t)`, which reads `t <- 5` and looks
-    // up base `t()`.
-    let resolution = variable.cursor.linked();
-    ensure_editable_use(db, variable.name, resolution)?;
-    let trace = navigation_targets(db, resolution.definitions.iter().copied());
-    ensure_editable_definitions(db, &trace.origins)?;
-    ensure_editable_definitions(db, &trace.replacements)?;
 
     // Refuse at prepare time when a definition reaching the cursor can't be
     // rewritten, so the client doesn't ask for a new name in vain. `rename()`
     // still checks every site, including definitions this lookup doesn't
     // reach.
-    for def in &trace.origins {
+    for def in cursor.definitions() {
         let Some(name_range) = def.name_range(db) else {
             continue;
         };
-        editable_delimiter(db, variable.name, def.file(db), name_range)?;
+        editable_delimiter(db, cursor.name(), def.file(db), name_range)?;
     }
     check_analysis_limit(db)?;
     check_deferred_reload(db, file)?;
-
-    let mut definitions = trace.replacements;
-    definitions.extend(trace.origins);
-    Ok(Some(Renamable {
-        name: variable.name,
-        range: variable.range,
-        cursor: variable.cursor,
-        definitions,
-    }))
+    Ok(Some(cursor))
 }
 
 /// A missed import can hide the link between a binding in one file and
@@ -401,63 +388,39 @@ fn check_deferred_reload(db: &dyn Db, file: File) -> anyhow::Result<()> {
     ))
 }
 
-/// Check only the cursor or a use that has joined the rename closure.
-pub(crate) fn ensure_editable_use(
-    db: &dyn Db,
-    name: Name,
-    resolution: &Resolution,
-) -> anyhow::Result<()> {
-    let name = name.text(db);
-    if let Some(reason) = resolution.without_site {
-        let package = match reason {
-            NoSite::MissingBase => "base",
-            NoSite::Missing(name) => name.text(db).as_str(),
-            NoSite::Export(package) |
-            NoSite::Required(package) |
-            NoSite::NamespaceFallback(package) |
-            NoSite::LazyData(package) => package.name(db).as_str(),
-        };
-        return Err(anyhow!(
-            "Can't rename: `{name}` may also be `{package}::{name}`, which can't be edited."
-        ));
+fn conflict_error(db: &dyn Db, conflict: RenameConflict) -> anyhow::Error {
+    let name = conflict.name.text(db);
+    match conflict.reason {
+        ConflictReason::SupplierWithoutSite(reason) => {
+            let package = match reason {
+                NoSite::MissingBase => "base",
+                NoSite::Missing(name) => name.text(db).as_str(),
+                NoSite::Export(package) |
+                NoSite::Required(package) |
+                NoSite::NamespaceFallback(package) |
+                NoSite::LazyData(package) => package.name(db).as_str(),
+            };
+            anyhow!(
+                "Can't rename: `{name}` may also be `{package}::{name}`, which can't be edited."
+            )
+        },
+        ConflictReason::FunctionWithoutSite => anyhow!("Can't rename: `{name}` is also looked up as a function with no definition Oak can edit, so a new name could select a different function."),
+        ConflictReason::SkippedWrite(write) => {
+            let location = write_location(db, write);
+            anyhow!("Can't rename: `{name}` is reassigned to a non-function at {location}, so renaming would change which function `{name}()` calls.")
+        },
+        ConflictReason::InstalledDefinition(_) => {
+            anyhow!("Can't rename: symbol is defined in an installed package.")
+        },
+        ConflictReason::ParameterInAnotherScope { parameter, other } => {
+            let location = write_location(db, parameter);
+            let other_location = write_location(db, other);
+            anyhow!("Can't rename: the parameter `{name}` at {location} is linked to a definition of `{name}` in another scope at {other_location}, and Oak doesn't rename them together.")
+        },
+        ConflictReason::NoBinding => {
+            anyhow!("Can't rename: symbol has no binding in the workspace.")
+        },
     }
-    if resolution.function_without_site {
-        return Err(anyhow!("Can't rename: `{name}` is also looked up as a function with no definition Oak can edit, so a new name could select a different function."));
-    }
-    if let Some(write) = resolution.masking_write {
-        let location = write_location(db, write);
-        return Err(anyhow!("Can't rename: `{name}` is reassigned to a non-function at {location}, so renaming would change which function `{name}()` calls."));
-    }
-    Ok(())
-}
-
-/// Check all linked definitions together. A use can link two scopes and
-/// a different use can link one of those bindings to a parameter. Neither
-/// use alone would reveal that the rename crosses the parameter's scope.
-///
-/// Returns the linked parameter, if there is one.
-pub(crate) fn ensure_parameters_stay_local<'db>(
-    db: &'db dyn Db,
-    name: Name<'db>,
-    defs: &[Definition<'db>],
-) -> anyhow::Result<Option<Definition<'db>>> {
-    let Some(&parameter) = defs
-        .iter()
-        .find(|def| matches!(def.kind(db), DefinitionKind::Parameter(_)))
-    else {
-        return Ok(None);
-    };
-    let owner = (parameter.file(db), parameter.scope(db));
-    let Some(&other) = defs
-        .iter()
-        .find(|def| (def.file(db), def.scope(db)) != owner)
-    else {
-        return Ok(Some(parameter));
-    };
-    let name = name.text(db);
-    let location = write_location(db, parameter);
-    let other_location = write_location(db, other);
-    Err(anyhow!("Can't rename: the parameter `{name}` at {location} is linked to a definition of `{name}` in another scope at {other_location}, and Oak doesn't rename them together."))
 }
 
 pub(crate) fn write_location(db: &dyn Db, write: Definition) -> String {
@@ -487,15 +450,4 @@ pub(crate) fn site_location(db: &dyn Db, file: File, range: Option<TextRange>) -
     let column = file.source_text(db)[start..end].encode_utf16().count() + 1;
     let line = position.line + 1;
     format!("{path}:{line}:{column}")
-}
-
-/// Errors when one of `defs` lies in an installed package, whose sources a
-/// rename can't edit.
-pub(crate) fn ensure_editable_definitions(db: &dyn Db, defs: &[Definition]) -> anyhow::Result<()> {
-    if defs.iter().any(|&def| is_library_file(db, def.file(db))) {
-        return Err(anyhow!(
-            "Can't rename: symbol is defined in an installed package."
-        ));
-    }
-    Ok(())
 }

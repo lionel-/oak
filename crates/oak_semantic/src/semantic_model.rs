@@ -12,10 +12,19 @@ use crate::infer::indexed_head_type;
 use crate::infer::infer_scope_types;
 use crate::infer::qualified_type;
 use crate::infer::ExpressionKey;
+use crate::name_sites;
+use crate::DefinitionTargets;
+use crate::References;
+use crate::RenameConflict;
+use crate::RenameCursor;
 use crate::Type;
 
-/// Expression types for IDE features, queried by source offset. Inference
-/// regions and query selection are hidden from callers.
+/// Expression types and the sites related to a name, for IDE features, queried
+/// by source offset. Inference regions, query selection and the choice of
+/// lookups at a name are hidden from callers.
+///
+/// The three questions about a name snap `offset` to the name it touches, so a
+/// cursor at the end of a name still asks about it.
 pub struct SemanticModel<'db> {
     db: &'db dyn Db,
     file: File,
@@ -83,5 +92,40 @@ impl<'db> SemanticModel<'db> {
                 infer_scope_types(self.db, scope).expression_type(&ExpressionKey::new(&function))
             })
             .unwrap_or(Type::Unknown)
+    }
+
+    /// The bindings to show for the name at `offset`. Empty when `offset`
+    /// isn't on a name, is on a member such as `a` in `x$a`, or lookup reaches
+    /// no definition site.
+    pub fn definition_targets_at(&self, offset: TextSize) -> DefinitionTargets<'db> {
+        name_sites::definition_targets(self.db, self.file, offset)
+    }
+
+    /// The definitions of the name at `offset` and the bare uses that share
+    /// one of them. After `if (c) x <- 1 else x <- 2; x`, the references to
+    /// the first `x` don't include the second. Qualified uses match by name
+    /// and defining package. For members and qualified names without a
+    /// definition site, see [`References::SameSpelling`].
+    ///
+    /// `None` when `offset` isn't on a name.
+    ///
+    /// Searches the workspace, its dependencies and the package of this file.
+    /// If all the definitions are outside file scope, searches only this file.
+    /// Skips bare uses in installed packages other than this file's.
+    pub fn references_at(&self, offset: TextSize) -> Option<References<'db>> {
+        name_sites::references(self.db, self.file, offset)
+    }
+
+    /// The variable at `offset`, as the start of a rename. `None` when `offset`
+    /// isn't on a variable. An error when the variable's own bindings conflict
+    /// with a rename.
+    ///
+    /// Checks the bindings at the cursor, tracing replacement writes to
+    /// their origins. [`RenameCursor::expand()`] searches for linked uses.
+    pub fn rename_cursor_at(
+        &self,
+        offset: TextSize,
+    ) -> Result<Option<RenameCursor<'db>>, RenameConflict<'db>> {
+        name_sites::rename_cursor(self.db, self.file, offset)
     }
 }
