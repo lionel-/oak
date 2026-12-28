@@ -26,8 +26,8 @@ home.workspace = true
 log.workspace = true
 oak_core.workspace = true
 oak_db.workspace = true
+oak_index.workspace = true
 oak_semantic.workspace = true
-oak_types.workspace = true
 serde.workspace = true
 url.workspace = true
 
@@ -36,9 +36,9 @@ aether_parser.workspace = true
 aether_path.workspace = true
 oak_db = { workspace = true, features = ["testing"] }
 oak_ide = { workspace = true, features = ["testing"] }
+oak_index = { workspace = true, features = ["testing"] }
 oak_package_metadata = { workspace = true, features = ["testing"] }
 oak_scan.workspace = true
-oak_semantic = { workspace = true, features = ["testing"] }
 oak_source.workspace = true
 salsa.workspace = true
 stdext.workspace = true

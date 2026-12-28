@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use oak_semantic::fuzz::Program;
+use oak_index::fuzz::Program;
 
 use crate::classify_in_package;
 use crate::PackagePlacement;

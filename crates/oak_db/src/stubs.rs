@@ -2,9 +2,9 @@ use std::collections::BTreeSet;
 
 use aether_path::FilePath;
 use aether_path::VirtualUri;
-use oak_semantic::effects::DeclarationTable;
-use oak_semantic::stubs::parse_stub;
-use oak_semantic::stubs::ParsedStub;
+use oak_index::effects::DeclarationTable;
+use oak_index::stubs::parse_stub;
+use oak_index::stubs::ParsedStub;
 use url::Url;
 
 use crate::Db;
@@ -15,7 +15,7 @@ use crate::SourceDb;
 /// Oak's bundled stubs as files, one per package with a stub, keyed by
 /// package name.
 ///
-/// Each file's text is the stub text `oak_semantic::stubs::text()` embeds,
+/// Each file's text is the stub text `oak_index::stubs::text()` embeds,
 /// set as the file's source text override, at a synthetic `oak-stub:` path.
 /// The files belong to no root, so path lookup and workspace aggregates don't
 /// see them, and to no [`crate::Package`]: a stub is found by package name
@@ -42,8 +42,8 @@ pub struct StubFiles {
 impl StubFiles {
     pub fn bundled(db: &dyn Db) -> Self {
         let mut files = Vec::new();
-        for package in oak_semantic::stubs::packages() {
-            let Some(text) = oak_semantic::stubs::text(package) else {
+        for package in oak_index::stubs::packages() {
+            let Some(text) = oak_index::stubs::text(package) else {
                 continue;
             };
             let url = match Url::parse(&format!("oak-stub:///{package}.ty.R")) {
@@ -83,7 +83,7 @@ pub fn stub_declarations(db: &dyn SourceDb, file: File) -> ParsedStub {
 
 /// The declarations of every stub by function name, which the builder's
 /// resolver hands to the scan (see
-/// [`ImportsResolver::declarations()`](oak_semantic::ImportsResolver::declarations))
+/// [`ImportsResolver::declarations()`](oak_index::ImportsResolver::declarations))
 /// and which consumers outside the scan ask for a resolved callee's
 /// declaration.
 ///

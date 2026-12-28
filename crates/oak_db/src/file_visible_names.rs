@@ -1,8 +1,8 @@
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
-use oak_semantic::semantic_index::DefinitionKind;
-use oak_semantic::semantic_index::SemanticIndex;
-use oak_semantic::ScopeId;
+use oak_index::semantic_index::DefinitionKind;
+use oak_index::semantic_index::SemanticIndex;
+use oak_index::ScopeId;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 

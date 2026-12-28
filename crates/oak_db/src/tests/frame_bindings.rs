@@ -9,14 +9,14 @@
 //! whether it also binds `p` privately, so the scan trusts neither value.
 
 use biome_rowan::TextSize;
+use oak_index::semantic_index::AmbiguityReason;
+use oak_index::semantic_index::CalleeKind;
+use oak_index::semantic_index::SemanticCallKind;
+use oak_index::semantic_index::SemanticDiagnostic;
+use oak_index::value::Value;
+use oak_index::ExportFact;
+use oak_index::WriteKinds;
 use oak_package_metadata::namespace::Namespace;
-use oak_semantic::semantic_index::AmbiguityReason;
-use oak_semantic::semantic_index::CalleeKind;
-use oak_semantic::semantic_index::SemanticCallKind;
-use oak_semantic::semantic_index::SemanticDiagnostic;
-use oak_semantic::value::Value;
-use oak_semantic::ExportFact;
-use oak_semantic::WriteKinds;
 use salsa::Setter;
 
 use crate::test_path::file_path;

@@ -29,7 +29,7 @@ pub const ACCESSOR_CALLERS_CHECKLIST: &str = "\
 Updating this snapshot means code outside `oak_db` gained or lost a call to a broad accessor such as `File::syntax_tree()`. For each new caller, check whether a narrow `oak_db` query answers its question instead. If none does, ask the human before accepting the snapshot.";
 
 pub const INDEX_CALLERS_CHECKLIST: &str = "\
-Updating this snapshot means code outside `oak_db` gained or lost a call to a per-scope or per-file view of the semantic index such as `Scope::use_def_map()`. These views serve the type layer in `oak_types`. For each new caller in another crate, check whether a narrow `oak_db` query answers its question instead. If none does, ask the human before accepting the snapshot.";
+Updating this snapshot means code outside `oak_db` gained or lost a call to a per-scope or per-file view of the semantic index such as `Scope::use_def_map()`. These views serve the type layer in `oak_semantic`. For each new caller in another crate, check whether a narrow `oak_db` query answers its question instead. If none does, ask the human before accepting the snapshot.";
 
 pub const EXPORTS_CALLERS_CHECKLIST: &str = "\
 Updating this snapshot means non-test code gained or lost a call to `exports()`, which answers for the end of a file. For each new caller, check that its question is about the end of the file and not about a point in it.";
@@ -90,7 +90,7 @@ const BROAD_ACCESSORS: CallerReport = CallerReport {
     skipped_crates: &["oak_db"],
 };
 
-// Exclude `oak_semantic` because its same-named methods, such as
+// Exclude `oak_index` because its same-named methods, such as
 // `SemanticIndex::use_def_map()`, cannot be calls into `oak_db`.
 const INDEX_ACCESSORS: CallerReport = CallerReport {
     title: "semantic index callers",
@@ -109,12 +109,12 @@ const INDEX_ACCESSORS: CallerReport = CallerReport {
         Accessor::named("use_lookup"),
         Accessor::named("use_sites"),
     ],
-    skipped_crates: &["oak_db", "oak_semantic"],
+    skipped_crates: &["oak_db", "oak_index"],
 };
 
 // The file query, its resolver wrapper and the semantic index method share
 // this name. All three answer for the end of a file, so callers inside
-// `oak_db` and `oak_semantic` are listed too.
+// `oak_db` and `oak_index` are listed too.
 const EXPORTS: CallerReport = CallerReport {
     title: "end-of-file exports callers",
     accessors: &[Accessor::named("exports")],

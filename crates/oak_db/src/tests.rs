@@ -51,7 +51,7 @@ pub(crate) use crate::testing as test_db;
 mod tidy;
 mod workspace;
 
-use oak_semantic::semantic_index::SemanticDiagnostic;
+use oak_index::semantic_index::SemanticDiagnostic;
 
 use crate::AnalysisLimitFinding;
 use crate::DiagnosticFinding;

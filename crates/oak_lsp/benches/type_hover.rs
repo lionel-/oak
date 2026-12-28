@@ -196,7 +196,7 @@ fn package_db(library: &Path) -> OakDatabase {
     db
 }
 
-/// The cases come from `oak_types/tests/integration`. Hover the value of
+/// The cases come from `oak_semantic/tests/integration`. Hover the value of
 /// each replacement assignment, not its root, which becomes `Unknown`.
 fn mixed_scripts(dir: &Path) -> [Script; 2] {
     const BLOCKS: usize = 100;

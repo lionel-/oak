@@ -1,6 +1,6 @@
 //! Mutates files and packages, repairing identifiers after removals.
 
-use oak_semantic::fuzz::Program;
+use oak_index::fuzz::Program;
 
 use super::pick;
 use crate::fuzz::budgets::MAX_EXPORTS;

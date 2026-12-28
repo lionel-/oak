@@ -13,12 +13,12 @@ use oak_ide::signature_label;
 use oak_ide::static_hover;
 use oak_ide::static_signature_help;
 use oak_ide::BindingOwner;
+use oak_index::semantic_index::UseKind;
 use oak_package_metadata::namespace::Namespace;
-use oak_semantic::semantic_index::UseKind;
-use oak_types::ResolvedName;
-use oak_types::Resolver;
-use oak_types::SemanticModel;
-use oak_types::Type;
+use oak_semantic::ResolvedName;
+use oak_semantic::Resolver;
+use oak_semantic::SemanticModel;
+use oak_semantic::Type;
 use salsa::Setter;
 use tempfile::TempDir;
 

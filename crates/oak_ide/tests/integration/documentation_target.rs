@@ -27,9 +27,9 @@ use oak_ide::VisibleNameDocumentation;
 use oak_package_metadata::namespace::Namespace;
 use oak_package_metadata::tests::temp_palmerpenguin;
 use oak_scan::DbScan;
-use oak_types::Resolver;
-use oak_types::SemanticModel;
-use oak_types::Type;
+use oak_semantic::Resolver;
+use oak_semantic::SemanticModel;
+use oak_semantic::Type;
 use salsa::Setter;
 
 use crate::support::default_package;

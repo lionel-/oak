@@ -68,7 +68,7 @@ mod counting {
         ReexportHop,
         DefiningRoute,
         LoadContext,
-        /// Counted only from `oak_types`, through [`count_lookup_work()`].
+        /// Counted only from `oak_semantic`, through [`count_lookup_work()`].
         #[cfg(feature = "testing")]
         EndOfFileRead,
     }
@@ -85,7 +85,7 @@ mod counting {
     /// - The report consults one `reexport_chains` for each step of its walk
     ///   on a layer bound to an installed or workspace package, and its route
     ///   for a step with definitions makes one `defining_routes`.
-    /// - The value reader of `oak_types` makes one `end_of_file_reads` for
+    /// - The value reader of `oak_semantic` makes one `end_of_file_reads` for
     ///   each step it reads at the end of a file: a loader sibling, or a file
     ///   layer read lazily or on the file's own path.
     /// - Each `reexport_chains` adds its `reexport_hops`.
@@ -151,7 +151,7 @@ mod counting {
         /// environments, from any caller. Tracked queries that call it, such
         /// as `File::cross_file_layers()`, add to it only when they execute.
         pub load_contexts: usize,
-        /// Reads of the tracked `end_of_file_place()` in `oak_types`, the
+        /// Reads of the tracked `end_of_file_place()` in `oak_semantic`, the
         /// value of a file's binding after its top level has run, counted
         /// whether or not Salsa answers from memo.
         pub end_of_file_reads: usize,

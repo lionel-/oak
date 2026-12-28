@@ -6,9 +6,9 @@ use oak_db::FunctionId;
 use oak_db::Package;
 use oak_db::SupplierEvidence;
 use oak_db::TypedSupplierReport;
-use oak_types::ResolvedName;
-use oak_types::Resolver;
-use oak_types::Type;
+use oak_semantic::ResolvedName;
+use oak_semantic::Resolver;
+use oak_semantic::Type;
 
 use crate::documentation_target::site_packages;
 use crate::DocumentingPackage;

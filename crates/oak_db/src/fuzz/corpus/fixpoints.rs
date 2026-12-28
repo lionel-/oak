@@ -1,14 +1,14 @@
-//! Named scenarios whose type answers reach a fixpoint cycle in `oak_types`
+//! Named scenarios whose type answers reach a fixpoint cycle in `oak_semantic`
 //! without a source cycle, so no `oak_db` cycle handler fires.
 //!
 //! Salsa reports a cycle under the query entered first, which depends on the
-//! order the `oak_types` driver reads its answers in. The first edits of each
+//! order the `oak_semantic` driver reads its answers in. The first edits of each
 //! scenario keep the cycle and change a constant, so consecutive checkpoints
 //! converge it again from another entry. The last two break and restore it.
 
-use oak_semantic::fuzz::Expr;
-use oak_semantic::fuzz::LoopForm;
-use oak_semantic::fuzz::Stmt;
+use oak_index::fuzz::Expr;
+use oak_index::fuzz::LoopForm;
+use oak_index::fuzz::Stmt;
 
 use super::program;
 use super::replace;

@@ -12,7 +12,7 @@ use std::fmt::Write;
 use std::iter::once;
 
 use anyhow::Context;
-use oak_semantic::fuzz::Program;
+use oak_index::fuzz::Program;
 
 use crate::file_imports::CollationView;
 use crate::fuzz::budgets::MAX_STATEMENTS;
@@ -74,7 +74,7 @@ pub(crate) enum Query {
     /// sees the file's end-of-file bindings. The use must already be in the
     /// file's text: without one, the query runs nothing and answers nothing.
     ///
-    /// [`LazyUse`]: oak_semantic::fuzz::LazyUse
+    /// [`LazyUse`]: oak_index::fuzz::LazyUse
     LazyLookup(FileId, String),
     /// The untyped supplier report for the unknown-name diagnostic.
     SuppliersAt(FileId, Site),

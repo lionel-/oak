@@ -3,22 +3,22 @@ use std::ops::Range;
 
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
+use oak_index::semantic_index::AmbiguityReason;
+use oak_index::semantic_index::AttachRegion;
+use oak_index::semantic_index::CalleeKind;
+use oak_index::semantic_index::CalleeUsage;
+use oak_index::semantic_index::DefinitionKind;
+use oak_index::semantic_index::EvalEnv;
+use oak_index::semantic_index::EvalTiming;
+use oak_index::semantic_index::OccurrenceUses;
+use oak_index::semantic_index::ScopeId;
+use oak_index::semantic_index::ScopeKind;
+use oak_index::semantic_index::SemanticCallKind;
+use oak_index::semantic_index::SemanticDiagnostic;
+use oak_index::semantic_index::SemanticIndex;
+use oak_index::semantic_index::UseKind;
 use oak_package_metadata::namespace::Import;
 use oak_package_metadata::namespace::Namespace;
-use oak_semantic::semantic_index::AmbiguityReason;
-use oak_semantic::semantic_index::AttachRegion;
-use oak_semantic::semantic_index::CalleeKind;
-use oak_semantic::semantic_index::CalleeUsage;
-use oak_semantic::semantic_index::DefinitionKind;
-use oak_semantic::semantic_index::EvalEnv;
-use oak_semantic::semantic_index::EvalTiming;
-use oak_semantic::semantic_index::OccurrenceUses;
-use oak_semantic::semantic_index::ScopeId;
-use oak_semantic::semantic_index::ScopeKind;
-use oak_semantic::semantic_index::SemanticCallKind;
-use oak_semantic::semantic_index::SemanticDiagnostic;
-use oak_semantic::semantic_index::SemanticIndex;
-use oak_semantic::semantic_index::UseKind;
 use salsa::Setter;
 use stdext::SortedVec;
 
@@ -781,7 +781,7 @@ fn test_closure_capture_with_source_before_function() {
     // should point at the file scope and the bindings should be
     // non-empty (containing the Import).
     let fn_map = index.use_def_map(fn_scope);
-    let use_id = oak_semantic::UseId::from(0);
+    let use_id = oak_index::UseId::from(0);
     let bindings = fn_map.bindings_at_use(use_id);
     assert!(bindings.may_be_unbound());
 
@@ -1030,7 +1030,7 @@ fn test_closure_capture_with_source_after_function() {
     let index = script.semantic_index(&db);
     let fn_scope = ScopeId::from(1);
 
-    let use_id = oak_semantic::UseId::from(0);
+    let use_id = oak_index::UseId::from(0);
     assert!(index.enclosing_bindings(fn_scope, use_id).is_some());
 }
 

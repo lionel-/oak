@@ -1,10 +1,10 @@
 use biome_rowan::TextSize;
+use oak_index::semantic_index::AttachRegion;
+use oak_index::semantic_index::SemanticCallKind;
+use oak_index::ScopeId;
+use oak_index::UseId;
 use oak_index_vec::Idx;
 use oak_package_metadata::namespace::Namespace;
-use oak_semantic::semantic_index::AttachRegion;
-use oak_semantic::semantic_index::SemanticCallKind;
-use oak_semantic::ScopeId;
-use oak_semantic::UseId;
 use salsa::Setter;
 
 use crate::test_path::file_path;

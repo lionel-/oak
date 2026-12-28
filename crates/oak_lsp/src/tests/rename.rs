@@ -289,7 +289,7 @@ fn test_rename_assign_call_from_definition_site() {
     // yet, from a use or from its definition site. `SalsaImportsResolver` only
     // resolves `base`, so the operators aren't recognized as assign effects at
     // this layer until the resolver walks the search path. Operator recognition
-    // and its name range are covered in `oak_semantic`'s builder tests meanwhile.
+    // and its name range are covered in `oak_index`'s builder tests meanwhile.
 }
 
 #[test]

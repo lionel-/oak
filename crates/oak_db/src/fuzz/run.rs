@@ -16,8 +16,8 @@ use std::ops::Range;
 use std::path::Path;
 
 use biome_rowan::TextRange;
-use oak_semantic::value::Value;
-use oak_semantic::ExportFact;
+use oak_index::value::Value;
+use oak_index::ExportFact;
 use rustc_hash::FxHashMap;
 
 pub(crate) use self::world::World;

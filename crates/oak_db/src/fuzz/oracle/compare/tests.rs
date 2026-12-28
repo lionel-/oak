@@ -5,11 +5,11 @@ use std::ops::Range;
 use std::path::Path;
 
 use biome_rowan::TextRange;
-use oak_semantic::fuzz::Program;
-use oak_semantic::fuzz::Stmt;
-use oak_semantic::value::Double;
-use oak_semantic::value::Value;
-use oak_semantic::ExportFact;
+use oak_index::fuzz::Program;
+use oak_index::fuzz::Stmt;
+use oak_index::value::Double;
+use oak_index::value::Value;
+use oak_index::ExportFact;
 
 use super::*;
 use crate::fuzz::build::binding;

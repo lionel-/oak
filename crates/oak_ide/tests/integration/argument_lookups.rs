@@ -26,8 +26,8 @@ use oak_ide::rename;
 use oak_ide::static_hover;
 use oak_ide::type_hover;
 use oak_ide::BindingOwner;
-use oak_types::ResolvedName;
-use oak_types::Resolver;
+use oak_semantic::ResolvedName;
+use oak_semantic::Resolver;
 
 use self::From::Base;
 use self::From::Mark;

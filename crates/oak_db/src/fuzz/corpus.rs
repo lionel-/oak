@@ -4,7 +4,7 @@
 //! and attachment cases live in `source`, re-export cases in `packages`,
 //! convention-driven project layouts in `layouts`, the cycle-free cases
 //! that call every feature-facing lookup in `lookups`, and the cases whose
-//! type answers reach an `oak_types` fixpoint cycle in `fixpoints`.
+//! type answers reach an `oak_semantic` fixpoint cycle in `fixpoints`.
 
 mod fixpoints;
 mod layouts;
@@ -12,8 +12,8 @@ mod lookups;
 mod packages;
 mod source;
 
-use oak_semantic::fuzz::Program;
-use oak_semantic::fuzz::Stmt;
+use oak_index::fuzz::Program;
+use oak_index::fuzz::Stmt;
 
 use self::fixpoints::loop_definition_reaches_itself;
 use self::fixpoints::shiny_global_reads_reach_each_other;

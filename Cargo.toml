@@ -57,6 +57,7 @@ oak_diagnostics = { path = "crates/oak_diagnostics" }
 oak_help = { path = "crates/oak_help" }
 oak_help_host = { path = "crates/oak_help_host" }
 oak_ide = { path = "crates/oak_ide" }
+oak_index = { path = "crates/oak_index" }
 oak_index_vec = { path = "crates/oak_index_vec" }
 oak_lsp = { path = "crates/oak_lsp" }
 oak_package_metadata = { path = "crates/oak_package_metadata" }
@@ -67,7 +68,6 @@ oak_sidecar = { path = "crates/oak_sidecar" }
 oak_source = { path = "crates/oak_source" }
 oak_srcref = { path = "crates/oak_srcref" }
 oak_tidy = { path = "crates/oak_tidy" }
-oak_types = { path = "crates/oak_types" }
 once_cell = "1.21.4"
 percent-encoding = "2.3.2"
 proc-macro2 = "1.0.106"

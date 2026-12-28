@@ -2,15 +2,15 @@ use aether_path::FilePath;
 use aether_syntax::RSyntaxNode;
 use biome_rowan::TextRange;
 use oak_core::syntax_ext::function_literal;
-use oak_semantic::semantic_index::CalleeKind;
-use oak_semantic::semantic_index::Definition as SemanticDefinition;
-use oak_semantic::semantic_index::DefinitionKind;
-use oak_semantic::semantic_index::SemanticIndex;
-use oak_semantic::value::Value;
-use oak_semantic::DefinitionId;
-use oak_semantic::ExportFact;
-use oak_semantic::ExportWrites;
-use oak_semantic::ScopeId;
+use oak_index::semantic_index::CalleeKind;
+use oak_index::semantic_index::Definition as SemanticDefinition;
+use oak_index::semantic_index::DefinitionKind;
+use oak_index::semantic_index::SemanticIndex;
+use oak_index::value::Value;
+use oak_index::DefinitionId;
+use oak_index::ExportFact;
+use oak_index::ExportWrites;
+use oak_index::ScopeId;
 use rustc_hash::FxHashMap;
 
 use crate::definition::trace_replacements_locally;
@@ -273,7 +273,7 @@ impl File {
     /// chain can re-enter this query, as it can [`Self::exports()`]. The
     /// fallback reports incomplete write targets without clearing known bindings.
     ///
-    /// [`SemanticIndex::export_writes()`]: oak_semantic::semantic_index::SemanticIndex::export_writes
+    /// [`SemanticIndex::export_writes()`]: oak_index::semantic_index::SemanticIndex::export_writes
     #[salsa::tracked(returns(ref), cycle_result = export_writes_cycle_result)]
     pub(crate) fn export_writes(self, db: &dyn Db) -> ExportWrites {
         self.semantic_index(db).export_writes().clone()
@@ -291,7 +291,7 @@ impl File {
     /// incomplete. If that read re-enters the query through a source cycle,
     /// the fallback supplies no constants.
     ///
-    /// [`SemanticIndex::export_values()`]: oak_semantic::semantic_index::SemanticIndex::export_values
+    /// [`SemanticIndex::export_values()`]: oak_index::semantic_index::SemanticIndex::export_values
     #[salsa::tracked(returns(ref), cycle_result = export_values_cycle_result)]
     pub(crate) fn export_values(self, db: &dyn Db) -> FxHashMap<String, ExportFact<Value>> {
         self.semantic_index(db).export_values().clone()

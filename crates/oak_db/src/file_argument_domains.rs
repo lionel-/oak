@@ -3,8 +3,8 @@ use aether_syntax::RCall;
 use biome_rowan::AstNode;
 use oak_core::syntax_ext::AnyRSelectorExt;
 use oak_core::syntax_ext::RIdentifierExt;
-use oak_semantic::effects::CalleeDomains;
-use oak_semantic::signature::match_arguments;
+use oak_index::effects::CalleeDomains;
+use oak_index::signature::match_arguments;
 use rustc_hash::FxHashSet;
 
 use crate::stub_declaration_table;

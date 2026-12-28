@@ -14,9 +14,9 @@ use oak_db::NameSpelling;
 use oak_db::NoSite;
 use oak_db::Resolution;
 use oak_db::RootKind;
-use oak_semantic::semantic_index::DefinitionKind;
-use oak_types::ResolvedCursor;
-use oak_types::Resolver;
+use oak_index::semantic_index::DefinitionKind;
+use oak_semantic::ResolvedCursor;
+use oak_semantic::Resolver;
 
 use crate::find_references::is_library_file;
 use crate::find_references::rename_sites;

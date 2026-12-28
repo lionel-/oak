@@ -14,9 +14,9 @@ use std::collections::BTreeMap;
 use biome_rowan::AstNode;
 use biome_rowan::AstPtr;
 use biome_rowan::TextRange;
-use oak_semantic::semantic_index::DefinitionKind;
-use oak_semantic::value::Value;
-use oak_semantic::ExportFact;
+use oak_index::semantic_index::DefinitionKind;
+use oak_index::value::Value;
+use oak_index::ExportFact;
 
 use crate::fuzz::run::Answer;
 use crate::test_path::path_name;

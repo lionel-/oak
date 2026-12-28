@@ -4,9 +4,9 @@
 //! script's top level or to unrelated functions.
 
 use biome_rowan::TextSize;
+use oak_index::semantic_index::DefinitionKind;
+use oak_index::ScopeId;
 use oak_index_vec::Idx;
-use oak_semantic::semantic_index::DefinitionKind;
-use oak_semantic::ScopeId;
 use salsa::Setter;
 
 use crate::test_path::file_path;

@@ -1,7 +1,7 @@
 use oak_db::Db;
 use oak_db::File;
 use oak_ide::ArgumentValues;
-use oak_semantic::effects::Domain;
+use oak_index::effects::Domain;
 use stdext::result::ResultExt;
 
 use crate::answer::Candidates;

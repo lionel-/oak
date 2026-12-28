@@ -8,7 +8,7 @@
 //! - A `pkg::sym` / `pkg:::sym` namespace access
 //!
 //! `callee_navigation` checks typed lookup against references and rename.
-//! `oak_db` tests the underlying walk and `oak_semantic` the use-def map.
+//! `oak_db` tests the underlying walk and `oak_index` the use-def map.
 //!
 //! The exception is visibility across notebook cells. It is user-visible
 //! behavior that the Positron e2e tests rely on, so the main rules and their
@@ -23,7 +23,7 @@ use oak_db::OakDatabase;
 use oak_ide::goto_definition;
 use oak_ide::NavigationTarget;
 use oak_scan::DbScan;
-use oak_types::SemanticModel;
+use oak_semantic::SemanticModel;
 
 use crate::support::cell_url;
 use crate::support::file_url;

@@ -1,5 +1,5 @@
 use biome_rowan::TextSize;
-use oak_semantic::ScopeId;
+use oak_index::ScopeId;
 
 use crate::test_path::file_path;
 use crate::tests::test_db::TestDb;

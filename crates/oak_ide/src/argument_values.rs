@@ -1,5 +1,5 @@
 //! Completion candidates from a function's registered argument domains
-//! ([`oak_semantic::effects::CalleeDomains`]).
+//! ([`oak_index::effects::CalleeDomains`]).
 
 use std::sync::Arc;
 
@@ -14,11 +14,11 @@ use oak_core::syntax_ext::last_token_before;
 use oak_core::syntax_ext::RCallExt;
 use oak_db::Db;
 use oak_db::File;
-use oak_semantic::effects::CalleeDomains;
-use oak_semantic::effects::Domain;
-use oak_semantic::signature::match_arguments;
-use oak_semantic::signature::Formal;
-use oak_semantic::signature::MatchedArguments;
+use oak_index::effects::CalleeDomains;
+use oak_index::effects::Domain;
+use oak_index::signature::match_arguments;
+use oak_index::signature::Formal;
+use oak_index::signature::MatchedArguments;
 
 use crate::call_site;
 use crate::enclosing_call;
@@ -66,7 +66,7 @@ pub enum ValueSyntax {
 ///   though it could be completed to an argument name.
 /// - Bare names get candidates only for unevaluated domains
 ///   ([`Domain::Package`]'s `quoted` flag) whose
-///   [`disabled_by`](oak_semantic::effects::ArgumentDomain::disabled_by)
+///   [`disabled_by`](oak_index::effects::ArgumentDomain::disabled_by)
 ///   formal is missing or the literal `FALSE`.
 ///
 /// For [`Domain::Package`], the values are the packages the file's

@@ -6,9 +6,9 @@
 //! have neither a source cycle nor a re-export cycle, so their checkpoints and
 //! those of their acyclic descendants are compared.
 
-use oak_semantic::fuzz::Expr;
-use oak_semantic::fuzz::Replacement;
-use oak_semantic::fuzz::Stmt;
+use oak_index::fuzz::Expr;
+use oak_index::fuzz::Replacement;
+use oak_index::fuzz::Stmt;
 
 use super::file_specs;
 use super::package_spec;

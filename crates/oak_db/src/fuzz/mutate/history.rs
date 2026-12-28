@@ -1,6 +1,6 @@
 //! Mutates edit histories and selects replacement queries.
 
-use oak_semantic::fuzz::Program;
+use oak_index::fuzz::Program;
 
 use super::initial_depends_edit;
 use super::pick;

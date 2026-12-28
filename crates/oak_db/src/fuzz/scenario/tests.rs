@@ -1,11 +1,11 @@
 //! Scenario serialization and validation regression tests.
 
 use mutatis::Session;
-use oak_semantic::effects::fuzz::EffectRecipe;
-use oak_semantic::fuzz::Expr;
-use oak_semantic::fuzz::Invocation;
-use oak_semantic::fuzz::Program;
-use oak_semantic::fuzz::Stmt;
+use oak_index::effects::fuzz::EffectRecipe;
+use oak_index::fuzz::Expr;
+use oak_index::fuzz::Invocation;
+use oak_index::fuzz::Program;
+use oak_index::fuzz::Stmt;
 
 use super::Edit;
 use super::Op;

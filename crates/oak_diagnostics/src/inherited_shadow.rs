@@ -4,7 +4,7 @@ use oak_db::Db;
 use oak_db::File;
 use oak_db::InheritedShadow;
 use oak_db::ShadowOrigin;
-use oak_semantic::semantic_index::CalleeUsage;
+use oak_index::semantic_index::CalleeUsage;
 
 use crate::Diagnostic;
 use crate::DiagnosticKind;

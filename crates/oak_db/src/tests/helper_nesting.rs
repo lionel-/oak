@@ -5,10 +5,10 @@
 use std::collections::HashSet;
 
 use biome_rowan::TextSize;
-use oak_semantic::builder::limit_expansion_allowance;
-use oak_semantic::semantic_index::AmbiguityReason;
-use oak_semantic::semantic_index::ResourceLimit;
-use oak_semantic::semantic_index::SemanticDiagnostic;
+use oak_index::builder::limit_expansion_allowance;
+use oak_index::semantic_index::AmbiguityReason;
+use oak_index::semantic_index::ResourceLimit;
+use oak_index::semantic_index::SemanticDiagnostic;
 use salsa::Setter;
 
 use crate::test_path::file_path;

@@ -1,15 +1,15 @@
 //! Regression checks for mutation coverage, invariants, and shrinking.
 
 use mutatis::Session;
-use oak_semantic::effects::fuzz::EffectRecipe;
-use oak_semantic::effects::fuzz::SourceProvider;
-use oak_semantic::effects::TargetAccess;
-use oak_semantic::fuzz::Expr;
-use oak_semantic::fuzz::Invocation;
-use oak_semantic::fuzz::LoopForm;
-use oak_semantic::fuzz::Program;
-use oak_semantic::fuzz::Replacement;
-use oak_semantic::fuzz::Stmt;
+use oak_index::effects::fuzz::EffectRecipe;
+use oak_index::effects::fuzz::SourceProvider;
+use oak_index::effects::TargetAccess;
+use oak_index::fuzz::Expr;
+use oak_index::fuzz::Invocation;
+use oak_index::fuzz::LoopForm;
+use oak_index::fuzz::Program;
+use oak_index::fuzz::Replacement;
+use oak_index::fuzz::Stmt;
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 

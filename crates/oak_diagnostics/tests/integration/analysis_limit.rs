@@ -7,7 +7,7 @@ use oak_db::testing::TestDb;
 use oak_db::File;
 use oak_diagnostics::check_file;
 use oak_diagnostics::CheckSettings;
-use oak_semantic::builder::limit_expansion_allowance;
+use oak_index::builder::limit_expansion_allowance;
 use salsa::Setter;
 
 /// `boot('a.R')` costs two units plus one per export. Two exports use

@@ -13,9 +13,9 @@ use biome_rowan::TextSize;
 use biome_rowan::TokenAtOffset;
 use oak_core::syntax_ext::AnyRSelectorExt;
 use oak_core::syntax_ext::RBinaryExpressionExt;
-use oak_semantic::semantic_index::DefinitionKind;
-use oak_semantic::semantic_index::Occurrence;
-use oak_semantic::semantic_index::ScopedUseId;
+use oak_index::semantic_index::DefinitionKind;
+use oak_index::semantic_index::Occurrence;
+use oak_index::semantic_index::ScopedUseId;
 
 use crate::Db;
 use crate::Definition;

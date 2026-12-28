@@ -4,7 +4,7 @@ use oak_db::Db;
 use oak_db::Definition;
 use oak_db::File;
 use oak_db::Identifier;
-use oak_types::Resolver;
+use oak_semantic::Resolver;
 
 use crate::NavigationTarget;
 

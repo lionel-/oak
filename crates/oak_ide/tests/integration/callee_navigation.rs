@@ -19,9 +19,9 @@ use oak_ide::prepare_rename;
 use oak_ide::rename;
 use oak_ide::static_signature_help;
 use oak_package_metadata::namespace::Namespace;
-use oak_types::Resolver;
-use oak_types::SemanticModel;
-use oak_types::Type;
+use oak_semantic::Resolver;
+use oak_semantic::SemanticModel;
+use oak_semantic::Type;
 use salsa::plumbing::AsId;
 use salsa::Setter;
 

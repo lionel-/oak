@@ -8,7 +8,7 @@
 //! `source()` accepts files, `sourceDir()` accepts directories, and
 //! `tar_source()` accepts either.
 
-use oak_semantic::effects::fuzz::SourceProvider;
+use oak_index::effects::fuzz::SourceProvider;
 
 use crate::fuzz::choose::Choose;
 use crate::fuzz::spec::Owner;

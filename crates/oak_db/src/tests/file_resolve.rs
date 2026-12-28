@@ -302,7 +302,7 @@ fn test_resolve_from_assign_definition_site() {
     // so goto/rename can start from the definition site. The def's range is the
     // name token, not an empty span, which is what `definition_at` hit-tests.
     use biome_rowan::TextSize;
-    use oak_semantic::semantic_index::DefinitionKind;
+    use oak_index::semantic_index::DefinitionKind;
 
     let mut db = TestDb::new();
     let source = "assign(\"x\", 1)\n";
@@ -324,8 +324,8 @@ fn test_name_range_returns_none_for_import_kind() {
     use aether_syntax::RCall;
     use biome_rowan::AstNode;
     use biome_rowan::AstPtr;
-    use oak_semantic::semantic_index::DefinitionKind;
-    use oak_semantic::semantic_index::ScopeId;
+    use oak_index::semantic_index::DefinitionKind;
+    use oak_index::semantic_index::ScopeId;
 
     use crate::Db;
     use crate::Definition;

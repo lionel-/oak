@@ -122,7 +122,7 @@ fn test_changing_contents_reparses() {
 }
 
 #[test]
-fn test_semantic_index_matches_oak_semantic() {
+fn test_semantic_index_matches_oak_index() {
     let db = TestDb::new();
     let source = "x <- 1\nx\n";
     let url = file_path("a.R");
@@ -137,8 +137,8 @@ fn test_semantic_index_matches_oak_semantic() {
     let via_salsa = file.semantic_index(&db);
 
     let parse = aether_parser::parse(source, aether_parser::RParserOptions::default());
-    let resolver = oak_semantic::NoopImportsResolver::new(stub_declaration_table(&db));
-    let direct = oak_semantic::build_index(&parse.tree(), resolver);
+    let resolver = oak_index::NoopImportsResolver::new(stub_declaration_table(&db));
+    let direct = oak_index::build_index(&parse.tree(), resolver);
 
     assert_eq!(via_salsa, &direct);
 }
@@ -148,10 +148,10 @@ fn test_semantic_index_recognizes_bare_base_nse() {
     // Base NSE resolves through the real `SalsaImportsResolver` (base-only
     // `resolve_effects`): a bare `local()` still pushes a nested NSE scope, so
     // `x` lands there rather than at file scope.
-    use oak_semantic::semantic_index::EvalEnv;
-    use oak_semantic::semantic_index::EvalTiming;
-    use oak_semantic::semantic_index::ScopeId;
-    use oak_semantic::semantic_index::ScopeKind;
+    use oak_index::semantic_index::EvalEnv;
+    use oak_index::semantic_index::EvalTiming;
+    use oak_index::semantic_index::ScopeId;
+    use oak_index::semantic_index::ScopeKind;
 
     let mut db = TestDb::new();
     let file = new_file(&mut db, "a.R", "local({\n    x <- 1\n})\n");

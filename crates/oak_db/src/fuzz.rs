@@ -29,8 +29,8 @@
 //!
 //! `File::untyped_callee_domains()` runs through fetch demand, not as a
 //! separate `Query`. The type inference readers in
-//! `oak_types` cannot be `Query` variants, since `oak_types` depends on `oak_db`.
-//! `oak_types` probes them itself at every checkpoint through [`probe`].
+//! `oak_semantic` cannot be `Query` variants, since `oak_semantic` depends on `oak_db`.
+//! `oak_semantic` probes them itself at every checkpoint through [`probe`].
 //!
 //! Mutation reaches every `EffectRecipe` variant, both invocation forms, and
 //! all three `SourceProvider` variants, including an effect escaped through a
@@ -61,7 +61,7 @@
 //! no other call. An `if` or a loop is a leaf for mutation slots: its branches
 //! or body hold only statements without blocks or effects.
 //!
-//! A loop's binding reads itself, which `oak_types` infers as a fixpoint.
+//! A loop's binding reads itself, which `oak_semantic` infers as a fixpoint.
 //! Two shapes make bindings of two files read each other without a `source()`
 //! cycle, so no `oak_db` cycle handler fires: the double-source motif binds
 //! the sourcing file's value between its two calls, and a value cycle drafted

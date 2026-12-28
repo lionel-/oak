@@ -2,10 +2,10 @@
 
 use std::iter;
 
-use oak_semantic::semantic_index::CalleeKind;
-use oak_semantic::semantic_index::ScopeId;
-use oak_semantic::semantic_index::SourceRank;
-use oak_semantic::DefinitionId;
+use oak_index::semantic_index::CalleeKind;
+use oak_index::semantic_index::ScopeId;
+use oak_index::semantic_index::SourceRank;
+use oak_index::DefinitionId;
 use rustc_hash::FxHashSet;
 
 use crate::definition::trace_replacements_locally;

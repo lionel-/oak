@@ -113,7 +113,7 @@ fn package_lookup_shortcuts_preserve_import_and_declaration_fixtures() -> anyhow
         include_str!("../file_imports.rs"),
         include_str!("../file_imports_at.rs"),
         include_str!("../resolver.rs"),
-        include_str!("../../../../oak_semantic/tests/integration/declarations.rs"),
+        include_str!("../../../../oak_index/tests/integration/declarations.rs"),
     ] {
         programs.visit_file(&syn::parse_file(tests)?);
     }

@@ -1,5 +1,5 @@
 use biome_rowan::TextRange;
-use oak_semantic::semantic_index::SemanticDiagnostic;
+use oak_index::semantic_index::SemanticDiagnostic;
 
 use crate::file_diagnostics::InheritedShadow;
 use crate::load_context::Loader;
@@ -41,7 +41,7 @@ pub enum AnalysisLimitFinding {
         /// The first call a work limit stopped, in scan order (see
         /// [`SemanticIndex::resource_denial()`]).
         ///
-        /// [`SemanticIndex::resource_denial()`]: oak_semantic::semantic_index::SemanticIndex::resource_denial
+        /// [`SemanticIndex::resource_denial()`]: oak_index::semantic_index::SemanticIndex::resource_denial
         call: TextRange,
     },
 

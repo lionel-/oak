@@ -17,7 +17,7 @@ workspace = true
 [dependencies]
 biome_rowan.workspace = true
 oak_db.workspace = true
-oak_semantic.workspace = true
+oak_index.workspace = true
 
 [dev-dependencies]
 annotate-snippets.workspace = true

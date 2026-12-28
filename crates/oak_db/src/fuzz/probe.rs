@@ -1,4 +1,4 @@
-//! Compares readers from crates above `oak_db`, such as `oak_types`, between
+//! Compares readers from crates above `oak_db`, such as `oak_semantic`, between
 //! an edited database and a fresh one, over the fuzz scenarios.
 //!
 //! Scenarios come from the generated seed corpora ([`seed_corpus()`]), their
@@ -24,16 +24,16 @@ use std::ops::ControlFlow;
 
 use biome_rowan::TextSize;
 use mutatis::Session;
-use oak_semantic::effects::fuzz::EffectRecipe;
-use oak_semantic::fuzz::Block;
-use oak_semantic::fuzz::Expr;
-use oak_semantic::fuzz::LoopForm;
-use oak_semantic::fuzz::Program;
-use oak_semantic::fuzz::Stmt;
-use oak_semantic::fuzz::LOOP_VARIABLE;
-use oak_semantic::semantic_index::SemanticCall;
-use oak_semantic::semantic_index::SemanticIndex;
-use oak_semantic::semantic_index::SourceRank;
+use oak_index::effects::fuzz::EffectRecipe;
+use oak_index::fuzz::Block;
+use oak_index::fuzz::Expr;
+use oak_index::fuzz::LoopForm;
+use oak_index::fuzz::Program;
+use oak_index::fuzz::Stmt;
+use oak_index::fuzz::LOOP_VARIABLE;
+use oak_index::semantic_index::SemanticCall;
+use oak_index::semantic_index::SemanticIndex;
+use oak_index::semantic_index::SourceRank;
 use salsa::plumbing::current_revision;
 
 use crate::fuzz::artifact::Artifact;
@@ -292,7 +292,7 @@ impl FileView<'_> {
     }
 
     /// The offset of every lazy use, with its name, in source order (see
-    /// [`oak_semantic::fuzz::LazyUse`]).
+    /// [`oak_index::fuzz::LazyUse`]).
     pub fn lazy_uses(&self) -> Vec<(String, TextSize)> {
         self.program
             .render()

@@ -1,14 +1,14 @@
 use biome_rowan::TextRange;
 use oak_db::AnalysisLimitFinding;
-use oak_semantic::semantic_index::AmbiguityReason;
-use oak_semantic::semantic_index::SemanticDiagnostic;
+use oak_index::semantic_index::AmbiguityReason;
+use oak_index::semantic_index::SemanticDiagnostic;
 
 use crate::analysis_limit;
 use crate::Annotation;
 use crate::Diagnostic;
 use crate::DiagnosticKind;
 
-/// Report one of `oak_semantic`'s raw diagnostic records.
+/// Report one of `oak_index`'s raw diagnostic records.
 pub(crate) fn report(diagnostic: &SemanticDiagnostic) -> Diagnostic {
     match diagnostic {
         SemanticDiagnostic::AmbiguousCalleeResolution {

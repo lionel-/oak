@@ -12,9 +12,9 @@
 //!
 //! [`SalsaImportsResolver`]: crate::imports::SalsaImportsResolver
 
-use oak_semantic::value::Value;
-use oak_semantic::ExportFact;
-use oak_semantic::ExportWrites;
+use oak_index::value::Value;
+use oak_index::ExportFact;
+use oak_index::ExportWrites;
 use rustc_hash::FxHashMap;
 
 use crate::file_imports::CollationView;

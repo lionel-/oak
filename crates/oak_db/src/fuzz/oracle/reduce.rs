@@ -361,7 +361,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::ops::Range;
 
-    use oak_semantic::fuzz::Program;
+    use oak_index::fuzz::Program;
 
     use super::*;
     use crate::fuzz::corpus;

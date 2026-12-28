@@ -9,13 +9,13 @@ use std::iter;
 use std::rc::Rc;
 
 use biome_rowan::TextSize;
-use oak_semantic::semantic_index::FrameCoverage;
-use oak_semantic::semantic_index::Occurrence;
-use oak_semantic::semantic_index::SourceRank;
-use oak_semantic::semantic_index::UseId;
-use oak_semantic::semantic_index::UseKind;
-use oak_semantic::use_def_map::Bindings;
-use oak_semantic::ScopeId;
+use oak_index::semantic_index::FrameCoverage;
+use oak_index::semantic_index::Occurrence;
+use oak_index::semantic_index::SourceRank;
+use oak_index::semantic_index::UseId;
+use oak_index::semantic_index::UseKind;
+use oak_index::use_def_map::Bindings;
+use oak_index::ScopeId;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
@@ -933,7 +933,7 @@ pub enum CursorLookup<'db> {
 }
 
 /// The lookups at one written name, each with its own walk. `oak_db`
-/// supplies the paths. `oak_types::Resolver` decides which apply, as in
+/// supplies the paths. `oak_semantic::Resolver` decides which apply, as in
 /// `t <- 5; lapply(xs, t)`, where the argument reads `t` and `lapply()`
 /// also looks a function `t` up because the value is not one.
 pub struct OccurrenceLookups<'db> {
@@ -994,9 +994,9 @@ mod tracing {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use oak_semantic::semantic_index::SourceRank;
-    use oak_semantic::use_def_map::Bindings;
-    use oak_semantic::ScopeId;
+    use oak_index::semantic_index::SourceRank;
+    use oak_index::use_def_map::Bindings;
+    use oak_index::ScopeId;
 
     use super::Coverage;
     use super::Frame;
@@ -1083,7 +1083,7 @@ mod tracing {
 
 #[cfg(test)]
 mod tests {
-    use oak_semantic::semantic_index::UseKind;
+    use oak_index::semantic_index::UseKind;
 
     use super::Binding;
     use super::Condition;

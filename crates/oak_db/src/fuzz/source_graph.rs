@@ -12,10 +12,10 @@
 //! unresolvable paths are left out, so the graph can miss a cycle that runs
 //! through them. Generated drafts only use top-level file sources.
 
-use oak_semantic::effects::fuzz::EffectRecipe;
-use oak_semantic::effects::fuzz::SourceProvider;
-use oak_semantic::fuzz::Program;
-use oak_semantic::fuzz::Stmt;
+use oak_index::effects::fuzz::EffectRecipe;
+use oak_index::effects::fuzz::SourceProvider;
+use oak_index::fuzz::Program;
+use oak_index::fuzz::Stmt;
 
 use crate::fuzz::spec::is_collation_member;
 use crate::fuzz::spec::Owner;

@@ -2,10 +2,10 @@
 
 use std::iter;
 
+use oak_index::semantic_index::SemanticCallKind;
+use oak_index::semantic_index::SourceRank;
+use oak_index::source_operation::SelectedNode;
 use oak_index_vec::Idx;
-use oak_semantic::semantic_index::SemanticCallKind;
-use oak_semantic::semantic_index::SourceRank;
-use oak_semantic::source_operation::SelectedNode;
 use rustc_hash::FxHashMap;
 
 use super::AttachView;

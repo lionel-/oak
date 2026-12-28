@@ -18,7 +18,7 @@
 //!   from the syntax tree alone, without reading `File::outline()`:
 //!   - Calls whose callee names `assign` or `delayedAssign`, written as an
 //!     identifier or a string, in parentheses or namespace-qualified. These
-//!     are the functions with an assign handler in `oak_semantic`'s effect
+//!     are the functions with an assign handler in `oak_index`'s effect
 //!     registry.
 //!   - Binary expressions whose operator is `%<>%` (magrittr), `%<~%`
 //!     (rlang) or `:=` (S7), the registry's binding operators.
@@ -43,7 +43,7 @@
 //!     drops that method and keeps its children.
 //!
 //!   The selection range of an effect-based binding is checked against its
-//!   name argument, matched by `oak_semantic`'s `match_arguments()` against
+//!   name argument, matched by `oak_index`'s `match_arguments()` against
 //!   formals listed here, or its left
 //!   operand, since the name may be resolved (`nm <- "x"; assign(nm, 1)`
 //!   binds `x`).
@@ -101,9 +101,9 @@ use oak_core::identifier::sym_quote_invalid;
 use oak_core::syntax_ext::RIdentifierExt;
 use oak_db::File;
 use oak_db::OutlineSymbolKind;
-use oak_semantic::signature::match_arguments;
-use oak_semantic::signature::Formal;
-use oak_semantic::signature::Signature;
+use oak_index::signature::match_arguments;
+use oak_index::signature::Formal;
+use oak_index::signature::Signature;
 use tower_lsp_server::ls_types::DocumentSymbol;
 use tower_lsp_server::ls_types::DocumentSymbolParams;
 use tower_lsp_server::ls_types::DocumentSymbolResponse;
@@ -835,7 +835,7 @@ impl Outline {
                 continue;
             };
             // `None` when named arguments match the same formal twice. R
-            // rejects the call and `oak_semantic` records no binding, so the
+            // rejects the call and `oak_index` records no binding, so the
             // expected name is never read.
             let bound =
                 Some(match_arguments(signature, &call)).filter(|bound| !bound.is_rejected());
@@ -987,7 +987,7 @@ impl Extensions {
     }
 }
 
-/// The binding operators of `oak_semantic`'s effect registry: `%<>%` from
+/// The binding operators of `oak_index`'s effect registry: `%<>%` from
 /// magrittr, `%<~%` from rlang and `:=` from S7.
 const BINDING_OPERATORS: &[&str] = &["%<>%", "%<~%", ":="];
 
@@ -1012,7 +1012,7 @@ static DELAYED_ASSIGN_FORMALS: [Formal; 4] = [
 static DELAYED_ASSIGN_SIGNATURE: Signature = Signature::prefix(&DELAYED_ASSIGN_FORMALS);
 
 /// The signature of the function `call` calls, if it is an assign function of
-/// `oak_semantic`'s effect registry. Each starts with the name and value
+/// `oak_index`'s effect registry. Each starts with the name and value
 /// formals.
 fn assign_signature(call: &RCall) -> Option<&'static Signature> {
     let callee = call.function().ok()?;

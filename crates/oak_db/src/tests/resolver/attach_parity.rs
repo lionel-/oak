@@ -14,8 +14,8 @@
 use std::ops::Range;
 
 use biome_rowan::TextRange;
-use oak_semantic::semantic_index::AmbiguityReason;
-use oak_semantic::semantic_index::SemanticDiagnostic;
+use oak_index::semantic_index::AmbiguityReason;
+use oak_index::semantic_index::SemanticDiagnostic;
 use salsa::Setter;
 
 use self::Boundness::Bound;
@@ -1015,7 +1015,7 @@ fn test_conditional_attach_parity() {
     // arm returns, so `mask::return()` is the only callee. When the first
     // arm attaches, the scan agrees, but typed lookup sees `mask` only as
     // possible: see `test_return_in_a_sibling_arm_keeps_the_first_arm_attached()`
-    // in `oak_types`.
+    // in `oak_semantic`.
     for arms in ["library(mask) else return()", "return() else library(mask)"] {
         rows.push(row(
             "return",

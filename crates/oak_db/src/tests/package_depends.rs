@@ -3,17 +3,17 @@
 
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
+use oak_index::resolver::AttachLookup;
+use oak_index::resolver::ImportedEffects;
+use oak_index::semantic_index::AmbiguityReason;
+use oak_index::semantic_index::EvalEnv;
+use oak_index::semantic_index::EvalTiming;
+use oak_index::semantic_index::ScopeId;
+use oak_index::semantic_index::ScopeKind;
+use oak_index::semantic_index::SemanticDiagnostic;
+use oak_index::semantic_index::UseKind;
+use oak_index::ImportsResolver;
 use oak_package_metadata::namespace::Namespace;
-use oak_semantic::resolver::AttachLookup;
-use oak_semantic::resolver::ImportedEffects;
-use oak_semantic::semantic_index::AmbiguityReason;
-use oak_semantic::semantic_index::EvalEnv;
-use oak_semantic::semantic_index::EvalTiming;
-use oak_semantic::semantic_index::ScopeId;
-use oak_semantic::semantic_index::ScopeKind;
-use oak_semantic::semantic_index::SemanticDiagnostic;
-use oak_semantic::semantic_index::UseKind;
-use oak_semantic::ImportsResolver;
 use salsa::Setter;
 
 use crate::file_imports::CollationView;

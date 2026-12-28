@@ -1,12 +1,12 @@
 use std::cell::OnceCell;
 use std::iter;
 
-use oak_semantic::semantic_index::SemanticIndex;
-use oak_semantic::semantic_index::UseKind;
-use oak_semantic::use_def_map::Bindings;
-use oak_semantic::ScopeId;
-use oak_semantic::ScopedUseId;
-use oak_semantic::UseId;
+use oak_index::semantic_index::SemanticIndex;
+use oak_index::semantic_index::UseKind;
+use oak_index::use_def_map::Bindings;
+use oak_index::ScopeId;
+use oak_index::ScopedUseId;
+use oak_index::UseId;
 
 use crate::file_imports::same_attach_view;
 use crate::file_imports::CollationView;

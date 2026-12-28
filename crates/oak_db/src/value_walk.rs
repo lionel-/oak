@@ -1,7 +1,7 @@
 //! Name lookup at a use for a reader of values, projected from the
 //! [`LookupWalk`].
 
-use oak_semantic::semantic_index::FrameCoverage;
+use oak_index::semantic_index::FrameCoverage;
 
 use crate::file_imports::SourcingPath;
 use crate::lookup_walk::Coverage;

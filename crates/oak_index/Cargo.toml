@@ -1,0 +1,53 @@
+[package]
+name = "oak_index"
+version = "0.1.0"
+description = """
+Builds the per-file semantic index for R: scopes, symbols, definitions, uses,
+control flow and effects.
+"""
+
+authors.workspace = true
+edition = "2021"
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+salsa = ["dep:salsa"]
+serde = ["dep:serde"]
+testing = ["dep:tempfile"]
+
+[lints]
+workspace = true
+
+[dependencies]
+aether_parser.workspace = true
+aether_syntax.workspace = true
+anyhow.workspace = true
+biome_rowan.workspace = true
+biome_text_size.workspace = true
+indexmap.workspace = true
+itertools.workspace = true
+log.workspace = true
+oak_core.workspace = true
+oak_index_vec.workspace = true
+oak_package_metadata.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+stdext.workspace = true
+url.workspace = true
+
+[dependencies.salsa]
+workspace = true
+optional = true
+
+[dependencies.serde]
+workspace = true
+optional = true
+
+[dependencies.tempfile]
+workspace = true
+optional = true
+
+[dev-dependencies]
+oak_index = { workspace = true, features = ["testing"] }
+tempfile.workspace = true

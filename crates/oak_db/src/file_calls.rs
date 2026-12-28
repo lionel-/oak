@@ -10,8 +10,8 @@ use oak_core::syntax_ext::AnyRStatementExt;
 use oak_core::syntax_ext::RArgumentExt;
 use oak_core::syntax_ext::RCallExt;
 use oak_core::syntax_ext::RIdentifierExt;
-use oak_semantic::semantic_index::DefinitionKind;
-use oak_semantic::value_eval::literal_constant;
+use oak_index::semantic_index::DefinitionKind;
+use oak_index::value_eval::literal_constant;
 
 use crate::Db;
 use crate::File;

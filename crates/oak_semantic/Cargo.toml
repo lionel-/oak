@@ -2,8 +2,7 @@
 name = "oak_semantic"
 version = "0.1.0"
 description = """
-Per-file semantic index for R: scopes, symbols, bindings, and uses.
-Also includes the Library cache.
+Lazy type inference and typed name lookup over `oak_db`.
 """
 
 authors.workspace = true
@@ -12,42 +11,31 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-salsa = ["dep:salsa"]
-serde = ["dep:serde"]
-testing = ["dep:tempfile"]
+testing = ["oak_db/testing"]
 
 [lints]
 workspace = true
 
 [dependencies]
-aether_parser.workspace = true
 aether_syntax.workspace = true
-anyhow.workspace = true
 biome_rowan.workspace = true
-biome_text_size.workspace = true
 indexmap.workspace = true
-itertools.workspace = true
 log.workspace = true
 oak_core.workspace = true
-oak_index_vec.workspace = true
-oak_package_metadata.workspace = true
+oak_db.workspace = true
+oak_index.workspace = true
 rustc-hash.workspace = true
-smallvec.workspace = true
+salsa.workspace = true
 stdext.workspace = true
-url.workspace = true
-
-[dependencies.salsa]
-workspace = true
-optional = true
-
-[dependencies.serde]
-workspace = true
-optional = true
-
-[dependencies.tempfile]
-workspace = true
-optional = true
 
 [dev-dependencies]
+aether_path.workspace = true
+insta.workspace = true
+oak_db = { workspace = true, features = ["fuzz", "testing"] }
+oak_package_metadata.workspace = true
+oak_scan.workspace = true
 oak_semantic = { workspace = true, features = ["testing"] }
+oak_tidy.workspace = true
+syn = { workspace = true, features = ["visit"] }
 tempfile.workspace = true
+url.workspace = true

@@ -21,8 +21,8 @@ use oak_ide::callee_help;
 use oak_ide::find_references;
 use oak_ide::goto_definition;
 use oak_ide::rename;
-use oak_types::Resolver;
-use oak_types::SemanticModel;
+use oak_semantic::Resolver;
+use oak_semantic::SemanticModel;
 
 use crate::support::edit_pairs;
 use crate::support::install_library_package;

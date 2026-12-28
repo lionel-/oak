@@ -5,13 +5,13 @@
 
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
-use oak_semantic::semantic_index::AmbiguityReason;
-use oak_semantic::semantic_index::DefinitionKind;
-use oak_semantic::semantic_index::ScopeId;
-use oak_semantic::semantic_index::ScopeKind;
-use oak_semantic::semantic_index::SemanticCallKind;
-use oak_semantic::semantic_index::SemanticDiagnostic;
-use oak_semantic::semantic_index::UseKind;
+use oak_index::semantic_index::AmbiguityReason;
+use oak_index::semantic_index::DefinitionKind;
+use oak_index::semantic_index::ScopeId;
+use oak_index::semantic_index::ScopeKind;
+use oak_index::semantic_index::SemanticCallKind;
+use oak_index::semantic_index::SemanticDiagnostic;
+use oak_index::semantic_index::UseKind;
 use salsa::Setter;
 
 use crate::analysis_limit::deferred_reload_groups;

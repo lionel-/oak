@@ -256,7 +256,7 @@ fn query_name(query: &Query) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use oak_semantic::fuzz::Program;
+    use oak_index::fuzz::Program;
 
     use super::*;
     use crate::fuzz::build::binding;

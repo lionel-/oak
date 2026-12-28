@@ -21,8 +21,8 @@ use oak_core::identifier::sym_quote_invalid;
 use oak_core::syntax_ext::strip_parentheses;
 use oak_core::syntax_ext::RBinaryExpressionExt;
 use oak_core::syntax_ext::RIdentifierExt;
-use oak_semantic::semantic_index::DefinitionKind;
-use oak_semantic::semantic_index::SemanticIndex;
+use oak_index::semantic_index::DefinitionKind;
+use oak_index::semantic_index::SemanticIndex;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 

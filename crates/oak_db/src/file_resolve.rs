@@ -6,12 +6,12 @@ use std::slice;
 
 use aether_path::FilePath;
 use biome_rowan::TextSize;
-use oak_semantic::semantic_index::DefinitionKind;
-use oak_semantic::semantic_index::FrameCoverage;
-use oak_semantic::semantic_index::SourceRank;
-use oak_semantic::DefinitionId;
-use oak_semantic::ScopeId;
-use oak_semantic::UseId;
+use oak_index::semantic_index::DefinitionKind;
+use oak_index::semantic_index::FrameCoverage;
+use oak_index::semantic_index::SourceRank;
+use oak_index::DefinitionId;
+use oak_index::ScopeId;
+use oak_index::UseId;
 
 use crate::file_imports::SourcingPath;
 use crate::lookup_counts::count_work;
@@ -613,7 +613,7 @@ pub struct Resolution<'db> {
     /// A function lookup that applies at an argument reaches no definition
     /// site: no supplier may bind the name, or only suppliers without a site
     /// do. A new name could change which function it selects. Set by
-    /// `oak_types::Resolver`, never by a walk.
+    /// `oak_semantic::Resolver`, never by a walk.
     pub function_without_site: bool,
 }
 

@@ -5,7 +5,7 @@
 //! [`SourceCallView`]: crate::SourceCallView
 
 use biome_rowan::TextSize;
-use oak_semantic::semantic_index::SourceRank;
+use oak_index::semantic_index::SourceRank;
 use salsa::Setter;
 
 use crate::fuzz::probe::source_operation_count;

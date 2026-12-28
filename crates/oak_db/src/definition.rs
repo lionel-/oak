@@ -4,10 +4,10 @@ use biome_rowan::AstNode;
 use biome_rowan::TextRange;
 use oak_core::syntax_ext::assignment_target_root;
 use oak_core::syntax_ext::RBinaryExpressionExt;
-use oak_semantic::semantic_index::DefinitionId;
-use oak_semantic::semantic_index::DefinitionKind;
-use oak_semantic::semantic_index::ScopeId;
-use oak_semantic::semantic_index::ScopedUseId;
+use oak_index::semantic_index::DefinitionId;
+use oak_index::semantic_index::DefinitionKind;
+use oak_index::semantic_index::ScopeId;
+use oak_index::semantic_index::ScopedUseId;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
@@ -23,7 +23,7 @@ use crate::Name;
 /// shifts. This mirrors ty's `Definition<'db>` shape (see
 /// `crates/ty_python_semantic/src/semantic_index/definition.rs`).
 ///
-/// `kind` is the binding's [`DefinitionKind`] from `oak_semantic`. Marked
+/// `kind` is the binding's [`DefinitionKind`] from `oak_index`. Marked
 /// `#[tracked]` so it isn't part of the entity's identity: edits that change
 /// the AST update `kind` in place while the salsa id (keyed on `file`, `scope`,
 /// `name`) stays stable. Without `#[tracked]`, every AST change would produce a

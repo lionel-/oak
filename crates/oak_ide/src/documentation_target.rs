@@ -13,7 +13,7 @@ use oak_db::NamespaceVisibility;
 use oak_db::Package;
 use oak_db::VisibleBinding;
 use oak_db::VisibleName;
-use oak_semantic::ScopeId;
+use oak_index::ScopeId;
 
 use crate::name_resolution::resolve_name;
 use crate::name_resolution::NameResolution;

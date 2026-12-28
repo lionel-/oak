@@ -11,11 +11,11 @@ use super::INDEX_ACCESSORS;
 /// Inference needs `PackageResolution::value()`. Navigation sites can
 /// have different signatures from the shipped declarations. Only the
 /// request-time resolver may ask oak_db to project a walk to sites. No
-/// module in oak_types reads package sites directly.
+/// module in oak_semantic reads package sites directly.
 #[test]
 fn inference_does_not_read_package_sites() {
     const SITES: CallerReport = CallerReport {
-        title: "package navigation in oak_types",
+        title: "package navigation in oak_semantic",
         accessors: &[
             Accessor::with_method_args("sites", 1),
             Accessor::with_method_args("resolve", 3),
@@ -23,10 +23,10 @@ fn inference_does_not_read_package_sites() {
         skipped_crates: &[],
     };
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let files = read_sources(&crates, &[crates.join("oak_types")]);
+    let files = read_sources(&crates, &[crates.join("oak_semantic")]);
     assert_eq!(
         render_report(&files, &SITES),
-        "== package navigation in oak_types =="
+        "== package navigation in oak_semantic =="
     );
     const RESOLUTION: CallerReport = CallerReport {
         title: "navigation in inference",
@@ -39,7 +39,7 @@ fn inference_does_not_read_package_sites() {
         skipped_crates: &[],
     };
     let mut inference = files;
-    inference.retain(|(path, _)| path != "oak_types/src/resolver.rs");
+    inference.retain(|(path, _)| path != "oak_semantic/src/resolver.rs");
     assert_eq!(
         render_report(&inference, &RESOLUTION),
         "== navigation in inference =="
@@ -69,17 +69,17 @@ fn lookup_boundaries() {
         render_report(&files, &LOOKUP),
         "\
 == lookup outside oak_db ==
-oak_types/src/place_load.rs: fold_lookup -> walk_values
-oak_types/src/place_load.rs: place_load -> use_lookup
-oak_types/src/resolver.rs: Resolver::resolve -> resolve_with
-oak_types/src/resolver.rs: Resolver::resolve_at -> cursor_lookup
-oak_types/src/resolver.rs: Resolver::skipped_writes -> resolve_with
-oak_types/src/resolver.rs: Resolver::suppliers -> suppliers_with
-oak_types/src/resolver.rs: Resolver::suppliers_at -> cursor_lookup
-oak_types/src/resolver.rs: Resolver::suppliers_at -> suppliers_with
-oak_types/src/resolver.rs: ScopeLookupCache::lookup -> use_lookup
-oak_types/src/resolver.rs: assert_lookup_paths -> suppliers_with
-oak_types/src/resolver.rs: assert_lookup_paths -> use_lookup"
+oak_semantic/src/place_load.rs: fold_lookup -> walk_values
+oak_semantic/src/place_load.rs: place_load -> use_lookup
+oak_semantic/src/resolver.rs: Resolver::resolve -> resolve_with
+oak_semantic/src/resolver.rs: Resolver::resolve_at -> cursor_lookup
+oak_semantic/src/resolver.rs: Resolver::skipped_writes -> resolve_with
+oak_semantic/src/resolver.rs: Resolver::suppliers -> suppliers_with
+oak_semantic/src/resolver.rs: Resolver::suppliers_at -> cursor_lookup
+oak_semantic/src/resolver.rs: Resolver::suppliers_at -> suppliers_with
+oak_semantic/src/resolver.rs: ScopeLookupCache::lookup -> use_lookup
+oak_semantic/src/resolver.rs: assert_lookup_paths -> suppliers_with
+oak_semantic/src/resolver.rs: assert_lookup_paths -> use_lookup"
     );
 }
 
@@ -98,7 +98,7 @@ fn report_of(files: &[(&str, &str)], report: &CallerReport) -> String {
 const EMPTY_REPORT: &str = "== broad accessor callers ==";
 
 #[test]
-fn lists_index_callers_outside_oak_db_and_oak_semantic() {
+fn lists_index_callers_outside_oak_db_and_oak_index() {
     let source = "\
 fn place_load(db: &dyn Db, scope: Scope, use_id: UseId) {
     let bindings = scope.use_def_map(db).bindings_at_use(use_id);
@@ -108,14 +108,14 @@ fn place_load(db: &dyn Db, scope: Scope, use_id: UseId) {
 ";
     let expected = "\
 == semantic index callers ==
-oak_types/src/place_load.rs: place_load -> symbol_table
-oak_types/src/place_load.rs: place_load -> use_def_map";
+oak_semantic/src/place_load.rs: place_load -> symbol_table
+oak_semantic/src/place_load.rs: place_load -> use_def_map";
     assert_eq!(
         report_of(
             &[
-                ("oak_types/src/place_load.rs", source),
+                ("oak_semantic/src/place_load.rs", source),
                 ("oak_db/src/scope_queries.rs", source),
-                ("oak_semantic/src/semantic_index.rs", source),
+                ("oak_index/src/semantic_index.rs", source),
             ],
             &INDEX_ACCESSORS
         ),
@@ -136,9 +136,9 @@ fn print_types(db: &dyn Db, scope: Scope) {
 ";
     let expected = "\
 == semantic index callers ==
-oak_types/src/printer.rs: print_types -> definitions";
+oak_semantic/src/printer.rs: print_types -> definitions";
     assert_eq!(
-        report_of(&[("oak_types/src/printer.rs", source)], &INDEX_ACCESSORS),
+        report_of(&[("oak_semantic/src/printer.rs", source)], &INDEX_ACCESSORS),
         expected
     );
 }

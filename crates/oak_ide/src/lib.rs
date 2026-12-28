@@ -58,7 +58,7 @@ pub use namespace_completions::namespace_completions;
 pub use namespace_completions::NamespaceCompletions;
 pub use namespace_completions::NamespaceItem;
 use oak_db::File;
-pub use oak_semantic::signature::Signature;
+pub use oak_index::signature::Signature;
 #[cfg(feature = "testing")]
 pub use rename::parameter_rename_calls;
 pub use rename::prepare_rename;

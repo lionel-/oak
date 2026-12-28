@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 
 use aether_path::FilePath;
-use oak_semantic::semantic_index::EvalEnv;
-use oak_semantic::semantic_index::EvalTiming;
-use oak_semantic::semantic_index::ScopeId;
-use oak_semantic::semantic_index::ScopeKind;
-use oak_semantic::semantic_index::SemanticDiagnostic;
+use oak_index::semantic_index::EvalEnv;
+use oak_index::semantic_index::EvalTiming;
+use oak_index::semantic_index::ScopeId;
+use oak_index::semantic_index::ScopeKind;
+use oak_index::semantic_index::SemanticDiagnostic;
 use salsa::Database;
 use salsa::Durability;
 use salsa::Setter;
@@ -38,7 +38,7 @@ fn test_stub_file_by_package_name_without_a_package() {
     assert_eq!(file.path(&db), &path);
     assert_eq!(
         Some(file.source_text(&db).as_str()),
-        oak_semantic::stubs::text("S7")
+        oak_index::stubs::text("S7")
     );
     assert_eq!(file.package(&db), None);
 
@@ -60,7 +60,7 @@ fn test_stub_files_are_invisible_to_path_lookup() {
 #[test]
 fn test_stub_declarations_by_function_name() {
     let db = TestDb::new();
-    for package in oak_semantic::stubs::packages() {
+    for package in oak_index::stubs::packages() {
         let Some(file) = stub_file(&db, package) else {
             panic!("no stub file for `{package}`");
         };
@@ -175,7 +175,7 @@ fn test_stub_queries_read_only_the_parse_tree() {
     assert_eq!(db.executed_queries(), expected);
     assert_eq!(
         db.executions_of("stub_declarations"),
-        oak_semantic::stubs::packages().count()
+        oak_index::stubs::packages().count()
     );
 
     stub_declared_names(&db);
@@ -193,7 +193,7 @@ fn test_stub_queries_survive_a_new_revision() {
     assert_eq!(db.executions_of("stub_declared_names"), 1);
     assert_eq!(
         db.executions_of("stub_declarations"),
-        oak_semantic::stubs::packages().count()
+        oak_index::stubs::packages().count()
     );
 }
 
@@ -214,7 +214,7 @@ fn test_semantic_index_reads_declarations_from_the_stub_files() {
     assert_eq!(db.executions_of("stub_declaration_table"), 1);
     assert_eq!(
         db.executions_of("stub_declarations"),
-        oak_semantic::stubs::packages().count()
+        oak_index::stubs::packages().count()
     );
 
     file_b
@@ -233,7 +233,7 @@ fn test_semantic_index_reads_declarations_from_the_stub_files() {
     assert_eq!(db.executions_of("stub_declaration_table"), 1);
     assert_eq!(
         db.executions_of("stub_declarations"),
-        oak_semantic::stubs::packages().count()
+        oak_index::stubs::packages().count()
     );
 }
 

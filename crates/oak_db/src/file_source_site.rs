@@ -1,8 +1,8 @@
 use aether_path::FilePath;
 use biome_rowan::TextSize;
-use oak_semantic::semantic_index::SemanticCallKind;
-use oak_semantic::source_operation::SourceOperationLink;
-use oak_semantic::ScopeId;
+use oak_index::semantic_index::SemanticCallKind;
+use oak_index::source_operation::SourceOperationLink;
+use oak_index::ScopeId;
 use rustc_hash::FxHashMap;
 
 use crate::Db;
@@ -35,7 +35,7 @@ impl SourceSite {
     /// from deferred code (see [`SemanticIndex::deferred_self_reload()`]),
     /// so `None` alone doesn't mean the file is missing.
     ///
-    /// [`SemanticIndex::deferred_self_reload()`]: oak_semantic::semantic_index::SemanticIndex::deferred_self_reload
+    /// [`SemanticIndex::deferred_self_reload()`]: oak_index::semantic_index::SemanticIndex::deferred_self_reload
     pub fn target(&self) -> Option<File> {
         self.target
     }
@@ -192,7 +192,7 @@ impl File {
     /// A target can also have a [`SourceSite`] if another call in this file
     /// sources it.
     ///
-    /// [`SemanticIndex::observed_private_sources()`]: oak_semantic::semantic_index::SemanticIndex::observed_private_sources
+    /// [`SemanticIndex::observed_private_sources()`]: oak_index::semantic_index::SemanticIndex::observed_private_sources
     pub(crate) fn observed_private_targets<'db>(
         self,
         db: &'db dyn Db,

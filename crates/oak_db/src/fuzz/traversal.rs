@@ -1,11 +1,11 @@
 //! Addresses programs and nested blocks shared by validation and mutation.
 
-use oak_semantic::effects::fuzz::EffectRecipe;
-use oak_semantic::fuzz::Block;
-use oak_semantic::fuzz::Expr;
-use oak_semantic::fuzz::LoopForm;
-use oak_semantic::fuzz::Program;
-use oak_semantic::fuzz::Stmt;
+use oak_index::effects::fuzz::EffectRecipe;
+use oak_index::fuzz::Block;
+use oak_index::fuzz::Expr;
+use oak_index::fuzz::LoopForm;
+use oak_index::fuzz::Program;
+use oak_index::fuzz::Stmt;
 
 use crate::fuzz::scenario::Op;
 use crate::fuzz::scenario::Scenario;

@@ -2,8 +2,8 @@
 //! an environment, and which installed copies enter fetch demand.
 
 use biome_rowan::TextRange;
+use oak_index::semantic_index::SemanticDiagnostic;
 use oak_package_metadata::namespace::Namespace;
-use oak_semantic::semantic_index::SemanticDiagnostic;
 use salsa::Setter;
 
 use crate::file_imports::CollationView;

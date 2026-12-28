@@ -4,10 +4,10 @@
 
 use std::ops::Range;
 
+use oak_index::semantic_index::CalleeSite;
+use oak_index::semantic_index::CalleeUsage;
+use oak_index::value::Value;
 use oak_package_metadata::namespace::Namespace;
-use oak_semantic::semantic_index::CalleeSite;
-use oak_semantic::semantic_index::CalleeUsage;
-use oak_semantic::value::Value;
 use salsa::Setter;
 
 use crate::file_diagnostics::inherited_shadow_diagnostics;

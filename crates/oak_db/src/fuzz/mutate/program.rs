@@ -1,17 +1,17 @@
 //! Mutates source calls, statements, and their nesting.
 
-use oak_semantic::effects::fuzz::callee;
-use oak_semantic::effects::fuzz::EffectRecipe;
-use oak_semantic::effects::fuzz::Form;
-use oak_semantic::effects::fuzz::SourceProvider;
-use oak_semantic::effects::TargetAccess;
-use oak_semantic::fuzz::Expr;
-use oak_semantic::fuzz::Invocation;
-use oak_semantic::fuzz::LoopForm;
-use oak_semantic::fuzz::Program;
-use oak_semantic::fuzz::Stmt;
-use oak_semantic::semantic_index::EvalEnv;
-use oak_semantic::semantic_index::EvalTiming;
+use oak_index::effects::fuzz::callee;
+use oak_index::effects::fuzz::EffectRecipe;
+use oak_index::effects::fuzz::Form;
+use oak_index::effects::fuzz::SourceProvider;
+use oak_index::effects::TargetAccess;
+use oak_index::fuzz::Expr;
+use oak_index::fuzz::Invocation;
+use oak_index::fuzz::LoopForm;
+use oak_index::fuzz::Program;
+use oak_index::fuzz::Stmt;
+use oak_index::semantic_index::EvalEnv;
+use oak_index::semantic_index::EvalTiming;
 
 use super::pick;
 use crate::fuzz::budgets::MAX_DEPTH;
@@ -449,7 +449,7 @@ fn has_identifier(stmt: &Stmt) -> bool {
     !identifiers_mut(&mut stmt.clone()).is_empty()
 }
 
-/// Returns the identifiers owned by a statement, excluding nested blocks because [`slots_where()`] addresses them separately. An `if` or a loop is a leaf for slots, so its branches' or body's identifiers count as its own. A `for` loop's variable is fixed, see [`oak_semantic::fuzz::LOOP_VARIABLE`].
+/// Returns the identifiers owned by a statement, excluding nested blocks because [`slots_where()`] addresses them separately. An `if` or a loop is a leaf for slots, so its branches' or body's identifiers count as its own. A `for` loop's variable is fixed, see [`oak_index::fuzz::LOOP_VARIABLE`].
 ///
 /// `source()` paths and `library()` package names identify files and packages rather than bindings. A `c()` callee is kept so the value scan can fold the call.
 fn identifiers_mut(stmt: &mut Stmt) -> Vec<&mut String> {
@@ -720,7 +720,7 @@ pub(super) fn is_source(stmt: &Stmt) -> bool {
 }
 
 /// Qualifying renders `pkg::name()`, so it changes nothing without a package or
-/// with infix syntax. Matches `qualifies()` in `oak_semantic`.
+/// with infix syntax. Matches `qualifies()` in `oak_index`.
 pub(super) fn is_flippable(stmt: &Stmt) -> bool {
     let Stmt::Effect { recipe, .. } = stmt else {
         return false;

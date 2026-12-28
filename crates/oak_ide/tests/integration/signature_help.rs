@@ -7,7 +7,7 @@ use oak_ide::CalleeTopic;
 use oak_ide::SignatureLabel;
 use oak_ide::SignatureParameter;
 use oak_ide::StaticSignatureHelp;
-use oak_semantic::signature::Signature;
+use oak_index::signature::Signature;
 
 use crate::support::default_package;
 use crate::support::install_library_package;

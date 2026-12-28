@@ -16,8 +16,8 @@ use oak_ide::goto_definition;
 use oak_ide::prepare_rename;
 use oak_ide::rename;
 use oak_ide::type_hover;
+use oak_index::builder::limit_expansion_allowance;
 use oak_scan::DbScan;
-use oak_semantic::builder::limit_expansion_allowance;
 
 use crate::support::install_workspace_package_files;
 use crate::support::place_in_workspace_scripts;

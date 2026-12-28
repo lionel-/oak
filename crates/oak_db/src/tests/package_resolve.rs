@@ -1,7 +1,7 @@
+use oak_index::signature::Signature;
+use oak_index::stubs::packages;
 use oak_package_metadata::namespace::Import;
 use oak_package_metadata::namespace::Namespace;
-use oak_semantic::signature::Signature;
-use oak_semantic::stubs::packages;
 use salsa::plumbing::AsId;
 use salsa::Setter;
 use stdext::SortedVec;

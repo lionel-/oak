@@ -4,8 +4,8 @@ use oak_ide::ActiveFormal::Recovered;
 use oak_ide::ArgumentPosition;
 use oak_ide::CallSite;
 use oak_ide::CalleeTopic;
-use oak_semantic::signature::Formal;
-use oak_semantic::signature::Signature;
+use oak_index::signature::Formal;
+use oak_index::signature::Signature;
 
 use crate::support::argument;
 use crate::support::call_site_at_cursor;

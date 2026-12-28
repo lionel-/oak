@@ -11,8 +11,8 @@ use oak_ide::ActiveFormal;
 use oak_ide::ArgumentValues;
 use oak_ide::Signature;
 use oak_ide::ValueSyntax;
+use oak_index::effects::Domain;
 use oak_package_metadata::namespace::Namespace;
-use oak_semantic::effects::Domain;
 use salsa::Setter;
 
 use crate::support::default_package;

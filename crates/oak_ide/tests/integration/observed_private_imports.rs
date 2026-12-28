@@ -17,7 +17,7 @@ use oak_db::OakDatabase;
 use oak_ide::find_references;
 use oak_ide::goto_definition;
 use oak_ide::rename;
-use oak_types::SemanticModel;
+use oak_semantic::SemanticModel;
 
 use crate::support::edit_pairs;
 use crate::support::place_in_workspace_scripts;

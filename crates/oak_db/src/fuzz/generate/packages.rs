@@ -179,7 +179,7 @@ pub(super) fn reexport_layer(
 
 #[cfg(test)]
 mod tests {
-    use oak_semantic::fuzz::Stmt;
+    use oak_index::fuzz::Stmt;
 
     use super::*;
     use crate::fuzz::generate::seed_corpus;

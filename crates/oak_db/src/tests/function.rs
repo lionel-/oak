@@ -1,11 +1,11 @@
 use aether_syntax::AnyRExpression;
 use biome_rowan::TextSize;
-use oak_semantic::semantic_index::ScopeId;
-use oak_semantic::signature::EnvOperation;
-use oak_semantic::signature::Formal;
-use oak_semantic::signature::FormalDefault;
-use oak_semantic::signature::Signature;
-use oak_semantic::value::Value;
+use oak_index::semantic_index::ScopeId;
+use oak_index::signature::EnvOperation;
+use oak_index::signature::Formal;
+use oak_index::signature::FormalDefault;
+use oak_index::signature::Signature;
+use oak_index::value::Value;
 use salsa::plumbing::AsId;
 use salsa::Setter;
 

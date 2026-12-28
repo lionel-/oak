@@ -1,8 +1,8 @@
 use biome_rowan::TextSize;
 use oak_db::Db;
 use oak_db::File;
-use oak_types::SemanticModel;
-use oak_types::Type;
+use oak_semantic::SemanticModel;
+use oak_semantic::Type;
 
 /// The inferred type of the innermost expression at `offset`, displayed as
 /// text, such as `"helpers.R"` or `character[?]`. `None` when no expression

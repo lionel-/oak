@@ -550,7 +550,7 @@ impl World {
 
     /// Offset of the first [`LazyUse`] of `name` in the file's current text.
     ///
-    /// [`LazyUse`]: oak_semantic::fuzz::LazyUse
+    /// [`LazyUse`]: oak_index::fuzz::LazyUse
     fn lazy_use(&self, id: FileId, name: &str) -> Option<TextSize> {
         let offset = self.spec.file(id).program.render().lazy_use(name)?;
         Some(TextSize::from(offset as u32))

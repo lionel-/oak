@@ -6,10 +6,10 @@ use aether_syntax::RSyntaxNode;
 use biome_rowan::TextRange;
 use camino::Utf8Path;
 use camino::Utf8PathBuf;
-use oak_semantic::semantic_index::SemanticDiagnostic;
-use oak_semantic::semantic_index::SemanticIndex;
+use oak_index::semantic_index::SemanticDiagnostic;
+use oak_index::semantic_index::SemanticIndex;
 #[cfg(feature = "testing")]
-use oak_semantic::value::Value;
+use oak_index::value::Value;
 
 use crate::db::notebook_by_cell;
 use crate::db::root_by_file;
@@ -560,7 +560,7 @@ fn build_semantic_index(file: File, db: &dyn Db) -> SemanticIndex {
 fn build_semantic_index_inner(file: File, db: &dyn Db) -> SemanticIndex {
     let parsed = file.parse(db);
     let resolver = SalsaImportsResolver::new(db, file);
-    oak_semantic::build_index(&parsed.tree(), resolver)
+    oak_index::build_index(&parsed.tree(), resolver)
 }
 
 fn attached_packages_cycle_result<'db>(
@@ -592,8 +592,8 @@ fn semantic_index_fallback(db: &dyn SourceDb, file: File) -> SemanticIndex {
         file.path(db),
     );
     let parsed = file.parse(db);
-    let resolver = oak_semantic::NoopImportsResolver::new(stub_declaration_table(db));
-    oak_semantic::build_index(&parsed.tree(), resolver).recovered_from_source_cycle()
+    let resolver = oak_index::NoopImportsResolver::new(stub_declaration_table(db));
+    oak_index::build_index(&parsed.tree(), resolver).recovered_from_source_cycle()
 }
 
 #[cfg(feature = "testing")]

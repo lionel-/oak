@@ -1,12 +1,12 @@
 //! Statement constructors shared by the corpus and the generator.
 
-use oak_semantic::effects::fuzz::EffectRecipe;
-use oak_semantic::effects::fuzz::SourceProvider;
-use oak_semantic::fuzz::Expr;
-use oak_semantic::fuzz::Invocation;
-use oak_semantic::fuzz::Stmt;
-use oak_semantic::semantic_index::EvalEnv;
-use oak_semantic::semantic_index::EvalTiming;
+use oak_index::effects::fuzz::EffectRecipe;
+use oak_index::effects::fuzz::SourceProvider;
+use oak_index::fuzz::Expr;
+use oak_index::fuzz::Invocation;
+use oak_index::fuzz::Stmt;
+use oak_index::semantic_index::EvalEnv;
+use oak_index::semantic_index::EvalTiming;
 
 pub(super) fn binding(name: &str) -> Stmt {
     Stmt::bind(name, Expr::Num(1))

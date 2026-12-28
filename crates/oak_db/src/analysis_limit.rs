@@ -2,7 +2,7 @@ use std::collections::hash_map::Entry;
 use std::collections::VecDeque;
 
 use biome_rowan::TextRange;
-use oak_semantic::semantic_index::ResourceDenial;
+use oak_index::semantic_index::ResourceDenial;
 use rustc_hash::FxHashMap;
 
 use crate::file_source_site::private_callers_by_target;
@@ -26,7 +26,7 @@ pub enum AnalysisLimitReason {
     /// A work limit prevented the scan from evaluating a helper call.
     /// See [`SemanticIndex::resource_denial()`].
     ///
-    /// [`SemanticIndex::resource_denial()`]: oak_semantic::semantic_index::SemanticIndex::resource_denial
+    /// [`SemanticIndex::resource_denial()`]: oak_index::semantic_index::SemanticIndex::resource_denial
     Denied(ResourceDenial),
 
     /// To break a cycle, `semantic_index()` rebuilt the file without imports
@@ -34,7 +34,7 @@ pub enum AnalysisLimitReason {
     /// `cross_file_layers()` recovered, the index is intact and this limit
     /// doesn't apply.
     ///
-    /// [`SemanticIndex::rebuilt_without_imports()`]: oak_semantic::semantic_index::SemanticIndex::rebuilt_without_imports
+    /// [`SemanticIndex::rebuilt_without_imports()`]: oak_index::semantic_index::SemanticIndex::rebuilt_without_imports
     RebuiltWithoutImports,
 }
 
@@ -80,7 +80,7 @@ impl File {
 /// A deferred reload of `file` at `call` that the scan didn't follow (see
 /// [`SemanticIndex::deferred_self_reload()`]).
 ///
-/// [`SemanticIndex::deferred_self_reload()`]: oak_semantic::semantic_index::SemanticIndex::deferred_self_reload
+/// [`SemanticIndex::deferred_self_reload()`]: oak_index::semantic_index::SemanticIndex::deferred_self_reload
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeferredReload {
     pub file: File,

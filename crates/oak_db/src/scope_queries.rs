@@ -8,11 +8,11 @@
 
 use std::sync::Arc;
 
+use oak_index::semantic_index::SymbolTable;
+use oak_index::semantic_index::Use;
+use oak_index::semantic_index::UseId;
+use oak_index::use_def_map::UseDefMap;
 use oak_index_vec::IndexVec;
-use oak_semantic::semantic_index::SymbolTable;
-use oak_semantic::semantic_index::Use;
-use oak_semantic::semantic_index::UseId;
-use oak_semantic::use_def_map::UseDefMap;
 
 use crate::scope::Scope;
 use crate::Db;

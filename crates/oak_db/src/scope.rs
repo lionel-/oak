@@ -1,9 +1,9 @@
 use aether_syntax::AnyRExpression;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
+use oak_index::semantic_index::ScopeId;
+use oak_index::semantic_index::ScopeKind;
 use oak_index_vec::Idx;
-use oak_semantic::semantic_index::ScopeId;
-use oak_semantic::semantic_index::ScopeKind;
 
 use crate::Db;
 use crate::Definition;
@@ -24,12 +24,12 @@ pub struct Scope<'db> {
     #[returns(copy)]
     pub scope_id: ScopeId,
     /// The scope's syntax range, from
-    /// [`oak_semantic::semantic_index::Scope::range()`]. Tracking the range
+    /// [`oak_index::semantic_index::Scope::range()`]. Tracking the range
     /// separately keeps offset changes out of the entity's identity.
     #[tracked]
     #[returns(copy)]
     pub range: TextRange,
-    /// From [`oak_semantic::semantic_index::Scope::kind()`]. A nested scope
+    /// From [`oak_index::semantic_index::Scope::kind()`]. A nested scope
     /// can share its parent's range, as the function scope in
     /// `local(function(x) x)` shares the `local()` scope's range, so the kind
     /// tells which syntax roots the scope.
@@ -61,7 +61,7 @@ impl<'db> Scope<'db> {
     /// Reads the whole semantic index, so a tracked query calling this reruns
     /// after every edit of the file.
     ///
-    /// [`DefinitionId`]: oak_semantic::semantic_index::DefinitionId
+    /// [`DefinitionId`]: oak_index::semantic_index::DefinitionId
     pub fn definitions(self, db: &'db dyn Db) -> Vec<Definition<'db>> {
         let file = self.file(db);
         let scope_id = self.scope_id(db);

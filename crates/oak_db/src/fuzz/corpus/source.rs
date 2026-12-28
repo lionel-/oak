@@ -1,7 +1,7 @@
 //! Named source-call and attachment scenarios.
 
-use oak_semantic::effects::fuzz::SourceProvider;
-use oak_semantic::fuzz::Invocation;
+use oak_index::effects::fuzz::SourceProvider;
+use oak_index::fuzz::Invocation;
 
 use super::file_specs;
 use super::package;

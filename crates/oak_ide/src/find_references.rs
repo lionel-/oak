@@ -15,10 +15,10 @@ use oak_db::NamespaceVisibility;
 use oak_db::Package;
 use oak_db::Resolution;
 use oak_db::RootKind;
-use oak_semantic::semantic_index::DefinitionKind;
-use oak_semantic::ScopeId;
-use oak_types::ResolvedCursor;
-use oak_types::Resolver;
+use oak_index::semantic_index::DefinitionKind;
+use oak_index::ScopeId;
+use oak_semantic::ResolvedCursor;
+use oak_semantic::Resolver;
 
 use crate::rename::ensure_editable_definitions;
 use crate::rename::ensure_editable_use;

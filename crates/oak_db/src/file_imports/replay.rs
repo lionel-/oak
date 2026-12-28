@@ -4,14 +4,14 @@
 use std::sync::Arc;
 
 use biome_rowan::TextSize;
-use oak_semantic::semantic_index::AttachRegion;
-use oak_semantic::semantic_index::ScopeId;
-use oak_semantic::semantic_index::SemanticCallKind;
-use oak_semantic::semantic_index::SemanticIndex;
-use oak_semantic::semantic_index::SourceRank;
-use oak_semantic::semantic_index::UseKind;
-use oak_semantic::source_operation::SourceSelection;
-use oak_semantic::UseId;
+use oak_index::semantic_index::AttachRegion;
+use oak_index::semantic_index::ScopeId;
+use oak_index::semantic_index::SemanticCallKind;
+use oak_index::semantic_index::SemanticIndex;
+use oak_index::semantic_index::SourceRank;
+use oak_index::semantic_index::UseKind;
+use oak_index::source_operation::SourceSelection;
+use oak_index::UseId;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 

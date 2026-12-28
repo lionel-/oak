@@ -3,10 +3,10 @@ use aether_syntax::RCall;
 use biome_rowan::AstNode;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
+use oak_index::DefinitionId;
+use oak_index::ScopeId;
+use oak_index::UseId;
 use oak_index_vec::Idx;
-use oak_semantic::DefinitionId;
-use oak_semantic::ScopeId;
-use oak_semantic::UseId;
 
 use crate::test_path::file_path;
 use crate::tests::test_db::TestDb;

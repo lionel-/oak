@@ -19,11 +19,11 @@ use oak_core::syntax_ext::delimiters_contain;
 use oak_core::syntax_ext::is_name_token;
 use oak_core::syntax_ext::last_token_before;
 use oak_core::syntax_ext::touches;
-use oak_semantic::signature::match_supplied;
-use oak_semantic::signature::supplied_name;
-use oak_semantic::signature::ArgumentMatch;
-use oak_semantic::signature::Signature;
-use oak_semantic::signature::SuppliedArgument;
+use oak_index::signature::match_supplied;
+use oak_index::signature::supplied_name;
+use oak_index::signature::ArgumentMatch;
+use oak_index::signature::Signature;
+use oak_index::signature::SuppliedArgument;
 
 use crate::help_topic::expression_topic;
 use crate::CalleeTopic;

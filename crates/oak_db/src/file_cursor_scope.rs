@@ -22,8 +22,8 @@ use biome_rowan::SyntaxResult;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use biome_rowan::TokenAtOffset;
-use oak_semantic::semantic_index::SemanticIndex;
-use oak_semantic::ScopeId;
+use oak_index::semantic_index::SemanticIndex;
+use oak_index::ScopeId;
 
 use crate::Db;
 use crate::File;

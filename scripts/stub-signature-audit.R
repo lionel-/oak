@@ -28,7 +28,7 @@ if (length(args) != 1L) {
 }
 cache <- args[[1L]]
 
-stubs_dir <- "crates/oak_semantic/src/effects/contrib"
+stubs_dir <- "crates/oak_index/src/effects/contrib"
 since <- as.Date("2022-04-22")
 
 # `args(c)` reports only `...`, and the stub has the documented default

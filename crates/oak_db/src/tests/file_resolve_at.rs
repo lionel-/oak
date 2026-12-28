@@ -1,7 +1,7 @@
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
+use oak_index::semantic_index::DefinitionKind;
 use oak_package_metadata::namespace::Namespace;
-use oak_semantic::semantic_index::DefinitionKind;
 use salsa::Setter;
 use stdext::SortedVec;
 

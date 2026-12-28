@@ -5,15 +5,15 @@ use std::sync::Arc;
 
 use biome_rowan::TextSize;
 use camino::Utf8Path;
+use oak_index::semantic_index::AttachRegion;
+use oak_index::semantic_index::ScopeId;
+use oak_index::semantic_index::SemanticCall;
+use oak_index::semantic_index::SemanticCallKind;
+use oak_index::semantic_index::SemanticIndex;
+use oak_index::semantic_index::SourceRank;
+use oak_index::semantic_index::Use;
+use oak_index::UseId;
 use oak_package_metadata::namespace::Namespace;
-use oak_semantic::semantic_index::AttachRegion;
-use oak_semantic::semantic_index::ScopeId;
-use oak_semantic::semantic_index::SemanticCall;
-use oak_semantic::semantic_index::SemanticCallKind;
-use oak_semantic::semantic_index::SemanticIndex;
-use oak_semantic::semantic_index::SourceRank;
-use oak_semantic::semantic_index::Use;
-use oak_semantic::UseId;
 use rustc_hash::FxHashMap;
 
 use crate::directory::files_in_directory;

@@ -4,9 +4,9 @@ use aether_syntax::AnyRExpression;
 use aether_syntax::RSyntaxNode;
 use oak_core::syntax_ext::function_literal;
 use oak_core::syntax_ext::RIdentifierExt;
-use oak_semantic::semantic_index::DefinitionKind;
-use oak_semantic::semantic_index::SemanticIndex;
-use oak_semantic::ScopeId;
+use oak_index::semantic_index::DefinitionKind;
+use oak_index::semantic_index::SemanticIndex;
+use oak_index::ScopeId;
 
 use crate::definition::trace_replacements_locally;
 use crate::definition::value_node;
