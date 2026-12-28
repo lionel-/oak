@@ -93,7 +93,8 @@ pub struct RenameCursor<'db> {
 #[derive(Debug)]
 pub struct RenameGroup<'db> {
     name: Name<'db>,
-    sites: Vec<NameSite>,
+    uses: Vec<NameSite>,
+    definitions: Vec<Definition<'db>>,
     parameter: Option<Definition<'db>>,
 }
 
@@ -247,30 +248,23 @@ impl<'db> RenameCursor<'db> {
         if targets.is_empty() {
             return Err(no_binding);
         }
-        let mut sites = linked_uses(db, file, name, &mut targets, &cursor)?;
+        let uses = linked_uses(db, file, name, &mut targets, &cursor)?;
         let parameter = parameter_of(db, name, &targets)?;
         // A replacement may acquire an origin only through a later use.
         if targets.iter().all(|&target| is_replacement(db, target)) {
             return Err(no_binding);
         }
-        for &target in &targets {
-            // A replacement's name is its root, which the uses already list.
-            if is_replacement(db, target) {
-                continue;
-            }
-            if let Some(range) = target.name_range(db) {
-                sites.push(NameSite {
-                    file: target.file(db),
-                    range,
-                });
-            }
-        }
-        if sites.is_empty() {
+        // A replacement's name is its root, which the uses already list.
+        let mut definitions = targets;
+        definitions
+            .retain(|&target| !is_replacement(db, target) && target.name_range(db).is_some());
+        if uses.is_empty() && definitions.is_empty() {
             return Err(no_binding);
         }
         Ok(RenameGroup {
             name,
-            sites,
+            uses,
+            definitions,
             parameter,
         })
     }
@@ -282,10 +276,22 @@ impl<'db> RenameGroup<'db> {
         self.name
     }
 
-    /// The uses and definitions, never empty, unsorted and possibly with
-    /// duplicates.
-    pub fn sites(&self) -> &[NameSite] {
-        &self.sites
+    /// The linked uses, including the roots of replacement writes. Unsorted
+    /// and possibly with duplicates.
+    pub fn uses(&self) -> &[NameSite] {
+        &self.uses
+    }
+
+    /// The linked bindings with a name range, excluding replacement writes.
+    /// A binding can have a computed name that can't be edited in place
+    /// (see [`Definition::has_computed_name()`]).
+    ///
+    /// A definition's range can also appear in [`Self::uses()`]. In
+    /// `nm <- "nm"; if (flag) assign(nm, 1); nm`, the final read links
+    /// both bindings, and the argument of `assign()` reads the first
+    /// binding while supplying the name of the second.
+    pub fn definitions(&self) -> &[Definition<'db>] {
+        &self.definitions
     }
 
     /// The parameter among the linked definitions, wherever the cursor is.

@@ -1,4 +1,5 @@
 use aether_syntax::AnyRExpression;
+use aether_syntax::AnyRValue;
 use aether_syntax::RSyntaxNode;
 use biome_rowan::AstNode;
 use biome_rowan::TextRange;
@@ -60,6 +61,29 @@ impl<'db> Definition<'db> {
         let parse = self.file(db).parse(db);
         let root = parse.tree().syntax().clone();
         Some(name_node(self.kind(db), &root)?.text_trimmed_range())
+    }
+
+    /// Whether the binding gets its name from a call argument other than a
+    /// string literal. In `assign(nm, 1)` and `assign(c("x"), 1)`, the
+    /// expression at [`Definition::name_range()`] computes the name rather
+    /// than spelling it.
+    ///
+    /// A binding operator binds the name written on its left, so `x` is not
+    /// computed in `x %<>% f()`.
+    pub fn has_computed_name(self, db: &'db dyn crate::Db) -> bool {
+        let kind = self.kind(db);
+        let DefinitionKind::Assign { node, .. } = kind else {
+            return false;
+        };
+        let root = self.file(db).parse(db).tree().syntax().clone();
+        if !matches!(node.to_node(&root), AnyRExpression::RCall(_)) {
+            return false;
+        }
+        let name = name_node(kind, &root).and_then(AnyRExpression::cast);
+        !matches!(
+            name,
+            Some(AnyRExpression::AnyRValue(AnyRValue::RStringValue(_)))
+        )
     }
 }
 

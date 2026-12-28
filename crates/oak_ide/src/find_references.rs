@@ -59,12 +59,18 @@ fn is_library_file(db: &dyn Db, file: File) -> bool {
 /// Sort current file first, then other files alphabetically by URL, with
 /// source order within each file. Deduplicates identical (file, range) pairs.
 pub(crate) fn sort_file_ranges(ranges: &mut Vec<FileRange>, db: &dyn Db, primary: File) {
-    ranges.sort_by_cached_key(|r| {
-        (
-            r.file != primary,
-            r.file.path(db).to_url().to_string(),
-            r.range.start(),
-        )
-    });
+    ranges.sort_by_cached_key(|range| file_range_key(db, primary, range));
     ranges.dedup_by(|a, b| a.file == b.file && a.range == b.range);
+}
+
+pub(crate) fn file_range_key(
+    db: &dyn Db,
+    primary: File,
+    site: &FileRange,
+) -> (bool, String, TextSize) {
+    (
+        site.file != primary,
+        site.file.path(db).to_url().to_string(),
+        site.range.start(),
+    )
 }

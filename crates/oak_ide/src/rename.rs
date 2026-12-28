@@ -18,7 +18,7 @@ use oak_semantic::RenameCursor;
 use oak_semantic::RenameGroup;
 use oak_semantic::SemanticModel;
 
-use crate::find_references::sort_file_ranges;
+use crate::find_references::file_range_key;
 use crate::parameter_callers::ParameterRename;
 use crate::FileRange;
 use crate::RenameEdit;
@@ -177,15 +177,27 @@ fn group_edits(
     group: &RenameGroup,
     new_name: &RName,
 ) -> anyhow::Result<Vec<RenameEdit>> {
-    let mut sites: Vec<FileRange> = group.sites().iter().copied().map(FileRange::from).collect();
+    let mut sites: Vec<_> = group
+        .uses()
+        .iter()
+        .copied()
+        .map(EditSite::from_use)
+        .collect();
+    sites.extend(
+        group
+            .definitions()
+            .iter()
+            .filter_map(|&definition| EditSite::from_definition(db, definition)),
+    );
     if let Some(parameter) = group.parameter() {
-        sites.extend(caller_argument_names(db, parameter, new_name)?);
+        let names = caller_argument_names(db, parameter, new_name)?;
+        sites.extend(names.into_iter().map(EditSite::from_use));
     }
-    sort_file_ranges(&mut sites, db, file);
+    merge_edit_sites(&mut sites, db, file);
 
     // A package namespace can link a definition in the cursor's file to a
     // use in a file that reloads itself, even without a `source()` edge.
-    for site in &sites {
+    for EditSite { site, .. } in &sites {
         check_deferred_reload(db, site.file)?;
     }
 
@@ -193,6 +205,7 @@ fn group_edits(
     // outside a captured argument can still change the code R captures.
     if let Some(site) = sites
         .iter()
+        .map(|edit| &edit.site)
         .find(|site| site.file.overlaps_also_captured(db, site.range))
     {
         let location = site_location(db, site.file, Some(site.range));
@@ -208,15 +221,58 @@ fn group_edits(
     // leave it under the old name while renaming its uses.
     sites
         .into_iter()
-        .map(|site| {
-            let delimiter = editable_delimiter(db, group.name(), site.file, site.range)?;
+        .map(|edit| {
+            let delimiter = editable_delimiter(db, group.name(), &edit)?;
             Ok(RenameEdit {
-                file: site.file,
-                range: site.range,
+                file: edit.site.file,
+                range: edit.site.range,
                 new_text: render(delimiter, new_name),
             })
         })
         .collect()
+}
+
+struct EditSite {
+    site: FileRange,
+    /// Whether a linked definition computes its name here, as in
+    /// `assign(nm, 1)`. The text at the site can't show this: the same `nm`
+    /// is an ordinary use when the rename starts from the variable `nm`.
+    has_computed_name: bool,
+}
+
+impl EditSite {
+    fn from_use(site: impl Into<FileRange>) -> Self {
+        Self {
+            site: site.into(),
+            has_computed_name: false,
+        }
+    }
+
+    /// `None` for an import, which has no name at its binding site.
+    fn from_definition(db: &dyn Db, definition: Definition) -> Option<Self> {
+        Some(Self {
+            site: FileRange {
+                file: definition.file(db),
+                range: definition.name_range(db)?,
+            },
+            has_computed_name: definition.has_computed_name(db),
+        })
+    }
+}
+
+/// A range can be both a use and a computed definition. In
+/// `nm <- "nm"; if (flag) assign(nm, 1); nm`, the final read links both
+/// bindings. The use of `nm` in `assign()` must not hide the computed
+/// definition at the same range, which prevents the rename.
+fn merge_edit_sites(sites: &mut Vec<EditSite>, db: &dyn Db, primary: File) {
+    sites.sort_by_cached_key(|edit| file_range_key(db, primary, &edit.site));
+    sites.dedup_by(|next, kept| {
+        let is_same = next.site == kept.site;
+        if is_same {
+            kept.has_computed_name |= next.has_computed_name;
+        }
+        is_same
+    });
 }
 
 fn caller_argument_names(
@@ -290,15 +346,16 @@ fn render(delimiter: Option<char>, new_name: &RName) -> String {
 
 /// The quote to keep for a string site, or `None` for an identifier.
 /// Errors when the site isn't a name that `render()` can rewrite in place.
-fn editable_delimiter(
-    db: &dyn Db,
-    name: Name,
-    file: File,
-    range: TextRange,
-) -> anyhow::Result<Option<char>> {
+fn editable_delimiter(db: &dyn Db, name: Name, edit: &EditSite) -> anyhow::Result<Option<char>> {
+    let FileRange { file, range } = edit.site;
     let text = &file.source_text(db)[range];
     let location = || site_location(db, file, Some(range));
-    match file.name_spelling_at(db, range) {
+    let spelling = if edit.has_computed_name {
+        None
+    } else {
+        file.name_spelling_at(db, range)
+    };
+    match spelling {
         Some(NameSpelling::ReplacementCall) => {
             let name = name.text(db);
             let location = location();
@@ -340,11 +397,11 @@ fn renamable_at<'db>(
     // rewritten, so the client doesn't ask for a new name in vain. `rename()`
     // still checks every site, including definitions this lookup doesn't
     // reach.
-    for def in cursor.definitions() {
-        let Some(name_range) = def.name_range(db) else {
+    for &definition in cursor.definitions() {
+        let Some(edit) = EditSite::from_definition(db, definition) else {
             continue;
         };
-        editable_delimiter(db, cursor.name(), def.file(db), name_range)?;
+        editable_delimiter(db, cursor.name(), &edit)?;
     }
     check_analysis_limit(db)?;
     check_deferred_reload(db, file)?;

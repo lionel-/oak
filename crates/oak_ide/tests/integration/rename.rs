@@ -23,10 +23,12 @@ use oak_package_metadata::namespace::Namespace;
 use salsa::Setter;
 use url::Url;
 
+use crate::support::add_library_package;
 use crate::support::add_workspace_package;
 use crate::support::default_package;
 use crate::support::edit_pairs;
 use crate::support::edit_ranges;
+use crate::support::edited_text;
 use crate::support::install_library_package;
 use crate::support::install_workspace_package;
 use crate::support::offset;
@@ -414,6 +416,175 @@ fn test_rename_refuses_computed_assign_name_in_another_file() {
     assert_eq!(
         err.to_string(),
         "Can't rename: the symbol is bound by a computed name (`c(\"x\")`) at helpers.R:1:8."
+    );
+}
+
+/// In `nm <- "x"; assign(nm, 1)`, Oak refuses to rename `x` because its
+/// name is computed. Renaming `nm` changes the variable that holds the
+/// name without changing which name `assign()` binds.
+#[test]
+fn test_rename_distinguishes_a_computed_name_from_the_variable_that_holds_it() {
+    let refused = |text: &str, location: &str| {
+        Err(format!(
+            "Can't rename: the symbol is bound by a computed name (`{text}`) at {location}."
+        ))
+    };
+    let edited = |text: &str| Ok(String::from(text));
+    // `^` marks the cursor.
+    let rows = [
+        ("nm <- 'x'; assign(nm, 1); ^x", refused("nm", "test.R:1:19")),
+        (
+            "nm <- 'x'; delayedAssign(nm, 1); ^x",
+            refused("nm", "test.R:1:26"),
+        ),
+        (
+            "nm <- 'x'; base::assign(nm, 1); ^x",
+            refused("nm", "test.R:1:25"),
+        ),
+        (
+            "`n m` <- 'x'; assign(`n m`, 1); ^x",
+            refused("`n m`", "test.R:1:22"),
+        ),
+        // The argument reads the earlier binding of `nm`. The final `nm`
+        // reads the binding created by `assign()`.
+        (
+            "nm <- 'nm'; assign(nm, 1); ^nm",
+            refused("nm", "test.R:1:20"),
+        ),
+        (
+            "^nm <- 'x'; assign(nm, 1); x",
+            edited("g <- 'x'; assign(g, 1); x"),
+        ),
+        (
+            "nm <- 'x'; assign(^nm, 1); x",
+            edited("g <- 'x'; assign(g, 1); x"),
+        ),
+        ("assign('x', 1); ^x", edited("assign('g', 1); g")),
+        (
+            "delayedAssign(\"x\", 1); ^x",
+            edited("delayedAssign(\"g\", 1); g"),
+        ),
+        (
+            "base::assign('x', 1); ^x",
+            edited("base::assign('g', 1); g"),
+        ),
+        // `%<>%` binds the name written on its left.
+        (
+            "library(magrittr); x %<>% f(); ^x",
+            edited("library(magrittr); g %<>% f(); g"),
+        ),
+    ];
+    for (marked, expected) in rows {
+        let mut db = OakDatabase::new();
+        add_library_package(&mut db, "magrittr", "export(`%<>%`)", &[]);
+        let cursor = offset(marked.find('^').unwrap() as u32);
+        let file = upsert(&mut db, "test.R", &marked.replacen('^', "", 1));
+
+        let prepared = prepare_rename(&db, file, cursor).map(|_| ());
+        let actual = rename(&db, file, cursor, "g").map(|edits| edited_text(&db, file, &edits));
+        assert_eq!(
+            (marked, prepared.map_err(|err| err.to_string())),
+            (marked, expected.clone().map(|_| ()))
+        );
+        assert_eq!(
+            (marked, actual.map_err(|err| err.to_string())),
+            (marked, expected)
+        );
+    }
+}
+
+#[test]
+fn test_rename_refuses_a_computed_name_that_is_also_a_linked_use() {
+    // The final `nm` may read either binding, so it links them. The argument
+    // of `assign()` is then both a use of the first and the computed name of
+    // the second. The first `nm` doesn't reach the second binding itself, so
+    // only the search for linked uses finds the computed name.
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "test.R", "nm <- 'nm'; if (flag) assign(nm, 1); nm");
+    assert!(prepare_rename(&db, file, offset(0)).unwrap().is_some());
+    assert_eq!(
+        rename(&db, file, offset(0), "g").unwrap_err().to_string(),
+        "Can't rename: the symbol is bound by a computed name (`nm`) at test.R:1:30."
+    );
+}
+
+/// The left `x` of `x %<>% f()` reads the earlier binding and binds the
+/// new one. Rename doesn't link the two. Starting from the first `x`
+/// leaves the final read unchanged, while starting from the final `x`
+/// leaves the initial assignment unchanged.
+#[test]
+#[ignore = "known gap: rename doesn't link a `%<>%` binding to the binding its left operand reads"]
+fn test_rename_links_both_sides_of_a_binding_operator() {
+    let source = "library(magrittr); x <- 1; x %<>% f(); x";
+    let mut db = OakDatabase::new();
+    add_library_package(&mut db, "magrittr", "export(`%<>%`)", &[]);
+    let file = upsert(&mut db, "test.R", source);
+    let actual: Vec<_> = source
+        .match_indices("x")
+        .map(|(start, _)| {
+            let edits = rename(&db, file, offset(start as u32), "g").unwrap();
+            edited_text(&db, file, &edits)
+        })
+        .collect();
+    assert_eq!(actual, vec!["library(magrittr); g <- 1; g %<>% f(); g"; 3]);
+}
+
+#[test]
+fn test_rename_finds_no_binding_behind_an_alias_of_assign() {
+    // Oak doesn't recognize the assignment through `set()`, so neither
+    // call supplies a binding for the final `x`.
+    for source in [
+        "set <- assign; nm <- 'x'; set(nm, 1); x",
+        "set <- assign; set('x', 1); x",
+    ] {
+        let mut db = OakDatabase::new();
+        let file = upsert(&mut db, "test.R", source);
+        let cursor = offset(source.rfind('x').unwrap() as u32);
+        let err = rename(&db, file, cursor, "g").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Can't rename: symbol has no binding in the workspace."
+        );
+    }
+}
+
+#[test]
+fn test_rename_refuses_a_computed_name_linked_from_another_file() {
+    // Only the escaped call links the two files' bindings, so the refusal
+    // depends on the cursor's search reaching `h.R`.
+    let mut db = OakDatabase::new();
+    let main = upsert(&mut db, "main.R", "`a b` <- function() 42; source('h.R')");
+    let source = r#"nm <- "a\ b"; if (flag) assign(nm, function() 42); "a\ b"()"#;
+    let helpers = upsert(&mut db, "h.R", source);
+    place_in_workspace_scripts(&mut db, vec![main, helpers]);
+
+    let refused = "Can't rename: the symbol is bound by a computed name (`nm`) at h.R:1:32.";
+    let call = offset(source.rfind("\"a").unwrap() as u32);
+    for (file, cursor) in [(main, offset(0)), (helpers, call)] {
+        let err = rename(&db, file, cursor, "g").unwrap_err();
+        assert_eq!(err.to_string(), refused);
+    }
+    // The definition in `main.R` doesn't reach the computed name on its own.
+    assert!(prepare_rename(&db, main, offset(0)).unwrap().is_some());
+    let err = prepare_rename(&db, helpers, call).unwrap_err();
+    assert_eq!(err.to_string(), refused);
+}
+
+#[test]
+fn test_rename_reports_the_first_site_it_cannot_edit() {
+    let first = |source: &str| {
+        let mut db = OakDatabase::new();
+        let file = upsert(&mut db, "test.R", source);
+        let cursor = offset(source.rfind('x').unwrap() as u32);
+        rename(&db, file, cursor, "g").unwrap_err().to_string()
+    };
+    assert_eq!(
+        first("nm <- 'x'; assign(r\"(x)\", 1); if (flag) assign(nm, 2); x"),
+        "Can't rename: the symbol at test.R:1:19 is written as a raw string (`r\"(x)\"`)."
+    );
+    assert_eq!(
+        first("nm <- 'x'; assign(nm, 2); if (flag) assign(r\"(x)\", 1); x"),
+        "Can't rename: the symbol is bound by a computed name (`nm`) at test.R:1:19."
     );
 }
 

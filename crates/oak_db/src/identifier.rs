@@ -142,10 +142,13 @@ impl<'db> File {
         Some((name, range, defs))
     }
 
-    /// How to spell a replacement for the name at `range`, when `range` is
-    /// exactly one name token. Computed names return `None` because
-    /// their definition ranges cover expressions, such as `c("x")` in
-    /// `assign(c("x"), 1)`.
+    /// How to spell a replacement for the name at `range`, or `None` when
+    /// `range` isn't exactly one name token.
+    ///
+    /// The token alone doesn't tell which name an edit there would change.
+    /// `nm` in `assign(nm, 1)` spells the variable `nm`, not the name that
+    /// the call binds. For a definition, also check
+    /// [`Definition::has_computed_name()`].
     pub fn name_spelling_at(self, db: &'db dyn Db, range: TextRange) -> Option<NameSpelling> {
         let root = self.parse(db).syntax();
         let token = root.token_at_offset(range.start()).right_biased()?;
