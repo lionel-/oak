@@ -18,7 +18,6 @@ use crate::load_context::search_path_kind;
 use crate::load_context::LoadKind;
 use crate::load_context::SearchPathTail;
 use crate::search::attach_closure;
-use crate::search::DEFAULT_SEARCH_PATH_PACKAGES;
 use crate::Db;
 use crate::File;
 use crate::Package;
@@ -130,10 +129,9 @@ impl Gate<'_, '_> {
         }
     }
 
-    /// Check namespace metadata and effects the resolver could not follow,
-    /// which the lowered layers cannot account for on their own. As in
-    /// [`File::inherited_layers()`], a fixed load order ends inheritance
-    /// from files that source the current file.
+    /// Check this file and its inherited contexts for gaps the lookup layers
+    /// omit, such as conditional imports and dynamic attaches. Follow the
+    /// same sourcing files as [`File::inherited_layers()`].
     fn contexts(&mut self, view: CollationView) {
         let db = self.db;
         let mut pending = vec![self.file];
@@ -156,8 +154,8 @@ impl Gate<'_, '_> {
                 // A name that lookup misses may come from the helper's
                 // frame, even in a file that `target` sources in turn.
                 self.complete &= !private_callers_by_target(db).contains_key(&target);
-                pending.extend(target.sourced_by(db));
             }
+            pending.extend(target.sourcing_context_files(db));
         }
     }
 
@@ -227,8 +225,8 @@ impl Gate<'_, '_> {
         }
     }
 
-    /// [`SearchPathTail::layers()`] skips packages missing from the index.
-    /// A missing index entry does not establish that the package is absent.
+    /// Except for `base`, lookup skips unindexed default packages. An
+    /// installed package missing from the index may still supply a name.
     fn tail(&mut self, tail: SearchPathTail) {
         if self.checked_tails.contains(&tail) {
             return;
@@ -237,12 +235,8 @@ impl Gate<'_, '_> {
         let db = self.db;
         let environment = tail.environment();
         self.complete &= environment.library_readiness(db).libraries.is_some();
-        let names: &[&str] = match tail {
-            SearchPathTail::Base(_) => &["base"],
-            SearchPathTail::Default(_) => &DEFAULT_SEARCH_PATH_PACKAGES,
-        };
-        for &name in names {
-            if let Some(package) = environment.package_by_name(db, name) {
+        for (name, package) in tail.packages(db) {
+            if let Some(package) = package {
                 self.package(package, true);
                 continue;
             }

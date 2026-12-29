@@ -31,6 +31,7 @@ mod inputs;
 mod lazy_use;
 mod library_readiness;
 mod lookup_cost;
+mod lookup_inputs;
 mod lookup_readers;
 mod lookup_scaling;
 mod lookup_walk;

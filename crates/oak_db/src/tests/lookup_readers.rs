@@ -39,15 +39,15 @@ pub(super) const STATS: Library = (
 /// [`positions()`] gives them, suppliers as [`describe()`] gives them, and
 /// paths by their sourcing file (`own` for the file's own context).
 #[derive(Debug, PartialEq, Eq)]
-struct Readers {
+pub(super) struct Readers {
     goto: Vec<String>,
-    paths: Vec<(String, Vec<String>)>,
+    pub(super) paths: Vec<(String, Vec<String>)>,
     uncertain_attach: bool,
     packages: Vec<String>,
     supplying_package: Option<String>,
 }
 
-fn readers(db: &TestDb, file: File, offset: TextSize) -> Readers {
+pub(super) fn readers(db: &TestDb, file: File, offset: TextSize) -> Readers {
     let report = file.suppliers_at(db, offset).unwrap();
     Readers {
         goto: positions(db, &file.resolve_at(db, offset)),

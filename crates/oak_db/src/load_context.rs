@@ -208,6 +208,20 @@ impl SearchPathTail {
         self.kind().attached_names()
     }
 
+    /// The names from [`SearchPathTail::attached_names()`] in lookup order,
+    /// paired with their packages. Keep names missing from the environment's
+    /// index so callers can distinguish an unindexed package from one that
+    /// isn't on the search path.
+    pub(crate) fn packages(
+        self,
+        db: &dyn SourceDb,
+    ) -> impl Iterator<Item = (&'static str, Option<Package>)> + '_ {
+        let environment = self.environment();
+        self.attached_names()
+            .iter()
+            .map(move |&name| (name, environment.package_by_name(db, name)))
+    }
+
     pub(crate) fn environment(self) -> Environment {
         match self {
             SearchPathTail::Base(environment) | SearchPathTail::Default(environment) => environment,

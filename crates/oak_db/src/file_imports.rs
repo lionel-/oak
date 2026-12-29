@@ -673,17 +673,12 @@ impl<'a> OwnAttaches<'a> {
 impl SearchPathTail {
     fn expand(self, db: &dyn SourceDb) -> Vec<ResolutionLayer> {
         count_work!(TailExpansion);
-        let environment = self.environment();
-        let names = self.attached_names();
-        let mut layers = Vec::with_capacity(names.len());
-        for &name in names {
-            if name == "base" {
-                layers.push(ResolutionLayer::base(db, environment));
-            } else if let Some(package) = environment.package_by_name(db, name) {
-                layers.push(ResolutionLayer::Import(ImportLayer::Package(package)));
-            }
-        }
-        layers
+        self.packages(db)
+            .filter_map(|(name, package)| match name {
+                "base" => Some(ResolutionLayer::Base(package)),
+                _ => package.map(|package| ResolutionLayer::Import(ImportLayer::Package(package))),
+            })
+            .collect()
     }
 }
 
