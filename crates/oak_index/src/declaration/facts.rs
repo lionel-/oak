@@ -288,6 +288,17 @@ impl Declaration {
             .filter(|entry| entry.tag == Some(Tag::PackageName))
             .map(|entry| entry.formal)
     }
+
+    /// Whether completing a function for the formal at `index` should insert
+    /// its name alone, `mean` rather than `mean()`: `MatchFun()` looks the
+    /// name up, or the formal is tagged `BareName`.
+    pub fn prefers_bare_name(&self, index: usize) -> bool {
+        self.lookups()
+            .any(|(formal, lookup)| formal.index() == index && lookup == Lookup::MatchFun) ||
+            self.arguments
+                .iter()
+                .any(|entry| entry.formal.index() == index && entry.tag == Some(Tag::BareName))
+    }
 }
 
 /// How one statement uses a formal. This one classification drives both the

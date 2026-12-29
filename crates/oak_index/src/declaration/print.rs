@@ -15,7 +15,6 @@ use crate::declaration::Operand;
 use crate::declaration::Operation;
 use crate::declaration::QualifiedOperation;
 use crate::declaration::Statement;
-use crate::declaration::Tag;
 use crate::declaration::TypeExpr;
 use crate::effects::DirWalk;
 use crate::effects::SourceTarget;
@@ -58,8 +57,8 @@ impl fmt::Display for Declaration {
                 f.write_str(", ")?;
             }
             write!(f, "{} = ", self.formal_text(entry.formal))?;
-            if let Some(Tag::PackageName) = entry.tag {
-                f.write_str("PackageName")?;
+            if let Some(tag) = entry.tag {
+                f.write_str(tag.name())?;
                 if entry.ty.is_some() {
                     f.write_str(" + ")?;
                 }

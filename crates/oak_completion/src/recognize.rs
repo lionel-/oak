@@ -3,6 +3,8 @@
 //! All rules about which completions apply at a position live here, so the
 //! code that builds items reads the context and never the syntax tree.
 
+use std::cell::Cell;
+
 use aether_syntax::AnyRExpression;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
@@ -20,11 +22,12 @@ use oak_core::syntax_ext::delimiters_contain;
 use oak_core::syntax_ext::is_name_token;
 use oak_core::syntax_ext::last_token_before;
 use oak_core::syntax_ext::touches;
+use oak_db::Db;
 use oak_db::File;
 use oak_db::NamespaceVisibility;
-use oak_db::SourceDb;
 use oak_ide::ArgumentPosition;
 use oak_ide::CallSite;
+use oak_ide::ResolvedCall;
 use oak_ide::call_site;
 use oak_ide::enclosing_call;
 
@@ -40,8 +43,11 @@ use crate::context::StringToken;
 use crate::context::SubsetOperator;
 use crate::context::SubsetSite;
 use crate::context::TypedText;
+use crate::enclosing_call::any_pending;
+use crate::name_usage::PrefersBareName;
 use crate::name_usage::Qualified;
 use crate::name_usage::name_usage;
+use crate::name_usage::no_name;
 use crate::syntax::innermost_container;
 use crate::syntax::newline_before;
 use crate::syntax::selector_name;
@@ -49,24 +55,54 @@ use crate::syntax::selector_name;
 /// Recognizes the completion context at `offset` in `file`. `trigger` is the
 /// character that triggered the request, if any.
 ///
+/// Where the completed expression would supply an argument directly,
+/// recognition looks up the callee to decide whether to insert a function's
+/// name or a call ([`NameUsage::reference`](crate::NameUsage::reference)).
+///
 /// Returns `None` where nothing should be completed: in a comment that isn't
 /// roxygen, after a lone `:` (usually the start of `::`), in the package name
 /// of `pkg::name`, after `pkg::` and same-line whitespace, and after `$` or `@`
 /// without an object.
 pub fn recognize(
-    db: &dyn SourceDb,
+    db: &dyn Db,
     file: File,
     offset: TextSize,
     trigger: Option<char>,
 ) -> Option<CompletionContext> {
+    recognize_with_call(db, file, offset, trigger).map(|(context, _)| context)
+}
+
+/// Like [`recognize()`], with the call whose callee recognition looked up, if
+/// any, so that a caller that goes on to build items doesn't look it up again.
+pub(crate) fn recognize_with_call(
+    db: &dyn Db,
+    file: File,
+    offset: TextSize,
+    trigger: Option<char>,
+) -> Option<(CompletionContext, Option<ResolvedCall<'_>>)> {
     let root = file.syntax_tree(db);
-    recognize_in(&root, offset, trigger)
+    let resolved = Cell::new(None);
+    let mut context = recognize_in(&root, offset, trigger, &|call| {
+        let Some(site) = call_site(call, offset) else {
+            return false;
+        };
+        let call_lookup = site.resolve(db, file);
+        let prefers_bare_name = call_lookup.active_argument_prefers_bare_name(call);
+        resolved.set(Some(call_lookup));
+        prefers_bare_name
+    })?;
+    let resolved = resolved.into_inner();
+    context.callee_unsettled = resolved
+        .as_ref()
+        .is_some_and(|call| any_pending(db, call.packages()));
+    Some((context, resolved))
 }
 
 fn recognize_in(
     root: &RSyntaxNode,
     offset: TextSize,
     trigger: Option<char>,
+    prefers_bare_name: PrefersBareName,
 ) -> Option<CompletionContext> {
     if offset > root.text_range_with_trivia().end() {
         return None;
@@ -85,6 +121,7 @@ fn recognize_in(
             root.first_token().as_ref(),
             None,
             offset,
+            prefers_bare_name,
         ));
     };
 
@@ -96,11 +133,11 @@ fn recognize_in(
 
     match last.kind() {
         RSyntaxKind::COLON2 | RSyntaxKind::COLON3 => {
-            return namespace_after_operator(&last, offset);
+            return namespace_after_operator(&last, offset, prefers_bare_name);
         },
         RSyntaxKind::DOLLAR | RSyntaxKind::AT => {
             let extract = last.parent().and_then(RExtractExpression::cast)?;
-            return extract_context(&extract, None, &last, offset);
+            return extract_context(&extract, None, &last, offset, prefers_bare_name);
         },
         RSyntaxKind::COLON if offset == last.text_trimmed_range().end() => return None,
         _ => {},
@@ -114,10 +151,10 @@ fn recognize_in(
 
     if let Some(name) = &name {
         if let Some(namespace) = namespace_of_name(name) {
-            return namespace_context(&namespace, Some(name), offset);
+            return namespace_context(&namespace, Some(name), offset, prefers_bare_name);
         }
         if let Some(extract) = extract_of_member(name) {
-            return extract_context(&extract, Some(name), &last, offset);
+            return extract_context(&extract, Some(name), &last, offset, prefers_bare_name);
         }
     }
 
@@ -126,6 +163,7 @@ fn recognize_in(
         last.next_token().as_ref(),
         name.as_ref(),
         offset,
+        prefers_bare_name,
     ))
 }
 
@@ -179,13 +217,14 @@ fn comment_context(comment: &Comment, offset: TextSize) -> Option<CompletionCont
     });
 
     Some(CompletionContext {
+        callee_unsettled: false,
         kind: ContextKind::Roxygen {
             typed_tag: typed.as_ref().map(|typed| typed.text.clone()),
         },
         cursor: CursorFacts {
             offset,
             typed,
-            name: name_usage(None, None, None, None, offset),
+            name: no_name(offset),
         },
     })
 }
@@ -248,6 +287,7 @@ fn string_context(
     };
 
     CompletionContext {
+        callee_unsettled: false,
         kind: ContextKind::String(StringContext {
             token,
             site,
@@ -256,7 +296,7 @@ fn string_context(
         cursor: CursorFacts {
             offset,
             typed: None,
-            name: name_usage(None, None, None, None, offset),
+            name: no_name(offset),
         },
     }
 }
@@ -327,6 +367,7 @@ fn subset_object(arguments: &RSyntaxNode) -> Option<AnyRExpression> {
 fn namespace_after_operator(
     operator: &RSyntaxToken,
     offset: TextSize,
+    prefers_bare_name: PrefersBareName,
 ) -> Option<CompletionContext> {
     if offset != operator.text_trimmed_range().end() {
         if newline_before(operator, offset) {
@@ -335,13 +376,14 @@ fn namespace_after_operator(
                 operator.next_token().as_ref(),
                 None,
                 offset,
+                prefers_bare_name,
             ));
         }
         return None;
     }
 
     let namespace = operator.parent().and_then(RNamespaceExpression::cast)?;
-    namespace_context(&namespace, None, offset)
+    namespace_context(&namespace, None, offset, prefers_bare_name)
 }
 
 /// The namespace expression whose package or name is `name`, or which an
@@ -389,6 +431,7 @@ fn namespace_context(
     namespace: &RNamespaceExpression,
     name: Option<&RSyntaxToken>,
     offset: TextSize,
+    prefers_bare_name: PrefersBareName,
 ) -> Option<CompletionContext> {
     let package = namespace.left().ok()?;
     let operator = namespace.operator().ok()?;
@@ -405,6 +448,7 @@ fn namespace_context(
     };
 
     Some(CompletionContext {
+        callee_unsettled: false,
         kind: ContextKind::Namespace {
             package: selector_name(&package),
             visibility,
@@ -418,6 +462,7 @@ fn namespace_context(
                 None,
                 None,
                 offset,
+                prefers_bare_name,
             ),
         },
     })
@@ -445,6 +490,7 @@ fn extract_context(
     name: Option<&RSyntaxToken>,
     last: &RSyntaxToken,
     offset: TextSize,
+    prefers_bare_name: PrefersBareName,
 ) -> Option<CompletionContext> {
     let object = extract.left().ok()?;
     let operator_token = extract.operator().ok()?;
@@ -469,6 +515,7 @@ fn extract_context(
     let qualified = member_follows.then(|| Qualified::extract(extract));
 
     Some(CompletionContext {
+        callee_unsettled: false,
         kind: ContextKind::Extract {
             object: object.syntax().text_trimmed().to_string(),
             operator,
@@ -477,7 +524,14 @@ fn extract_context(
         cursor: CursorFacts {
             offset,
             typed: name.map(|name| typed_text(name, offset)),
-            name: name_usage(name, qualified.as_ref(), Some(last), None, offset),
+            name: name_usage(
+                name,
+                qualified.as_ref(),
+                Some(last),
+                None,
+                offset,
+                prefers_bare_name,
+            ),
         },
     })
 }
@@ -489,15 +543,17 @@ fn general_context(
     next: Option<&RSyntaxToken>,
     name: Option<&RSyntaxToken>,
     offset: TextSize,
+    prefers_bare_name: PrefersBareName,
 ) -> CompletionContext {
     let cursor = CursorFacts {
         offset,
         typed: name.map(|name| typed_text(name, offset)),
-        name: name_usage(name, None, last, next, offset),
+        name: name_usage(name, None, last, next, offset, prefers_bare_name),
     };
 
     let Some(last) = last else {
         return CompletionContext {
+            callee_unsettled: false,
             kind: ContextKind::General(GeneralContext {
                 call: None,
                 subset: None,
@@ -515,6 +571,7 @@ fn general_context(
     let names = names_apply(last, name, call.as_ref(), offset);
 
     CompletionContext {
+        callee_unsettled: false,
         kind: ContextKind::General(GeneralContext {
             call,
             subset,

@@ -66,16 +66,16 @@ impl EnclosingCall {
     pub(crate) fn new(
         db: &dyn Db,
         file: File,
-        call: ResolvedCall<'_, '_>,
+        call: ResolvedCall<'_>,
         accepts_formals: bool,
         retry: &mut RetryReasons,
     ) -> Self {
-        let site = call.site();
+        let site = call.site().clone();
         if !accepts_formals {
             let lookup = call.documentation();
             retry.packages_unsettled |= any_pending(db, lookup.packages());
             return Self {
-                site: site.clone(),
+                site,
                 owner: lookup.owner().clone(),
                 formals: Formals::NotAccepted,
                 documentation: ItemDocumentation::Undocumented,
@@ -112,7 +112,7 @@ impl EnclosingCall {
         };
 
         Self {
-            site: site.clone(),
+            site,
             owner,
             formals,
             documentation,
@@ -203,6 +203,6 @@ impl EnclosingCall {
     }
 }
 
-fn any_pending(db: &dyn Db, packages: &[Package]) -> bool {
+pub(crate) fn any_pending(db: &dyn Db, packages: &[Package]) -> bool {
     packages.iter().any(|package| package.is_pending(db))
 }

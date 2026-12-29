@@ -8,8 +8,9 @@
 # is synthetic (see its declaration).
 #
 # The generated signatures are checked against every release from R 4.2.0 to
-# 4.6.2. The formals the declarations read have the same names, positions and
-# defaults in all of them.
+# 4.6.2, except those with `BareName` tags, which are checked against R 4.3.1,
+# 4.4.1 and 4.5.2. The formals the declarations read have the same names,
+# positions and defaults in all of them.
 # In R 4.4.0, `source()` gained `catch.aborts` and `Reduce()` gained
 # `simplify`, both after the formals read here.
 
@@ -342,6 +343,36 @@ Vectorize <- function(
     declare(oak({
         MatchFun(.(method))
     }))
+}
+
+args <- function(name) {
+    declare(oak(name = BareName))
+}
+
+formals <- function(fun = sys.function(sys.parent()), envir = parent.frame()) {
+    declare(oak(fun = BareName))
+}
+
+debug <- function(fun, text = "", condition = NULL, signature = NULL) {
+    declare(oak(fun = BareName))
+}
+
+debugonce <- function(fun, text = "", condition = NULL, signature = NULL) {
+    declare(oak(fun = BareName))
+}
+
+# `tracer` and `exit` take a function or an unevaluated expression.
+trace <- function(
+    what,
+    tracer,
+    exit,
+    at,
+    print,
+    signature,
+    where = topenv(parent.frame()),
+    edit = FALSE
+) {
+    declare(oak(what = BareName, tracer = BareName, exit = BareName))
 }
 
 UseMethod <- function(generic, object) {

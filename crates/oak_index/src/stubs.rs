@@ -59,6 +59,7 @@ const STUBS: &[(&str, &str)] = &[
     ("shiny", include_str!("effects/contrib/shiny.ty.R")),
     ("targets", include_str!("effects/contrib/targets.ty.R")),
     ("testthat", include_str!("effects/contrib/testthat.ty.R")),
+    ("utils", include_str!("effects/contrib/utils.ty.R")),
     ("withr", include_str!("effects/contrib/withr.ty.R")),
 ];
 

@@ -19,9 +19,11 @@ use oak_core::syntax_ext::delimiters_contain;
 use oak_core::syntax_ext::is_name_token;
 use oak_core::syntax_ext::last_token_before;
 use oak_core::syntax_ext::touches;
+use oak_index::signature::match_every_expansion;
 use oak_index::signature::match_supplied;
 use oak_index::signature::supplied_name;
 use oak_index::signature::ArgumentMatch;
+use oak_index::signature::CallArguments;
 use oak_index::signature::Signature;
 use oak_index::signature::SuppliedArgument;
 
@@ -95,11 +97,7 @@ impl CallSite {
                 None => SuppliedArgument::Positional,
             })
             .collect();
-        // In `f(1, |)` the list has no argument after the comma yet.
-        let active = self.active.min(supplied.len());
-        if active == supplied.len() {
-            supplied.push(SuppliedArgument::Positional);
-        }
+        let active = self.supply_active(&mut supplied);
 
         match match_supplied(signature, &supplied).arguments()[active] {
             ArgumentMatch::Formal { index, .. } => Some(ActiveFormal::Matched(index)),
@@ -122,6 +120,36 @@ impl CallSite {
             ArgumentMatch::Unused |
             ArgumentMatch::Unknown => None,
         }
+    }
+
+    /// The formal that [`match_every_expansion()`] establishes for the
+    /// argument at the cursor, for every expansion R accepts.
+    ///
+    /// `written` identifies arguments that expand. [`Self::active_formal()`]
+    /// treats `...` as one argument and uses its written name, if any,
+    /// even though R ignores the name in `x = ...`. So in
+    /// `f(x = ..., x = 1)`, it takes the last argument for a repeated name.
+    pub(crate) fn formal_in_every_expansion(
+        &self,
+        signature: &Signature,
+        written: &CallArguments,
+    ) -> Option<usize> {
+        let mut supplied = written.supplied();
+        let active = self.supply_active(&mut supplied);
+        match match_every_expansion(signature, &supplied).arguments()[active] {
+            ArgumentMatch::Formal { index, .. } => Some(index),
+            _ => None,
+        }
+    }
+
+    /// The index of the argument at the cursor in `supplied`. In `f(|)`,
+    /// the argument list is empty, so match a positional argument there.
+    fn supply_active(&self, supplied: &mut Vec<SuppliedArgument>) -> usize {
+        let active = self.active.min(supplied.len());
+        if active == supplied.len() {
+            supplied.push(SuppliedArgument::Positional);
+        }
+        active
     }
 }
 

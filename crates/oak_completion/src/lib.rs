@@ -2,10 +2,12 @@
 //!
 //! [completions()] answers a request in three stages. [recognize()] reads the
 //! syntax tree at the cursor and returns a [CompletionContext] with owned
-//! text, ranges and cursor facts. [candidates()] selects item sources from
-//! the context. Sources read the context and database queries, not syntax
-//! nodes. [CompletionAnswer::new()] deduplicates and ranks the candidates
-//! into LSP items.
+//! text, ranges and cursor facts. Where a name would supply an argument, it
+//! also looks up the callee to decide whether a function completes as a name or
+//! a call. [candidates()] selects item sources from the context. Sources read
+//! the context and database queries, not syntax nodes.
+//! [CompletionAnswer::new()] deduplicates and ranks the candidates into LSP
+//! items.
 
 mod answer;
 mod completions;

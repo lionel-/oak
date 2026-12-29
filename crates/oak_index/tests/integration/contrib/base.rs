@@ -8441,6 +8441,36 @@ loadNamespace <- identity
     assert_eq!(index.callee_dependencies(), &[]);
 }
 
+/// A `BareName` tag alone adds no handler, argument lookup or package
+/// domain. In `debug(mean)`, the index records only the value read of
+/// `mean`. In `lapply(xs, mean)`, it also records a function lookup.
+#[test]
+fn test_bare_name_declarations_leave_the_index_alone() {
+    let table = bundled_declarations();
+    for (package, function) in [
+        ("base", "args"),
+        ("base", "debug"),
+        ("base", "debugonce"),
+        ("base", "formals"),
+        ("base", "trace"),
+        ("utils", "help"),
+    ] {
+        assert!(table.lookup_declaration(package, function).is_some());
+        assert!(table.lookup(package, function).is_none());
+        assert!(table.lookup_domains(package, function).is_none());
+
+        let index = index_with_base(&format!(
+            "{function}(mean)\nf <- function() {function}(source)\n{function} <- identity\n"
+        ));
+        assert_eq!(semantic_call_kinds(&index), Vec::<&SemanticCallKind>::new());
+        assert_eq!(index.diagnostics(), Vec::<SemanticDiagnostic>::new());
+        assert_eq!(index.callee_dependencies(), &[]);
+        // The value read only, without a function lookup
+        assert_eq!(index.uses_of("mean").len(), 1);
+    }
+    assert_eq!(index_with_base("lapply(xs, mean)").uses_of("mean").len(), 2);
+}
+
 #[test]
 fn test_parenthesized_string_is_not_a_writer() {
     for head in ["('<-')", "('assign')"] {

@@ -21,6 +21,12 @@ use crate::name_usage::NameUsage;
 pub struct CompletionContext {
     pub kind: ContextKind,
     pub cursor: CursorFacts,
+    /// Whether recognition looked up the enclosing callee to settle
+    /// [NameUsage::reference] while a package it consulted still had
+    /// outstanding work ([oak_db::Package::is_pending()]). That work can still
+    /// change the reference, so an answer built from this context sets
+    /// [RetryReasons::packages_unsettled](crate::RetryReasons::packages_unsettled).
+    pub callee_unsettled: bool,
 }
 
 /// The completion kind selected by recognition. Each kind selects its own

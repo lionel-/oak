@@ -1,14 +1,22 @@
+use std::sync::Arc;
+
+use aether_syntax::RCall;
 use biome_rowan::TextRange;
+use oak_core::syntax_ext::RCallExt;
 use oak_db::Db;
 use oak_db::Definition;
 use oak_db::File;
 use oak_db::Formal;
 use oak_db::FunctionId;
 use oak_db::Package;
+use oak_index::declaration::Declaration;
+use oak_index::signature::CallArguments;
+use oak_index::signature::Signature;
 
 use crate::documentation_target::lookup_resolution;
 use crate::name_resolution::resolve_name;
 use crate::name_resolution::NameResolution;
+use crate::ActiveFormal;
 use crate::CallSite;
 use crate::DocumentationLookup;
 
@@ -97,32 +105,37 @@ pub fn callee_help<'db>(db: &'db dyn Db, file: File, callee: TextRange) -> Calle
     help_from_resolution(db, file, resolved)
 }
 
-/// One enclosing call lookup for argument values, formals and their page.
-pub struct ResolvedCall<'site, 'db> {
-    pub(crate) site: &'site CallSite,
+/// One enclosing call lookup for argument values, insertion preferences,
+/// formals and their page.
+pub struct ResolvedCall<'db> {
+    pub(crate) site: CallSite,
     pub(crate) db: &'db dyn Db,
     pub(crate) file: File,
     pub(crate) resolved: Option<NameResolution<'db>>,
 }
 
 impl CallSite {
-    pub fn resolve<'site, 'db>(
-        &'site self,
-        db: &'db dyn Db,
-        file: File,
-    ) -> ResolvedCall<'site, 'db> {
+    pub fn resolve(self, db: &dyn Db, file: File) -> ResolvedCall<'_> {
         ResolvedCall {
-            site: self,
             db,
             file,
             resolved: resolve_name(db, file, self.callee_range),
+            site: self,
         }
     }
 }
 
-impl<'site, 'db> ResolvedCall<'site, 'db> {
-    pub fn site(&self) -> &'site CallSite {
-        self.site
+impl<'db> ResolvedCall<'db> {
+    pub fn site(&self) -> &CallSite {
+        &self.site
+    }
+
+    /// The installed packages the lookup consulted, as in
+    /// [`CalleeLookup::packages`].
+    pub fn packages(&self) -> &[Package] {
+        self.resolved
+            .as_ref()
+            .map_or(&[], |resolved| &resolved.packages)
     }
 
     pub fn documentation(&self) -> DocumentationLookup {
@@ -136,6 +149,53 @@ impl<'site, 'db> ResolvedCall<'site, 'db> {
         self.resolved
             .map(|resolved| help_from_resolution(self.db, self.file, resolved))
             .unwrap_or_default()
+    }
+
+    /// Whether completing a function for the argument at the cursor should
+    /// insert its name alone, as `mean` in `lapply(xs, me|)`, rather than a
+    /// call ([`Declaration::prefers_bare_name()`]). `call` is the call
+    /// [`Self::site()`] was read from.
+    ///
+    /// The call head must identify a single function with a declaration.
+    /// Piped calls and recovered matches get no preference. If the call
+    /// forwards `...`, only an exact argument name establishes the formal.
+    pub fn active_argument_prefers_bare_name(&self, call: &RCall) -> bool {
+        if call.is_piped() {
+            return false;
+        }
+        let Some(declaration) = self.declaration() else {
+            return false;
+        };
+        let Some(written) = CallArguments::new(call) else {
+            return false;
+        };
+        self.site
+            .formal_in_every_expansion(declaration.signature(), &written)
+            .is_some_and(|formal| declaration.prefers_bare_name(formal))
+    }
+
+    /// The declaration of the callee, if the head type has a single function.
+    pub(crate) fn declaration(&self) -> Option<&Arc<Declaration>> {
+        let [function] = self.resolved.as_ref()?.functions.as_slice() else {
+            return None;
+        };
+        function.declaration(self.db).as_ref()
+    }
+
+    /// The formal matched by [`CallSite::active_formal()`], excluding
+    /// recovered matches. This matches the arguments as written, without
+    /// expanding `...`.
+    ///
+    /// Returns `None` for a call directly on the right of `|>` or `%>%`
+    /// because the call site doesn't account for the piped input.
+    pub(crate) fn matched_formal(&self, call: &RCall, signature: &Signature) -> Option<usize> {
+        if call.is_piped() {
+            return None;
+        }
+        match self.site.active_formal(signature)? {
+            ActiveFormal::Matched(index) => Some(index),
+            ActiveFormal::Recovered(_) => None,
+        }
     }
 }
 

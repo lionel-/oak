@@ -89,11 +89,10 @@ const OPERATIONS: &[&str] = &[
     "Returns",
     "ReturnEarly",
 ];
-const TAGS: &[&str] = &["PackageName"];
 const COMBINE_PARAMETERS: &[&str] = &["...", "recursive", "use.names"];
 
 const EXPECTED_ENTRY: &str =
-    "A named entry takes the tag `PackageName`, a type such as `Character`, or the tag followed by `+` and a type.";
+    "A named entry takes a tag (`PackageName` or `BareName`), a type such as `Character`, or a tag followed by `+` and a type.";
 const OPERATION_IN_ENTRY: &str =
     "Operations go in the final block, as in `oak({ MatchFun(.(FUN)) })`, not in a named entry.";
 const EXPECTED_TYPE: &str =
@@ -354,12 +353,12 @@ impl Parser {
             self.error(range, EXPECTED_ENTRY);
             return None;
         };
-        if name == "PackageName" {
+        if let Some(tag) = Tag::from_name(&name) {
             if matches!(expr, AnyRExpression::RCall(_)) {
-                self.error(range, "Write `PackageName` without parentheses.");
+                self.error(range, format!("Write `{name}` without parentheses."));
                 return None;
             }
-            return Some(Tag::PackageName);
+            return Some(tag);
         }
         if OPERATIONS.contains(&name.as_str()) {
             self.error(range, OPERATION_IN_ENTRY);
@@ -1487,7 +1486,8 @@ impl Parser {
     }
 
     fn name_error(&mut self, name: &str, range: TextRange, expected: &str) {
-        let known = OPERATIONS.contains(&name) || TAGS.contains(&name) || is_type_name(name);
+        let known =
+            OPERATIONS.contains(&name) || Tag::from_name(name).is_some() || is_type_name(name);
         let message = match known {
             true => format!("`{name}` can't be used here. {expected}"),
             false => format!(

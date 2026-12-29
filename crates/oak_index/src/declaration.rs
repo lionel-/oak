@@ -13,11 +13,14 @@
 //!
 //! Inside `oak()`, a named entry describes what a formal accepts: a tag
 //! (`package = PackageName`), a type (`n = Integer`) or both
-//! (`package = PackageName + Character`). One final block, written even for
-//! one statement, lists the operations in the order the function performs
-//! them. `Returns()` says which value the call returns, and only `Returns()`
-//! does. `ReturnEarly()` instead gives the result of the enclosing function
-//! or evaluated body and ends it immediately.
+//! (`package = PackageName + Character`). `PackageName` identifies a package
+//! argument. `BareName` tells completion to insert a function's name without
+//! calling it.
+//!
+//! An optional final block lists the operations in the order the function
+//! performs them. Even one statement needs braces. Only `Returns()` specifies
+//! the call's result. `ReturnEarly()` instead gives the result of the
+//! enclosing function or evaluated body and ends it immediately.
 //!
 //! A `.()` hole supplies an R operand. `.(x)` is the value of the formal
 //! `x` and `.(substitute(x))` the expression the caller wrote for it. An
@@ -87,6 +90,26 @@ enum Tag {
     /// The formal names a package. A string does, and a bare name does when
     /// the `Attach()` operand for this formal reads its written expression.
     PackageName,
+    /// Complete a function as a name rather than a call, as in `debug(mean)`
+    /// or `help(mean)`. Unlike `MatchFun()`, this tag adds no function
+    /// lookup for a bare symbol.
+    BareName,
+}
+
+impl Tag {
+    const ALL: [Self; 2] = [Self::PackageName, Self::BareName];
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tag| tag.name() == name)
+    }
+
+    /// The tag's name in a declaration.
+    fn name(self) -> &'static str {
+        match self {
+            Self::PackageName => "PackageName",
+            Self::BareName => "BareName",
+        }
+    }
 }
 
 /// A statement of the block.

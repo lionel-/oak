@@ -324,6 +324,49 @@ fn test_tags_and_types() {
     assert_eq!(visits(&declaration), []);
 }
 
+/// The formals whose completions insert a name alone.
+fn bare_names(declaration: &Declaration) -> Vec<usize> {
+    let formals = declaration.signature().formals().len();
+    (0..formals)
+        .filter(|index| declaration.prefers_bare_name(*index))
+        .collect()
+}
+
+/// `BareName` affects function insertion without adding a lookup, effect,
+/// visit or package domain.
+#[test]
+fn test_bare_name_tag() {
+    let declaration = parse_clean(
+        "function(package, n, f, g) declare(oak(package = PackageName, f = BareName, g = BareName + Character))",
+    );
+    assert_eq!(bare_names(&declaration), [2, 3]);
+    assert_eq!(declaration.package_formals().collect::<Vec<_>>(), [formal(
+        0
+    )]);
+    assert_eq!(
+        declaration.formal_type(3),
+        Some(&TypeExpr::Atomic(AtomicKind::Character))
+    );
+
+    let declaration = parse_clean("function(fun) declare(oak(fun = BareName))");
+    assert_eq!(bare_names(&declaration), [0]);
+    assert!(!declaration.has_domains());
+    assert!(!declaration.has_argument_lookups());
+    assert!(!declaration.is_semantic());
+    assert!(declaration.statements.is_empty());
+    assert_eq!(visits(&declaration), []);
+}
+
+/// `MatchFun()` reads a bare symbol as a function's name. The other lookups
+/// read only strings, which says nothing about a bare name.
+#[test]
+fn test_match_fun_formals_prefer_a_bare_name() {
+    let declaration = parse_clean(
+        "function(x, y, z, f) declare(oak({ Get(.(x)); if (.(is.character(y))) GetFunction(.(y)); MatchFun(.(z)); Returns(MatchFun(.(f))) }))",
+    );
+    assert_eq!(bare_names(&declaration), [2, 3]);
+}
+
 #[test]
 fn test_every_atomic_type() {
     let declaration = parse_clean(
@@ -338,7 +381,7 @@ fn test_every_atomic_type() {
     assert_eq!(types, expected.iter().map(Some).collect::<Vec<_>>());
 }
 
-const EXPECTED_ENTRY: &str = "A named entry takes the tag `PackageName`, a type such as `Character`, or the tag followed by `+` and a type.";
+const EXPECTED_ENTRY: &str = "A named entry takes a tag (`PackageName` or `BareName`), a type such as `Character`, or a tag followed by `+` and a type.";
 
 #[test]
 fn test_invalid_named_entries() {
@@ -378,6 +421,20 @@ fn test_invalid_named_entries() {
         (
             "x = PackageName()",
             String::from("Write `PackageName` without parentheses."),
+        ),
+        (
+            "x = BareName()",
+            String::from("Write `BareName` without parentheses."),
+        ),
+        (
+            "x = Character + BareName",
+            format!("`Character` can't be used here. {EXPECTED_ENTRY}"),
+        ),
+        (
+            "x = PackageName + BareName",
+            String::from(
+                "`BareName` can't be used here. A type is `Never`, `Environment` or an atomic type name such as `Character`.",
+            ),
         ),
         ("x = .(x)", String::from(EXPECTED_ENTRY)),
         ("x = ", String::from("An entry needs a value.")),
@@ -442,9 +499,15 @@ fn test_entry_formals() {
         0
     )]);
 
-    assert_eq!(messages("function(...) declare(oak(... = PackageName))"), [
-        "A tag needs a single formal, not `...`."
-    ]);
+    for tag in ["PackageName", "BareName"] {
+        assert_eq!(
+            messages(&format!("function(...) declare(oak(... = {tag}))")),
+            ["A tag needs a single formal, not `...`."]
+        );
+        assert_eq!(messages(&format!("function(x) declare(oak(z = {tag}))")), [
+            "`z` is not a formal of this function."
+        ]);
+    }
     parse_clean("function(...) declare(oak(... = Character))");
 }
 
@@ -477,7 +540,7 @@ fn test_unknown_and_misplaced_statements() {
     assert_eq!(messages("function(x) declare(oak({ Mutate(.(x)) }))"), [
         "Unknown name `Mutate`. A name outside Oak's core vocabulary is written with its package, as in `pkg::Mutate`."
     ]);
-    for statement in ["Character", "PackageName", "Never"] {
+    for statement in ["Character", "PackageName", "BareName", "Never"] {
         assert_eq!(
             messages(&format!("function(x) declare(oak({{ {statement} }}))")),
             [format!("`{statement}` can't be used here. {operation}")]
@@ -2005,6 +2068,7 @@ fn test_round_trip_every_construct() {
     let sources = [
         // Tags and types
         "function(package, n, f) declare(oak(package = PackageName, n = Integer, f = PackageName + Character))",
+        "function(what, at, exit) declare(oak(what = BareName, at = Integer, exit = BareName + Character))",
         "function(a, b, c) declare(oak(a = Raw, b = Logical, c = Complex))",
         "function(`my arg`, `if`) declare(oak(`my arg` = PackageName, `if` = Integer))",
         "function(e) declare(oak(e = Never, { Returns(Environment) }))",
@@ -2082,7 +2146,7 @@ fn test_round_trip_every_stub() {
             count += 1;
         }
     }
-    assert_eq!(count, 68);
+    assert_eq!(count, 74);
 }
 
 /// The `sourceDir()` idiom is shipped too, outside the stubs.

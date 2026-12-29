@@ -316,3 +316,38 @@ fn one_lookup_for_argument_values_and_formals() {
     assert_eq!(labels(&answer), ["x = "]);
     assert_eq!(lookup_counts().step_evaluations, 1);
 }
+
+/// Recognition looks the callee up to decide how a function completes at an
+/// argument. The combined request reuses that lookup to build the items. A
+/// host's separate `candidates()` call only has the owned context, so it looks
+/// the callee up again if the items need it.
+#[test]
+fn test_callee_lookups_for_a_function_argument() {
+    let combined = |code: &str| {
+        let mut fixture = Fixture::new();
+        reset_lookup_counts();
+        fixture.complete("test.R", code);
+        lookup_counts().step_evaluations
+    };
+    let split = |code: &str| {
+        let mut fixture = Fixture::new();
+        reset_lookup_counts();
+        fixture.candidates("test.R", code);
+        lookup_counts().step_evaluations
+    };
+    for (code, expected) in [
+        ("mean <- function(x) x; mea<|>", (0, 0)),
+        ("my_fun <- function(x) x; my_fun(my<|>)", (1, 2)),
+        ("my_fun <- function(x) x; my_fun(<|>)", (1, 2)),
+        ("my_fun <- function(x) x; my_fun(1 + my<|>)", (1, 1)),
+        ("my_fun <- function(x) x; my_fun(foo$my<|>)", (1, 2)),
+        ("my_fun <- function(x) x; my_fun(pkg::my<|>)", (1, 1)),
+        // Only the inner callee
+        ("g <- f <- function(x) x; f(g(my<|>))", (1, 2)),
+        // One lookup takes two steps
+        ("lapply(xs, me<|>)", (2, 4)),
+        ("debug(me<|>)", (2, 4)),
+    ] {
+        assert_eq!((combined(code), split(code)), expected, "{code}");
+    }
+}

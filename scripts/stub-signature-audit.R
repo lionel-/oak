@@ -1,5 +1,7 @@
-# Check the signatures in the `.ty.R` stubs against every release of base R
-# and of each stubbed package since R 4.2.0.
+# Check the `.ty.R` stubs against R releases for packages that ship with R
+# and against CRAN releases for other packages. Compare the formals each
+# declaration reads across releases and the full signature against the newest
+# release, except for hand-written signatures.
 #
 # Usage: Rscript scripts/stub-signature-audit.R <cache-dir>
 #
@@ -7,10 +9,10 @@
 # reused; release lists are fetched on every run. Formals come from parsing the
 # sources, nothing is installed or loaded.
 #
-# Releases: base R from the `tags/R-x-y-z` branches of the `wch/r-source`
-# mirror, and every CRAN release of each package since R 4.2.0's release date
-# plus the last one before it. Package sources come from the `cran/<package>`
-# mirror on GitHub, or from CRAN when the mirror's tag holds another version.
+# Releases: R from the `tags/R-x-y-z` branches of the `wch/r-source` mirror, and
+# every CRAN release of each other package since R 4.2.0's release date plus the
+# last one before it. CRAN package sources come from the `cran/<package>` mirror
+# on GitHub, or from CRAN when the mirror's tag holds another version.
 #
 # A release's function is the last `function` its build assigns to the name:
 # files in `Collate` order, assignments under `if` or `local()` included,
@@ -37,35 +39,41 @@ since <- as.Date("2022-04-22")
 # synthetic `value = NULL`.
 hand_written <- c("base::c", "base::return")
 
-# The files of `src/library/base/R` that define the stubbed base functions.
-# Listing that directory needs the rate-limited GitHub API, so a newly stubbed
-# function that none of them defines is an error: add its file here.
-base_files <- c(
-    "apply",
-    "assign",
-    "backquote",
-    "delay",
-    "eapply",
-    "environment",
-    "eval",
-    "funprog",
-    "get",
-    "kronecker",
-    "lapply",
-    "library",
-    "mapply",
-    "match.fun",
-    "namespace",
-    "New-Internal",
-    "outer",
-    "sapply",
-    "source",
-    "stop",
-    "sweep",
-    "tapply",
-    "zzz"
+# For each stubbed package that ships with R, the files of
+# `src/library/<package>/R` that define the stubbed functions. Any other package
+# comes from CRAN. Listing the directory needs the rate-limited GitHub API, so a
+# newly stubbed function that none of them defines is an error: add its file here.
+shipped_files <- list(
+    base = c(
+        "apply",
+        "assign",
+        "backquote",
+        "debug",
+        "delay",
+        "eapply",
+        "environment",
+        "eval",
+        "formals",
+        "funprog",
+        "get",
+        "kronecker",
+        "lapply",
+        "library",
+        "mapply",
+        "match.fun",
+        "methodsSupport",
+        "namespace",
+        "New-Internal",
+        "outer",
+        "sapply",
+        "source",
+        "stop",
+        "sweep",
+        "tapply",
+        "zzz"
+    ),
+    utils = "help"
 )
-base_files <- paste0(base_files, ".R")
 
 download <- function(url, dest) {
     part <- paste0(dest, ".part")
@@ -103,24 +111,24 @@ package_releases <- function(package) {
     versions[dates >= since | seq_along(dates) == sum(dates < since)]
 }
 
-base_sources <- function(version) {
-    vapply(
-        base_files,
-        function(file) {
-            dest <- file.path(cache, "r-source", version, file)
-            url <- sprintf(
-                "https://raw.githubusercontent.com/wch/r-source/tags/R-%s/src/library/base/R/%s",
-                gsub(".", "-", version, fixed = TRUE),
-                file
-            )
-            dir.create(dirname(dest), recursive = TRUE, showWarnings = FALSE)
-            if (!file.exists(dest) && !download(url, dest)) {
-                stop("Can't fetch `", file, "` of R ", version, ".")
-            }
-            dest
-        },
-        character(1)
-    )
+# The directory holding `files`, given relative to the sources of a package that
+# ships with R.
+shipped_source <- function(package, version, files) {
+    dir <- file.path(cache, "r-source", version, package)
+    for (file in files) {
+        dest <- file.path(dir, file)
+        url <- sprintf(
+            "https://raw.githubusercontent.com/wch/r-source/tags/R-%s/src/library/%s/%s",
+            gsub(".", "-", version, fixed = TRUE),
+            package,
+            file
+        )
+        dir.create(dirname(dest), recursive = TRUE, showWarnings = FALSE)
+        if (!file.exists(dest) && !download(url, dest)) {
+            stop("Can't fetch ", url, ".")
+        }
+    }
+    dir
 }
 
 # A release is cached as its `DESCRIPTION`, `NAMESPACE` and `R/`, plus a
@@ -173,8 +181,13 @@ package_source <- function(package, version) {
 # Returns the formals of the last `function` assigned to each of `names`, and
 # for packages whether the namespace exports it.
 definitions <- function(version, package, names) {
-    if (package == "base") {
-        files <- base_sources(version)
+    shipped <- package %in% names(shipped_files)
+    if (shipped) {
+        files <- paste0("R/", shipped_files[[package]], ".R")
+        # `base` exports everything and has no `NAMESPACE` file.
+        namespace <- if (package != "base") "NAMESPACE"
+        dir <- shipped_source(package, version, c(files, namespace))
+        files <- file.path(dir, files)
     } else {
         dir <- package_source(package, version)
         collate <- read.dcf(file.path(dir, "DESCRIPTION"), "Collate")[[1L]]
@@ -186,7 +199,9 @@ definitions <- function(version, package, names) {
             files <- scan(text = collate, what = "", quiet = TRUE)
         }
         files <- file.path(dir, "R", files)
-        ns <- parseNamespaceFile(version, dirname(dir))
+    }
+    if (package != "base") {
+        ns <- parseNamespaceFile(basename(dir), dirname(dir))
     }
 
     defs <- list()
@@ -216,10 +231,10 @@ definitions <- function(version, package, names) {
         lapply(parse(file, keep.source = FALSE, encoding = "UTF-8"), walk)
     }
 
-    missing <- setdiff(names, names(defs))
-    missing <- missing[!paste0(package, "::", missing) %in% hand_written]
-    if (package == "base" && length(missing)) {
-        stop("Add the file defining `", missing[[1L]], "` to `base_files`.")
+    checked <- names[!paste0(package, "::", names) %in% hand_written]
+    missing <- setdiff(checked, names(defs))
+    if (shipped && length(missing)) {
+        stop("Add the file defining `", missing[[1L]], "` to `shipped_files`.")
     }
     for (name in names(defs)) {
         defs[[name]]$exported <- package == "base" ||
@@ -303,7 +318,8 @@ notes <- character()
 
 for (path in sort(Sys.glob(file.path(stubs_dir, "*.ty.R")))) {
     package <- sub("\\.ty\\.R$", "", basename(path))
-    label <- if (package == "base") "R" else package
+    shipped <- package %in% names(shipped_files)
+    label <- if (shipped) "R" else package
 
     stub <- list()
     for (expr in parse(path, keep.source = FALSE)) {
@@ -317,7 +333,7 @@ for (path in sort(Sys.glob(file.path(stubs_dir, "*.ty.R")))) {
         }
     }
 
-    versions <- if (package == "base") {
+    versions <- if (shipped) {
         r_releases()
     } else {
         package_releases(package)

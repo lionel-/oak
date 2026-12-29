@@ -48,18 +48,18 @@ fn inherited_shadows(db: &TestDb, file: File) -> usize {
         .count()
 }
 
-/// `helpers.R` resolves `mapper()` to `utils`, whose declaration looks up
+/// `helpers.R` resolves `mapper()` to `stats`, whose declaration looks up
 /// `f` with `MatchFun`. Sourced by `main.R`, which attaches `other` first,
 /// the call reaches `other::mapper()`, declared by `other`. The report
 /// compares what each declaration looks up at this call's arguments.
 fn mapper_lookup_shadows(other: &str) -> usize {
     let mut db = TestDb::new();
     install_package_binding(&mut db, "base", &["source", "library"]);
-    install_package_binding(&mut db, "utils", &["mapper"]);
+    install_package_binding(&mut db, "stats", &["mapper"]);
     install_package_binding(&mut db, "other", &["mapper"]);
     add_stub(
         &mut db,
-        "utils",
+        "stats",
         "mapper <- function(f, g) declare(oak({ MatchFun(.(f)) }))",
     );
     add_stub(&mut db, "other", other);
@@ -71,7 +71,7 @@ fn mapper_lookup_shadows(other: &str) -> usize {
     inherited_shadows(&db, helpers)
 }
 
-/// `helpers.R` resolves `getter()` to `utils`, whose `GetFunction()` looks
+/// `helpers.R` resolves `getter()` to `stats`, whose `GetFunction()` looks
 /// the string up from the caller. Sourced by `main.R`, which attaches `other`
 /// first, the call reaches `other::getter()`, whose declaration differs only
 /// in where it looks up. The two treat the call differently exactly when the
@@ -79,11 +79,11 @@ fn mapper_lookup_shadows(other: &str) -> usize {
 fn getter_lookup_shadows(other_envir: &str, call: &str) -> usize {
     let mut db = TestDb::new();
     install_package_binding(&mut db, "base", &["source", "library"]);
-    install_package_binding(&mut db, "utils", &["getter"]);
+    install_package_binding(&mut db, "stats", &["getter"]);
     install_package_binding(&mut db, "other", &["getter"]);
     add_stub(
         &mut db,
-        "utils",
+        "stats",
         "getter <- function(f, envir = parent.frame()) declare(oak({ if (.(is.character(f))) GetFunction(.(f)) }))",
     );
     add_stub(
@@ -110,9 +110,9 @@ fn test_diagnostic_inherited_shadow_for_a_lookup_from_another_frame() {
         // At file scope the global environment is the caller's frame.
         (".(globalenv())", "getter(\"a\")", 0),
         (".(globalenv())", "getter(\"a\", envir = globalenv())", 0),
-        // Only `utils` looks up from the caller.
+        // Only `stats` looks up from the caller.
         (".(asNamespace(\"other\"))", "getter(\"a\")", 1),
-        // `utils` ignores `envir`, while `other` looks up from a frame Oak
+        // `stats` ignores `envir`, while `other` looks up from a frame Oak
         // can't identify and records nothing.
         (".(envir)", "getter(\"a\", envir = e)", 1),
     ] {

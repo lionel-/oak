@@ -48,8 +48,9 @@ impl NameUsage {
 pub enum Reference {
     /// Called as `foo(`, or treated as a call when completing a bare `foo`.
     Call,
-    /// Used as a value, as the operand of `?` or an argument of a function
-    /// such as `debug()` that takes a function.
+    /// Named rather than called: the operand of `?`, or an argument whose
+    /// formal prefers a bare name, as `FUN` does in `lapply(xs, foo)`
+    /// ([`oak_ide::ResolvedCall::active_argument_prefers_bare_name()`]).
     Value,
 }
 
@@ -64,17 +65,10 @@ pub enum ArgumentsStatus {
     Nonempty,
 }
 
-/// Functions whose arguments name a function rather than call it, so their
-/// completions insert the name without parentheses.
-const FUNCTIONS_TAKING_A_FUNCTION: &[&str] = &[
-    "args",
-    "debug",
-    "debugonce",
-    "formals",
-    "help",
-    "trace",
-    "str",
-];
+/// Whether the matched formal prefers a bare name. Resolving the callee
+/// takes a lookup, so ask only where the completed expression would supply
+/// an argument directly, possibly through parentheses.
+pub(crate) type PrefersBareName<'a> = &'a dyn Fn(&RCall) -> bool;
 
 /// A name qualified by the expression around it, `pkg::name` or `foo$name`.
 /// The usage is the whole expression's, since the name alone is neither
@@ -113,6 +107,7 @@ pub(crate) fn name_usage(
     last: Option<&RSyntaxToken>,
     next: Option<&RSyntaxToken>,
     offset: TextSize,
+    prefers_bare_name: PrefersBareName,
 ) -> NameUsage {
     if let Some(qualified) = qualified {
         // `name` is the expression's right side, or an unclosed backquoted
@@ -125,21 +120,19 @@ pub(crate) fn name_usage(
                 .as_ref()
                 .map(|right| (selector_name(right), right.syntax().text_trimmed_range())),
         };
-        return expression_usage(qualified.expression, name, offset);
+        return expression_usage(qualified.expression, name, offset, prefers_bare_name);
     }
 
     let Some(name) = name else {
-        let reference = position_reference(last);
+        let reference = position_reference(last, prefers_bare_name);
         let arguments = match reference {
             Reference::Call => position_arguments_status(next, offset),
             Reference::Value => ArgumentsStatus::Absent,
         };
         return NameUsage {
-            text: String::new(),
-            range: TextRange::empty(offset),
             reference,
             arguments,
-            cursor_at_end: true,
+            ..no_name(offset)
         };
     };
 
@@ -147,18 +140,30 @@ pub(crate) fn name_usage(
 
     match name.parent() {
         Some(expression) if is_name_expression(&expression) => {
-            expression_usage(&expression, Some(text), offset)
+            expression_usage(&expression, Some(text), offset, prefers_bare_name)
         },
         // Keywords are part of a larger construct, as `for` is of
         // `R_FOR_STATEMENT`, and an unclosed backquoted name sits in a bogus
         // expression. Use the preceding position to classify a replacement name.
         _ => NameUsage {
-            reference: position_reference(name.prev_token().as_ref()),
+            reference: position_reference(name.prev_token().as_ref(), prefers_bare_name),
             arguments: ArgumentsStatus::Absent,
             cursor_at_end: offset == text.1.end(),
             text: text.0,
             range: text.1,
         },
+    }
+}
+
+/// Default usage where the cursor touches no name. At an empty expression
+/// position, the surrounding syntax determines the reference and arguments.
+pub(crate) fn no_name(offset: TextSize) -> NameUsage {
+    NameUsage {
+        text: String::new(),
+        range: TextRange::empty(offset),
+        reference: Reference::Call,
+        arguments: ArgumentsStatus::Absent,
+        cursor_at_end: true,
     }
 }
 
@@ -201,10 +206,13 @@ fn expression_usage(
     expression: &RSyntaxNode,
     name: Option<(String, TextRange)>,
     offset: TextSize,
+    prefers_bare_name: PrefersBareName,
 ) -> NameUsage {
     let range = expression.text_trimmed_range();
 
-    let reference = if is_help_operand(expression) || is_function_argument(expression) {
+    let is_value = is_help_operand(expression) ||
+        call_supplied_by(expression).is_some_and(|call| prefers_bare_name(&call));
+    let reference = if is_value {
         Reference::Value
     } else {
         Reference::Call
@@ -231,7 +239,10 @@ fn expression_usage(
 }
 
 /// The reference a name would make at the empty position after `last`.
-fn position_reference(last: Option<&RSyntaxToken>) -> Reference {
+fn position_reference(
+    last: Option<&RSyntaxToken>,
+    prefers_bare_name: PrefersBareName,
+) -> Reference {
     let Some(last) = last else {
         return Reference::Call;
     };
@@ -240,21 +251,13 @@ fn position_reference(last: Option<&RSyntaxToken>) -> Reference {
         return Reference::Value;
     }
 
-    // Parentheses preserve value usage, as in `debug((|))`.
-    if last.kind() == RSyntaxKind::L_PAREN &&
-        let Some(parenthesized) = last
-            .parent()
-            .filter(|parent| parent.kind() == RSyntaxKind::R_PARENTHESIZED_EXPRESSION)
-    {
-        if is_function_argument(&parenthesized) {
-            return Reference::Value;
-        }
-        return Reference::Call;
-    }
-
     let call = match last.kind() {
         RSyntaxKind::L_PAREN | RSyntaxKind::COMMA => {
-            last.parent().and_then(|parent| call_of_arguments(&parent))
+            last.parent().and_then(|parent| match parent.kind() {
+                // Parentheses pass their value through, as in `debug((|))`.
+                RSyntaxKind::R_PARENTHESIZED_EXPRESSION => call_supplied_by(&parent),
+                _ => call_of_arguments(&parent),
+            })
         },
         RSyntaxKind::EQUAL => last
             .parent()
@@ -265,7 +268,7 @@ fn position_reference(last: Option<&RSyntaxToken>) -> Reference {
     };
 
     match call {
-        Some(call) if takes_a_function(&call) => Reference::Value,
+        Some(call) if prefers_bare_name(&call) => Reference::Value,
         _ => Reference::Call,
     }
 }
@@ -287,11 +290,11 @@ fn is_help_operand(expression: &RSyntaxNode) -> bool {
         .any(|token| token.kind() == RSyntaxKind::WAT)
 }
 
-/// Whether `expression` is the value of an argument of a function that takes
-/// a function, as `foo` in `debug(foo)` or `debug((foo))`. Parentheses pass
-/// their value through, but a call does not. In `debug(g(foo))`, `foo` is an
+/// The call that `expression` itself supplies an argument of, as `foo` does in
+/// `debug(foo)`, `debug(fun = foo)` or `debug((foo))`. Parentheses pass their
+/// value through, but a call does not. In `debug(g(foo))`, `foo` is an
 /// argument of `g`.
-fn is_function_argument(expression: &RSyntaxNode) -> bool {
+fn call_supplied_by(expression: &RSyntaxNode) -> Option<RCall> {
     let mut value = expression.clone();
     while let Some(parent) = value.parent() &&
         parent.kind() == RSyntaxKind::R_PARENTHESIZED_EXPRESSION
@@ -299,21 +302,11 @@ fn is_function_argument(expression: &RSyntaxNode) -> bool {
         value = parent;
     }
 
-    let Some(argument) = value.parent() else {
-        return false;
-    };
+    let argument = value.parent()?;
     if argument.kind() != RSyntaxKind::R_ARGUMENT {
-        return false;
+        return None;
     }
-    call_of_argument(&argument).is_some_and(|call| takes_a_function(&call))
-}
-
-fn takes_a_function(call: &RCall) -> bool {
-    let Ok(callee) = call.function() else {
-        return false;
-    };
-    let callee = callee.syntax().text_trimmed().to_string();
-    FUNCTIONS_TAKING_A_FUNCTION.contains(&callee.as_str())
+    call_of_argument(&argument)
 }
 
 /// The call of an `R_ARGUMENT` node.

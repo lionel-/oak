@@ -4,6 +4,7 @@ mod documentation;
 mod enclosing_call;
 mod extract;
 mod formals;
+mod function_arguments;
 mod general;
 mod libraries_pending;
 mod name_usage;

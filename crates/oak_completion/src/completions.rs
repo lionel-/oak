@@ -8,6 +8,8 @@ use oak_db::Db;
 use oak_db::File;
 use oak_db::libraries_pending;
 use oak_ide::ArgumentPosition;
+use oak_ide::CallSite;
+use oak_ide::ResolvedCall;
 use tower_lsp_server::ls_types::CompletionItemKind;
 
 use crate::answer::Candidates;
@@ -19,7 +21,7 @@ use crate::context::GeneralContext;
 use crate::context::StringSite;
 use crate::enclosing_call::EnclosingCall;
 use crate::item::ItemBuilder;
-use crate::recognize::recognize;
+use crate::recognize::recognize_with_call;
 use crate::sources::argument_values;
 use crate::sources::file_paths;
 use crate::sources::keywords;
@@ -46,10 +48,10 @@ pub fn completions(
     trigger: Option<char>,
     options: &CompletionOptions,
 ) -> CompletionAnswer {
-    let Some(context) = recognize(db, file, offset, trigger) else {
+    let Some((context, call)) = recognize_with_call(db, file, offset, trigger) else {
         return CompletionAnswer::default();
     };
-    let candidates = collect_candidates(db, file, &context, options, ExtractionCall::Skip);
+    let candidates = collect_candidates(db, file, &context, call, options, ExtractionCall::Skip);
     CompletionAnswer::new(candidates)
 }
 
@@ -72,7 +74,7 @@ pub fn candidates(
     context: &CompletionContext,
     options: &CompletionOptions,
 ) -> Candidates {
-    collect_candidates(db, file, context, options, ExtractionCall::Resolve)
+    collect_candidates(db, file, context, None, options, ExtractionCall::Resolve)
 }
 
 /// The Oak item that a completion request at `offset` in `file` offers with
@@ -101,8 +103,9 @@ pub fn find_item(
     kind: Option<CompletionItemKind>,
     options: &CompletionOptions,
 ) -> Option<DocumentedItem> {
-    let context = recognize(db, file, offset, None)?;
-    let mut candidates = candidates(db, file, &context, options);
+    let (context, call) = recognize_with_call(db, file, offset, None)?;
+    let mut candidates =
+        collect_candidates(db, file, &context, call, options, ExtractionCall::Resolve);
     let call = candidates.call.take();
 
     let (items, _) = CompletionAnswer::new(candidates).into_parts();
@@ -129,31 +132,46 @@ pub fn find_item(
     })
 }
 
-/// Whether to resolve the enclosing call of an extraction context, as in
+/// Whether to describe the enclosing call of an extraction context, as in
 /// `f(df$|)`. No Oak source answers there, so the call's owner and the
 /// pending state of its packages only serve a host that may answer for the
-/// call, such as with a custom completer. [`completions()`] has no host and
-/// skips the lookup, which would otherwise also mark the answer incomplete
-/// for packages that can't change it.
+/// call, such as with a custom completer. [`completions()`] has no host, so it
+/// skips the description and doesn't report pending packages, which can't
+/// change its empty answer. Recognition may already have looked the callee up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExtractionCall {
     Resolve,
     Skip,
 }
 
+/// `resolved` is the call whose callee recognition already looked up, if any.
 fn collect_candidates(
     db: &dyn Db,
     file: File,
     context: &CompletionContext,
+    resolved: Option<ResolvedCall>,
     options: &CompletionOptions,
     extraction_call: ExtractionCall,
 ) -> Candidates {
+    let resolve = |call: &CallSite| {
+        resolved
+            .filter(|resolved| resolved.site() == call)
+            .unwrap_or_else(|| call.clone().resolve(db, file))
+    };
+
     let mut out = Candidates {
         offset: context.cursor.offset,
         ..Candidates::default()
     };
 
     out.retry.libraries_pending = libraries_pending(db);
+
+    let is_extraction = matches!(context.kind, ContextKind::Extract { .. });
+    if is_extraction && extraction_call == ExtractionCall::Skip {
+        return out;
+    }
+
+    out.retry.packages_unsettled = context.callee_unsettled;
 
     let items = ItemBuilder::new(
         &context.cursor,
@@ -175,7 +193,7 @@ fn collect_candidates(
             StringSite::Other { call } => {
                 if let Some(values) = call
                     .as_ref()
-                    .and_then(|site| site.resolve(db, file).argument_values(items.cursor.offset))
+                    .and_then(|site| resolve(site).argument_values(items.cursor.offset))
                 {
                     argument_values::add(db, file, &items, &mut out, values);
                     return out;
@@ -194,13 +212,15 @@ fn collect_candidates(
             package,
             visibility,
         } => namespace::add_names(db, file, package, *visibility, &items, &mut out),
-        ContextKind::Extract { .. } if extraction_call == ExtractionCall::Skip => {},
         ContextKind::Extract { call, .. } => {
-            out.call = call.as_ref().map(|call| {
-                EnclosingCall::new(db, file, call.resolve(db, file), false, &mut out.retry)
-            });
+            out.call = call
+                .as_ref()
+                .map(|call| EnclosingCall::new(db, file, resolve(call), false, &mut out.retry));
         },
-        ContextKind::General(general) => add_general(db, file, general, &items, &mut out),
+        ContextKind::General(general) => {
+            let call = general.call.as_ref().map(resolve);
+            add_general(db, file, general, call, &items, &mut out);
+        },
     }
 
     out
@@ -210,17 +230,17 @@ fn add_general(
     db: &dyn Db,
     file: File,
     general: &GeneralContext,
+    call: Option<ResolvedCall>,
     items: &ItemBuilder,
     out: &mut Candidates,
 ) {
-    if let Some(call) = &general.call {
-        let resolved = call.resolve(db, file);
-        if let Some(values) = resolved.argument_values(items.cursor.offset) {
+    if let Some(call) = call {
+        if let Some(values) = call.argument_values(items.cursor.offset) {
             argument_values::add(db, file, items, out, values);
             return;
         }
-        let at_name = call.position == ArgumentPosition::Name;
-        let call = EnclosingCall::new(db, file, resolved, at_name, &mut out.retry);
+        let at_name = call.site().position == ArgumentPosition::Name;
+        let call = EnclosingCall::new(db, file, call, at_name, &mut out.retry);
         call.add_formals(items, out);
         out.call = Some(call);
     }

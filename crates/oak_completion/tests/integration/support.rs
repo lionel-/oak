@@ -17,6 +17,7 @@ use oak_completion::CompletionData;
 use oak_completion::CompletionOptions;
 use oak_completion::ContextKind;
 use oak_completion::CursorFacts;
+use oak_completion::DocumentedItem;
 use oak_completion::EnclosingCall;
 use oak_completion::GeneralContext;
 use oak_completion::ItemBuilder;
@@ -28,6 +29,7 @@ use oak_completion::SubsetSite;
 use oak_completion::TypedText;
 use oak_completion::candidates;
 use oak_completion::completions;
+use oak_completion::find_item;
 use oak_completion::recognize;
 use oak_db::DbInputs;
 use oak_db::File;
@@ -41,6 +43,7 @@ use oak_scan::DbScan;
 use oak_scan::ScanScheduler;
 use tempfile::TempDir;
 use tower_lsp_server::ls_types::CompletionItem;
+use tower_lsp_server::ls_types::CompletionItemKind;
 use url::Url;
 
 const CURSOR: &str = "<|>";
@@ -262,6 +265,42 @@ impl Fixture {
         out.candidates()[before..].to_vec()
     }
 
+    /// The item [`find_item()`] finds again at the cursor of `code`, opened as
+    /// `project/{name}`.
+    pub fn find_item(
+        &mut self,
+        name: &str,
+        code: &str,
+        label: &str,
+        kind: Option<CompletionItemKind>,
+    ) -> Option<DocumentedItem> {
+        let (text, offset) = split_cursor(code);
+        let file = self.open(name, &text);
+        find_item(&self.db, file, offset, label, kind, &options())
+    }
+
+    /// The item a host builds for its own function `function` at the cursor of
+    /// `code`, opened as `project/{name}`.
+    pub fn host_function(
+        &mut self,
+        name: &str,
+        code: &str,
+        function: &str,
+        data: CompletionData,
+    ) -> CompletionItem {
+        let (text, offset) = split_cursor(code);
+        let file = self.open(name, &text);
+        let Some(context) = recognize(&self.db, file, offset, None) else {
+            panic!("nothing to complete in {code:?}");
+        };
+        let items = ItemBuilder::new(
+            &context.cursor,
+            file.line_index(&self.db),
+            PositionEncoding::Utf8,
+        );
+        items.function(function, None, data).unwrap()
+    }
+
     /// Opens `code` as the editor file at `path`, which may be a virtual
     /// path such as console input, and completes at its cursor, with
     /// `fallback_dir` for a file without an anchor directory.
@@ -342,6 +381,7 @@ pub fn context(
     name: NameUsage,
 ) -> Option<CompletionContext> {
     Some(CompletionContext {
+        callee_unsettled: false,
         kind,
         cursor: CursorFacts {
             offset: offset(at),

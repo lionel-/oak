@@ -11,7 +11,6 @@ use biome_rowan::AstNode;
 use biome_rowan::AstSeparatedList;
 use biome_rowan::TextSize;
 use oak_core::syntax_ext::last_token_before;
-use oak_core::syntax_ext::RCallExt;
 use oak_db::Db;
 use oak_db::File;
 use oak_index::effects::CalleeDomains;
@@ -23,7 +22,6 @@ use oak_index::signature::MatchedArguments;
 use crate::call_site;
 use crate::enclosing_call;
 use crate::help_topic::syntax_tree_containing;
-use crate::ActiveFormal;
 use crate::ResolvedCall;
 
 /// Completion candidates and insertion syntax from [`argument_values()`].
@@ -58,7 +56,7 @@ pub enum ValueSyntax {
 /// - [`CallSite::active_formal()`](crate::CallSite::active_formal()) matches
 ///   the argument against the formals of the declaration's signature, with
 ///   partial names and `...` as R matches them. An argument R would reject
-///   ([`ActiveFormal::Recovered`]) gets no candidates.
+///   ([`ActiveFormal::Recovered`](crate::ActiveFormal::Recovered)) gets no candidates.
 /// - A call on the right of `|>` or `%>%` gets no candidates, because the pipe
 ///   inserts its left side as the first argument.
 /// - The cursor must be at an empty value, within a bare name, or inside a
@@ -84,7 +82,7 @@ fn call_at(db: &dyn Db, file: File, offset: TextSize) -> Option<RCall> {
     enclosing_call(&last, offset)
 }
 
-impl ResolvedCall<'_, '_> {
+impl ResolvedCall<'_> {
     /// Reuse the recognized site and its resolution. Only a function with
     /// registered domains needs the argument syntax for matching flags.
     pub fn argument_values(&self, offset: TextSize) -> Option<ArgumentValues> {
@@ -94,10 +92,7 @@ impl ResolvedCall<'_, '_> {
     }
 
     fn domains(&self) -> Option<CalleeDomains> {
-        let [function] = self.resolved.as_ref()?.functions.as_slice() else {
-            return None;
-        };
-        CalleeDomains::new(Arc::clone(function.declaration(self.db).as_ref()?))
+        CalleeDomains::new(Arc::clone(self.declaration()?))
     }
 
     fn values_for(
@@ -106,17 +101,10 @@ impl ResolvedCall<'_, '_> {
         offset: TextSize,
         callee: CalleeDomains,
     ) -> Option<ArgumentValues> {
-        let site = self.site;
-        let syntax = value_syntax(call, site.active, offset)?;
-        if call.is_piped() {
-            return None;
-        }
+        let syntax = value_syntax(call, self.site.active, offset)?;
         let signature = callee.signature();
         let formals: Vec<&str> = signature.formals().iter().map(Formal::name).collect();
-        let ActiveFormal::Matched(index) = site.active_formal(signature)? else {
-            return None;
-        };
-        let formal = formals.get(index)?;
+        let formal = formals.get(self.matched_formal(call, signature)?)?;
         let argument = callee.get(formal)?;
         let evaluated = argument
             .disabled_by
