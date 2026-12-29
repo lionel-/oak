@@ -129,12 +129,9 @@ impl RCallExt for RCall {
             PipeInput::Unplaced => native_pipe_input(self),
             _ => None,
         };
-        let supplied = view
-            .arguments()
-            .filter_map(|argument| argument.expression());
         unplaced
             .into_iter()
-            .chain(supplied)
+            .chain(view.expressions())
             .filter(is_dots_symbol)
             .collect()
     }

@@ -963,6 +963,37 @@ fn test_replacement_of_a_placeholder_binds_nothing() {
     }
 }
 
+/// `return(...)` fails because R evaluates `...` instead of expanding it as a
+/// closure call would. Oak records no exit, so it still follows the next
+/// `source()` call. Neither the string `"..."` nor the name `..` denotes
+/// the symbol `...`, so Oak records an exit for both.
+#[test]
+fn test_return_of_dots_is_not_an_exit() {
+    let paths = |code: &str| followed(&format!("f <- function(...) {{ {code}; source('a.R') }}"));
+    for dots in ["...", "`...`", r"`\x2e..`"] {
+        for code in [
+            format!("return({dots})"),
+            format!("return(value = {dots})"),
+            format!("{dots} |> return(value = _)"),
+            format!("{dots} |> base::return()"),
+            format!("g({dots})"),
+            format!("{dots} |> g()"),
+            // R rejects this pipe, so Oak doesn't place the dots.
+            format!("{dots} |> return()"),
+        ] {
+            assert_eq!((&code, paths(&code)), (&code, names(&["a.R"])));
+        }
+    }
+    for code in [
+        "return('...')",
+        "'...' |> return(value = _)",
+        "return(`..`)",
+        "`..` |> return(value = _)",
+    ] {
+        assert_eq!((code, paths(code)), (code, names(&[])));
+    }
+}
+
 #[test]
 #[expect(
     clippy::disallowed_methods,

@@ -867,8 +867,7 @@ fn match_call<'s>(signature: &'s Signature, call: &RCall, slots: Slots) -> Match
     // A closure call expands `...` instead (see `ArgumentView::expands_dots()`).
     let evaluation_fails = slots == Slots::Position &&
         arguments.entries.iter().any(|entry| {
-            entry.view != ArgumentView::Malformed &&
-                matches!(entry.value, None | Some(AnyRExpression::RDots(_)))
+            entry.view != ArgumentView::Malformed && entry.value.as_ref().is_none_or(is_dots_symbol)
         });
     let matches = match_supplied(signature, &supplied);
 

@@ -982,6 +982,9 @@ mod tests {
             "return(x, ...)",
             "return(...)",
             "return(value = ...)",
+            "return(`...`)",
+            r"return(`\x2e..`)",
+            "return(value = `...`)",
         ] {
             let call = first_call(source);
             let matched = CallMatch::new(declaration, &call);
