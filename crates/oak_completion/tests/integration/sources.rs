@@ -81,6 +81,45 @@ fn test_package_argument_values() {
     );
 }
 
+/// Accepting a package inserts the same text on the right of a native pipe as
+/// in the call that R builds for it.
+#[test]
+fn test_native_pipes_insert_packages_like_ordinary_calls() {
+    let mut fixture = pkg_fixture(PKG_SOURCES);
+    for (piped, ordinary) in [
+        (
+            "x |> library(package = pk<|>)",
+            "library(x, package = pk<|>)",
+        ),
+        ("x |> library(pk<|>, help = _)", "library(pk<|>, help = x)"),
+        ("x |> library(<|>, help = _)", "library(<|>, help = x)"),
+        (
+            "TRUE |> library('pk<|>', character.only = _)",
+            "library('pk<|>', character.only = TRUE)",
+        ),
+        (
+            "x |> loadNamespace(\"pk<|>\", lib.loc = _)",
+            "loadNamespace(\"pk<|>\", lib.loc = x)",
+        ),
+    ] {
+        for code in [piped, ordinary] {
+            let answer = fixture.complete("test.R", code);
+            assert_eq!((code, labels(&answer)), (code, vec!["pkg"]));
+            let package = item(&answer, "pkg");
+            assert_eq!(package.insert_text.as_deref(), Some("pkg"));
+            assert_eq!(package.text_edit, None);
+        }
+    }
+    for code in [
+        "x |> library(pk<|>)",
+        "x %>% library(package = pk<|>)",
+        "x |> library(package = pk<|>, _)",
+        "x |> library(package = _<|>)",
+    ] {
+        assert!(!fixture.candidates("test.R", code).argument_values());
+    }
+}
+
 /// The domain takes the request even with no installed packages, so a host
 /// learns that from the candidates rather than from their values.
 #[test]

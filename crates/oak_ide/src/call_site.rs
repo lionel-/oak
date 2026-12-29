@@ -88,8 +88,12 @@ impl CallSite {
         self.arguments.get(self.active)
     }
 
-    /// Source text of the first argument when it is supplied without a name,
-    /// the object a session evaluates for S3 dispatch.
+    /// Source text of the first written argument's value, or `None` if the
+    /// argument is named or empty. A `_` that Oak substitutes is always in
+    /// a named argument.
+    ///
+    /// This ignores pipe placement. For S3 dispatch, the caller must also
+    /// account for a prepended input or one that Oak can't place.
     pub fn dispatch_argument(&self) -> Option<&str> {
         let first = self.arguments.first()?;
         if first.name.is_some() {

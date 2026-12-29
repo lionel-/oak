@@ -2,6 +2,7 @@ use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_db::NamespaceVisibility;
 use oak_ide::CallSite;
+use oak_ide::PipePlacement;
 
 use crate::name_usage::NameUsage;
 
@@ -115,16 +116,37 @@ pub struct GeneralContext {
 }
 
 impl GeneralContext {
-    /// The object a session evaluates for S3 dispatch of `call`'s formals.
-    /// The pipe root takes precedence over the call's own first argument when
-    /// the pipe passes the root to `call`.
+    /// The object a session can use for S3 dispatch when completing `call`'s
+    /// formals. Oak uses the first argument in the call after accounting for
+    /// the pipe, unless that argument has a name or no value.
+    ///
+    /// - In `df |> f(x)`, the first argument is `df`. After other stages, as in
+    ///   `df |> g() |> f(x)`, it is `g(df)`, but the pipe root stands for it,
+    ///   so that the session doesn't run `g()`.
+    /// - In `df |> f(x, data = _)`, R builds `f(x, data = df)`, so the first
+    ///   argument is `x`.
+    /// - When Oak can't place the input of `|>`, there is no dispatch object.
+    /// - The input of `%>%` counts as the first argument.
+    ///
+    /// Oak doesn't match arguments to the generic's formals. For example,
+    /// with `f <- function(x, y) UseMethod("f")`, R dispatches on the argument
+    /// matched to `x`. In `f(x = df)`, R uses `df` and Oak gives no hint.
+    /// In `f(df, x = 2)`, R uses `2` and Oak suggests `df`.
     pub fn dispatch(&self) -> Dispatch<'_> {
-        if let Some(pipe) = &self.pipe &&
-            pipe.call_receives_root
-        {
-            return Dispatch::PipeRoot(&pipe.root);
+        let Some(call) = &self.call else {
+            return Dispatch::None;
+        };
+        match (call.pipe, &self.pipe) {
+            (PipePlacement::Unplaced, _) => return Dispatch::None,
+            // `call.pipe` is `None` for `%>%` too.
+            (PipePlacement::None | PipePlacement::Prepended, Some(pipe))
+                if pipe.call_receives_root =>
+            {
+                return Dispatch::PipeRoot(&pipe.root);
+            },
+            _ => {},
         }
-        match self.call.as_ref().and_then(CallSite::dispatch_argument) {
+        match call.dispatch_argument() {
             Some(argument) => Dispatch::FirstArgument(argument),
             None => Dispatch::None,
         }
@@ -141,10 +163,13 @@ pub struct PipeSite {
     /// since functions such as `dplyr::filter()` evaluate their arguments
     /// among the root's columns.
     pub root: String,
-    /// Whether the call is the pipe's right operand, as `f` in `df |> f(|)`,
-    /// to which R passes `root` as the first argument. False for a call
-    /// nested in the right operand, as `g` in `df |> f(g(obj, |))`, whose
-    /// first argument is its own.
+    /// Whether the call is the pipe's right operand, as `f` in `df |> f(|)`.
+    /// False for a call nested in the right operand, as `g` in
+    /// `df |> f(g(obj, |))`, which receives nothing from the pipe.
+    ///
+    /// This doesn't say which argument the input becomes: `f` is also the
+    /// right operand in `df |> f(obj, data = _)`. [`CallSite::pipe`] gives the
+    /// placement, and [`GeneralContext::dispatch()`] combines the two.
     pub call_receives_root: bool,
 }
 
@@ -155,7 +180,7 @@ pub enum Dispatch<'a> {
     /// The pipe root, which a session may evaluate once for both dispatch
     /// and the root's names.
     PipeRoot(&'a str),
-    /// The call's first argument, given without a name.
+    /// The first argument written in the call, given without a name.
     FirstArgument(&'a str),
     /// No dispatch object. Use the callee's own formals.
     None,

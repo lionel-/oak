@@ -185,10 +185,6 @@ fn test_other_positions_take_nothing() {
         // The pipe supplies the first argument, so the string binds `help`.
         "\"stats\" |> library(\"l<|>m\")",
         "\"stats\" %>% library(\"l<|>m\")",
-        // Values aren't offered in a piped call, whichever formal the input
-        // takes.
-        "\"stats\" |> library(package = dp<|>)",
-        "\"stats\" |> library(dp<|>, help = _)",
         // Past a lone name, in the argument's name, or in another expression.
         "library(dplyr <|>)",
         "library(pack<|> = dplyr)",
@@ -201,6 +197,197 @@ fn test_other_positions_take_nothing() {
         "print(dp<|>)",
     ] {
         assert_eq!(values_at(&mut db, code), None);
+    }
+}
+
+/// Compare completion at the same argument position in a native pipe and
+/// an ordinary call, including calls that are still being typed.
+#[test]
+fn test_native_pipes_take_values_like_ordinary_calls() {
+    let mut db = db_with_libraries();
+    let names = [
+        (
+            r#""stats" |> library(dp<|>, help = _)"#,
+            r#"library(dp<|>, help = "stats")"#,
+        ),
+        (
+            r#""stats" |> library(<|>, help = _)"#,
+            r#"library(<|>, help = "stats")"#,
+        ),
+        // A nonempty `package` argument leaves `help` for the pipe input.
+        // An empty one still matches `package` at the cursor, even though
+        // the input can fill that formal by position.
+        (
+            r#""stats" |> library(package = dp<|>)"#,
+            r#"library("stats", package = dp<|>)"#,
+        ),
+        (
+            r#""stats" |> library(package = <|>)"#,
+            r#"library("stats", package = <|>)"#,
+        ),
+        (
+            r#""stats" |> library(pac = dp<|>)"#,
+            r#"library("stats", pac = dp<|>)"#,
+        ),
+        (
+            "NULL |> library(dp<|>, lib = _)",
+            "library(dp<|>, lib = NULL)",
+        ),
+        (
+            "FALSE |> library(dp<|>, character.only = _)",
+            "library(dp<|>, character.only = FALSE)",
+        ),
+        (
+            "x |> f() |> library(dp<|>, help = _)",
+            "library(dp<|>, help = f(x))",
+        ),
+        (
+            r#""stats" |> base::library(package = dp<|>)"#,
+            r#"base::library("stats", package = dp<|>)"#,
+        ),
+        (
+            r#"load <- library; "stats" |> load(package = dp<|>)"#,
+            r#"load <- library; load("stats", package = dp<|>)"#,
+        ),
+        (
+            "f <- function(...) ... |> library(package = dp<|>)",
+            "f <- function(...) library(..., package = dp<|>)",
+        ),
+        (
+            "f <- function(...) ... |> library(dp<|>, character.only = _)",
+            "f <- function(...) library(dp<|>, character.only = ...)",
+        ),
+        (
+            r#""stats" |> library(package = dp<|>"#,
+            r#"library("stats", package = dp<|>"#,
+        ),
+    ];
+    let quoted_strings = [
+        (
+            r#"TRUE |> library("dp<|>", character.only = _)"#,
+            r#"library("dp<|>", character.only = TRUE)"#,
+        ),
+        (
+            r#""stats" |> library(package = "dp<|>")"#,
+            r#"library("stats", package = "dp<|>")"#,
+        ),
+        // The input repeats a name after the cursor's argument
+        (
+            r#""stats" |> library(package = "dp<|>", package = _)"#,
+            r#"library(package = "dp<|>", package = "stats")"#,
+        ),
+    ];
+    let strings = [
+        (
+            r#"NULL |> loadNamespace("dp<|>", lib.loc = _)"#,
+            r#"loadNamespace("dp<|>", lib.loc = NULL)"#,
+        ),
+        (
+            r#"TRUE |> requireNamespace("dp<|>", quietly = _)"#,
+            r#"requireNamespace("dp<|>", quietly = TRUE)"#,
+        ),
+        (
+            r#""stats" |> requireNamespace(package = "dp<|>")"#,
+            r#"requireNamespace("stats", package = "dp<|>")"#,
+        ),
+    ];
+    let nothing = [
+        // The input is the package, so the cursor is in `help` or `...`
+        (r#""stats" |> library(<|>)"#, r#"library("stats", <|>)"#),
+        (r#""stats" |> library(dp<|>)"#, r#"library("stats", dp<|>)"#),
+        (
+            r#""stats" |> library("l<|>m")"#,
+            r#"library("stats", "l<|>m")"#,
+        ),
+        (
+            r#""stats" |> requireNamespace("l<|>m")"#,
+            r#"requireNamespace("stats", "l<|>m")"#,
+        ),
+        (
+            r#""stats" |> library(dp<|>, package = _)"#,
+            r#"library(dp<|>, package = "stats")"#,
+        ),
+        // A splice counts as one argument
+        (
+            "f <- function(...) ... |> library(dp<|>)",
+            "f <- function(...) library(..., dp<|>)",
+        ),
+        // The name may refer to a variable rather than a package.
+        (
+            "TRUE |> library(dp<|>, character.only = _)",
+            "library(dp<|>, character.only = TRUE)",
+        ),
+        (
+            "flag |> library(dp<|>, character.only = _)",
+            "library(dp<|>, character.only = flag)",
+        ),
+        (
+            "NULL |> loadNamespace(dp<|>, lib.loc = _)",
+            "loadNamespace(dp<|>, lib.loc = NULL)",
+        ),
+        // R rejects the call
+        (
+            r#""stats" |> library(package = dp<|>, package = _)"#,
+            r#"library(package = dp<|>, package = "stats")"#,
+        ),
+        (
+            r#""stats" |> library(package = _, package = "dp<|>")"#,
+            r#"library(package = "stats", package = "dp<|>")"#,
+        ),
+        // Not base's `library()`
+        (
+            "library <- function(package) NULL; x |> library(package = dp<|>)",
+            "library <- function(package) NULL; library(x, package = dp<|>)",
+        ),
+    ];
+
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (rows, answer) in [
+        (names.as_slice(), packages(ValueSyntax::Name, true)),
+        (
+            quoted_strings.as_slice(),
+            packages(ValueSyntax::String, true),
+        ),
+        (strings.as_slice(), packages(ValueSyntax::String, false)),
+        (nothing.as_slice(), None),
+    ] {
+        for (piped, ordinary) in rows {
+            for code in [piped, ordinary] {
+                actual.push((code, values_at(&mut db, code)));
+                expected.push((code, answer.clone()));
+            }
+        }
+    }
+    assert_eq!(actual, expected);
+
+    db.default_environment().update_pending(&mut db, true);
+    let answer = values_at(&mut db, names[0].0);
+    assert!(answer.as_ref().unwrap().incomplete);
+    assert_eq!(answer, values_at(&mut db, names[0].1));
+}
+
+#[test]
+fn test_pipe_inputs_and_unplaced_inputs_take_no_values() {
+    let mut db = db_with_libraries();
+    for code in [
+        // The placeholder isn't a value to complete
+        r#""stats" |> library(package = _<|>)"#,
+        r#""stats" |> library(package = <|>_)"#,
+        // The input is outside the parentheses of the call
+        r#""dp<|>" |> library()"#,
+        "dp<|> |> library()",
+        // Oak can't place the input
+        r#""stats" |> library(package = dp<|>, _)"#,
+        r#""stats" |> library(package = dp<|>, help = f(_))"#,
+        r#""stats" |> library(package = "dp<|>", lib.loc = _, help = _)"#,
+        r#""stats" |> library(_<|>)"#,
+        // `%>%`
+        r#""stats" %>% library(dp<|>)"#,
+        r#""stats" %>% library(package = dp<|>)"#,
+        r#""stats" %>% library(package = "dp<|>")"#,
+    ] {
+        assert_eq!((code, values_at(&mut db, code)), (code, None));
     }
 }
 

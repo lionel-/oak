@@ -654,7 +654,6 @@ fn test_fetch_demand_skips_dynamic_and_shadowed_package_arguments() {
 requireNamespace(ignored)
 loadNamespace(paste0("ignored"))
 loadNamespace(lib.loc = "ignored")
-"selected" |> loadNamespace("ignored")
 requireNamespace(pac = "ignored", "ignored")
 f <- function(...) requireNamespace(..., "ignored")
 f <- function(requireNamespace) requireNamespace("ignored")
@@ -669,6 +668,258 @@ base::requireNamespace("selected")
     assert_eq!(package_fetch_demand_names(&db), vec![
         "base", "selected", "shadow"
     ]);
+}
+
+#[test]
+fn test_fetch_demand_includes_the_package_from_a_native_pipe() {
+    let mut db = TestDb::new();
+    register_library(&mut db, &["base", "ignored", "selected"]);
+    workspace_with_script(&mut db, r#""selected" |> loadNamespace("ignored")"#);
+    assert_eq!(package_fetch_demand_names(&db), vec!["base", "selected"]);
+}
+
+/// Package hints for a workspace script. The installed package `shadow`
+/// exports `loadNamespace()`, and `wrapper` re-exports `base::loadNamespace()`.
+fn argument_hints(code: &str) -> Vec<String> {
+    let mut db = TestDb::new();
+    register_library(&mut db, &["base", "shadow", "wrapper"]);
+    set_namespace(&mut db, "shadow", "export(loadNamespace)\n");
+    set_namespace(
+        &mut db,
+        "wrapper",
+        "export(loadNamespace)\nimportFrom(base, loadNamespace)\n",
+    );
+    let files = workspace_with_scripts(&mut db, &[("script.R", code)]);
+    files[0].package_argument_hints(&db).clone()
+}
+
+/// A native pipe and the corresponding ordinary call should give the same
+/// package hints, even when the parser recovers from malformed arguments.
+#[test]
+fn test_native_pipes_hint_like_ordinary_calls() {
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (piped, ordinary, hints) in [
+        (
+            r#""a" |> loadNamespace("b")"#,
+            r#"loadNamespace("a", "b")"#,
+            vec!["a"],
+        ),
+        (
+            r#""a" |> loadNamespace("b", lib.loc = _)"#,
+            r#"loadNamespace("b", lib.loc = "a")"#,
+            vec!["b"],
+        ),
+        (
+            r#""a" |> loadNamespace("b", package = _)"#,
+            r#"loadNamespace("b", package = "a")"#,
+            vec!["a"],
+        ),
+        (
+            r#""a" |> loadNamespace(package = )"#,
+            r#"loadNamespace("a", package = )"#,
+            vec!["a"],
+        ),
+        (
+            r#""a" |> base::loadNamespace()"#,
+            r#"base::loadNamespace("a")"#,
+            vec!["a"],
+        ),
+        // The spelling of the input
+        (
+            r#"r"(a)" |> loadNamespace()"#,
+            r#"loadNamespace(r"(a)")"#,
+            vec!["a"],
+        ),
+        (
+            r#""\x61" |> loadNamespace()"#,
+            r#"loadNamespace("\x61")"#,
+            vec!["a"],
+        ),
+        (
+            r#"paste0("a") |> loadNamespace()"#,
+            r#"loadNamespace(paste0("a"))"#,
+            vec![],
+        ),
+        // Bare names, and the flag that makes R evaluate them
+        ("a |> library()", "library(a)", vec!["a"]),
+        ("a |> library(package = _)", "library(package = a)", vec![
+            "a",
+        ]),
+        ("a |> requireNamespace()", "requireNamespace(a)", vec![]),
+        (
+            "FALSE |> library(a, character.only = _)",
+            "library(a, character.only = FALSE)",
+            vec!["a"],
+        ),
+        (
+            "TRUE |> library(a, character.only = _)",
+            "library(a, character.only = TRUE)",
+            vec![],
+        ),
+        (
+            "flag |> library(a, character.only = _)",
+            "library(a, character.only = flag)",
+            vec![],
+        ),
+        (
+            r#"TRUE |> library("a", character.only = _)"#,
+            r#"library("a", character.only = TRUE)"#,
+            vec!["a"],
+        ),
+        (
+            "a |> library(character.only = TRUE)",
+            "library(a, character.only = TRUE)",
+            vec![],
+        ),
+        // Chains
+        (
+            r#""a" |> identity() |> loadNamespace()"#,
+            r#"loadNamespace(identity("a"))"#,
+            vec![],
+        ),
+        (
+            r#""a" |> loadNamespace() |> loadNamespace("b", lib.loc = _)"#,
+            r#"loadNamespace("b", lib.loc = loadNamespace("a"))"#,
+            vec!["a", "b"],
+        ),
+        // Splices
+        (
+            r#"f <- function(...) ... |> loadNamespace("a")"#,
+            r#"f <- function(...) loadNamespace(..., "a")"#,
+            vec![],
+        ),
+        (
+            r#"f <- function(...) ... |> loadNamespace(package = "a", lib.loc = _)"#,
+            r#"f <- function(...) loadNamespace(package = "a", lib.loc = ...)"#,
+            vec!["a"],
+        ),
+        (
+            r#"f <- function(...) "a" |> loadNamespace(...)"#,
+            r#"f <- function(...) loadNamespace("a", ...)"#,
+            vec![],
+        ),
+        (
+            r#"f <- function(...) "a" |> loadNamespace(package = _, ...)"#,
+            r#"f <- function(...) loadNamespace(package = "a", ...)"#,
+            vec!["a"],
+        ),
+        // Partial names and names with escapes
+        (
+            r#""a" |> loadNamespace(pack = _)"#,
+            r#"loadNamespace(pack = "a")"#,
+            vec![],
+        ),
+        (
+            r#""a" |> loadNamespace(lib = NULL)"#,
+            r#"loadNamespace("a", lib = NULL)"#,
+            vec![],
+        ),
+        (
+            r#""a" |> loadNamespace(package = _, lib = NULL)"#,
+            r#"loadNamespace(package = "a", lib = NULL)"#,
+            vec!["a"],
+        ),
+        (
+            r#""a" |> loadNamespace("packag\x65" = _)"#,
+            r#"loadNamespace("packag\x65" = "a")"#,
+            vec!["a"],
+        ),
+        (
+            r#""a" |> loadNamespace("lib\x2eloc" = NULL)"#,
+            r#"loadNamespace("a", "lib\x2eloc" = NULL)"#,
+            vec![],
+        ),
+        (
+            r#""a" |> loadNamespace(package = _, "lib\x2eloc" = NULL)"#,
+            r#"loadNamespace(package = "a", "lib\x2eloc" = NULL)"#,
+            vec!["a"],
+        ),
+        // Unreadable names
+        (
+            r#""a" |> loadNamespace(package = _, NULL = 1)"#,
+            r#"loadNamespace(package = "a", NULL = 1)"#,
+            vec![],
+        ),
+        (
+            r#""a" |> requireNamespace(NULL = 1)"#,
+            r#"requireNamespace("a", NULL = 1)"#,
+            vec![],
+        ),
+        (
+            r#""a" |> requireNamespace(1 = 2)"#,
+            r#"requireNamespace("a", 1 = 2)"#,
+            vec!["a"],
+        ),
+        // Calls that R rejects
+        (
+            r#""a" |> loadNamespace(package = _, package = "b")"#,
+            r#"loadNamespace(package = "a", package = "b")"#,
+            vec![],
+        ),
+        (
+            r#""a" |> loadNamespace(nope = 1)"#,
+            r#"loadNamespace("a", nope = 1)"#,
+            vec![],
+        ),
+        // Captured calls
+        (
+            r#"quote("a" |> loadNamespace())"#,
+            r#"quote(loadNamespace("a"))"#,
+            vec![],
+        ),
+        (
+            r#"quote("a" |> base::loadNamespace())"#,
+            r#"quote(base::loadNamespace("a"))"#,
+            vec![],
+        ),
+        (
+            r#""a" |> loadNamespace() |> quote()"#,
+            r#"quote(loadNamespace("a"))"#,
+            vec![],
+        ),
+        // Other functions of the same name, and a re-export
+        (
+            r#"loadNamespace <- function(...) NULL; "a" |> loadNamespace()"#,
+            r#"loadNamespace <- function(...) NULL; loadNamespace("a")"#,
+            vec![],
+        ),
+        (
+            r#"library(shadow); "a" |> loadNamespace()"#,
+            r#"library(shadow); loadNamespace("a")"#,
+            vec!["shadow"],
+        ),
+        (
+            r#""a" |> wrapper::loadNamespace()"#,
+            r#"wrapper::loadNamespace("a")"#,
+            vec!["a"],
+        ),
+    ] {
+        for code in [piped, ordinary] {
+            actual.push((code, argument_hints(code)));
+            expected.push((code, hints.iter().map(ToString::to_string).collect()));
+        }
+    }
+    assert_eq!(actual, expected);
+}
+
+/// When the match omits the pipe input, Oak gives no hints even for a
+/// package supplied explicitly by name.
+#[test]
+fn test_unplaced_pipe_inputs_give_no_hints() {
+    for code in [
+        r#""a" %>% loadNamespace()"#,
+        r#""a" %>% loadNamespace("b")"#,
+        r#""a" %>% loadNamespace(package = "b")"#,
+        "a %>% library()",
+        r#""a" |> loadNamespace(_)"#,
+        r#""a" |> loadNamespace(package = "b", _)"#,
+        r#""a" |> loadNamespace(package = "b", lib.loc = f(_))"#,
+        r#""a" |> loadNamespace(package = _, lib.loc = _)"#,
+        r#"(|> loadNamespace("b"))"#,
+    ] {
+        assert_eq!((code, argument_hints(code)), (code, vec![]));
+    }
 }
 
 #[test]

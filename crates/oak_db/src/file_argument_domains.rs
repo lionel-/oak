@@ -39,7 +39,7 @@ impl File {
                 continue;
             };
             let matched = match_arguments(callee.signature(), &call);
-            names.extend(callee.package_hints(&call, &matched));
+            names.extend(callee.package_hints(&matched));
         }
         names.sort_unstable();
         names.dedup();

@@ -12,7 +12,7 @@ use oak_db::FunctionId;
 use oak_db::Package;
 use oak_index::declaration::Declaration;
 use oak_index::signature::CallArguments;
-use oak_index::signature::Signature;
+use oak_index::signature::MatchedArguments;
 
 use crate::documentation_target::lookup_resolution;
 use crate::name_resolution::resolve_name;
@@ -188,19 +188,19 @@ impl<'db> ResolvedCall<'db> {
         function.declaration(self.db).as_ref()
     }
 
-    /// The formal matched by [`CallSite::active_formal()`], excluding
-    /// recovered matches. This doesn't expand `...`.
+    /// The formal that [`CallSite::active_formal()`] matches to the argument
+    /// at the cursor. `bound` must describe the same call as [`Self::site()`].
+    /// Returns `None` for a recovered match or when `bound` omits the input
+    /// of `%>%` or a native pipe that Oak can't place.
     ///
-    /// Returns `None` for a call directly on the right of `|>` or `%>%`.
-    /// Argument-value completion can also depend on a flag such as
-    /// `character.only`. It reads that flag with
-    /// [`match_arguments()`](oak_index::signature::match_arguments()), which
-    /// doesn't insert a prepended pipe input or substitute its value for `_`.
-    pub(crate) fn matched_formal(&self, call: &RCall, signature: &Signature) -> Option<usize> {
-        if call.is_piped() {
+    /// Unlike [`Self::active_argument_prefers_bare_name()`], this doesn't
+    /// require the match to hold for every expansion of `...`. It counts
+    /// each forwarded `...` as one argument, with its written name if any.
+    pub(crate) fn matched_formal(&self, bound: &MatchedArguments) -> Option<usize> {
+        if bound.has_unplaced_input() {
             return None;
         }
-        match self.site.active_formal(signature)? {
+        match self.site.active_formal(bound.signature())? {
             ActiveFormal::Matched(index) => Some(index),
             ActiveFormal::Recovered(_) => None,
         }

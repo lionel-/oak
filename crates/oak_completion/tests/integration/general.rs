@@ -501,6 +501,127 @@ fn test_piped_call_dispatches_on_the_pipe_root() {
     assert_eq!(context.dispatch(), Dispatch::PipeRoot("df"));
 }
 
+/// The ordinary calls show which argument comes first after R substitutes
+/// the pipe input.
+#[test]
+fn test_dispatch_follows_the_placement_of_the_pipe_input() {
+    use Dispatch::FirstArgument;
+    use Dispatch::PipeRoot;
+
+    let root = |root: &str| pipe(root, true);
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (code, site, dispatch) in [
+        // The input comes first
+        ("2 |> f(o, <|>)", root("2"), PipeRoot("2")),
+        ("f(2, o, <|>)", None, FirstArgument("2")),
+        ("2 |> f(x = o, <|>)", root("2"), PipeRoot("2")),
+        ("2 |> f(<|>)", root("2"), PipeRoot("2")),
+        // A session evaluates the root, not the intermediate `f(df)`
+        ("df |> f() |> g(<|>)", root("df"), PipeRoot("df")),
+        // The input takes a named argument
+        ("2 |> f(o, <|>, y = _)", root("2"), FirstArgument("o")),
+        ("2 |> f(o, y = _, <|>)", root("2"), FirstArgument("o")),
+        ("2 |> f(o, y = _<|>)", root("2"), FirstArgument("o")),
+        ("f(o, y = 2, <|>)", None, FirstArgument("o")),
+        ("2 |> f(y = _, o, <|>)", root("2"), Dispatch::None),
+        ("f(y = 2, o, <|>)", None, Dispatch::None),
+        ("2 |> f(x = o, <|>, y = _)", root("2"), Dispatch::None),
+        ("2 |> f(x = o, y = _, <|>)", root("2"), Dispatch::None),
+        ("f(x = o, y = 2, <|>)", None, Dispatch::None),
+        ("2 |> f(<|>, y = _)", root("2"), Dispatch::None),
+        ("f(<|>, y = 2)", None, Dispatch::None),
+        (
+            "a |> g() |> f(o, y = _, <|>)",
+            root("a"),
+            FirstArgument("o"),
+        ),
+        ("f(o, y = g(a), <|>)", None, FirstArgument("o")),
+        // For dispatch, `%>%` puts the input first even when `.` appears
+        // elsewhere. In a mixed chain, the pipe directly before the call
+        // determines placement.
+        ("df %>% f(o, <|>)", root("df"), PipeRoot("df")),
+        ("df %>% f(o, y = ., <|>)", root("df"), PipeRoot("df")),
+        (
+            "a %>% f() |> g(o, y = _, <|>)",
+            root("a"),
+            FirstArgument("o"),
+        ),
+        ("a |> f(y = _) %>% g(o, <|>)", root("a"), PipeRoot("a")),
+        ("a %>% f() |> g(o, <|>)", root("a"), PipeRoot("a")),
+        // Oak can't place the input
+        ("2 |> f(_, <|>)", root("2"), Dispatch::None),
+        ("2 |> f(o, _, <|>)", root("2"), Dispatch::None),
+        ("2 |> f(o, y = g(_), <|>)", root("2"), Dispatch::None),
+        ("2 |> f(o, x = _, y = _, <|>)", root("2"), Dispatch::None),
+        ("2 |> `[`(_, <|>)", root("2"), Dispatch::None),
+        ("2 |> return(o, <|>)", root("2"), Dispatch::None),
+        ("(|> f(o, <|>))", root("("), Dispatch::None),
+        // A call inside the right side has its own first argument
+        (
+            "2 |> f(g(p, <|>), y = _)",
+            pipe("2", false),
+            FirstArgument("p"),
+        ),
+        ("2 |> f(g(<|>), y = _)", pipe("2", false), Dispatch::None),
+        (
+            "2 |> f({ g(p, <|>) }, y = _)",
+            pipe("2", false),
+            FirstArgument("p"),
+        ),
+        (
+            "2 |> f(b |> g(p, z = _, <|>), y = _)",
+            root("b"),
+            FirstArgument("p"),
+        ),
+        ("2 |> f(b |> g(p, <|>), y = _)", root("b"), PipeRoot("b")),
+        ("2 |> f(_, g(p, <|>))", pipe("2", false), FirstArgument("p")),
+    ] {
+        let context = general_at(code);
+        let found = format!("{:?}", context.dispatch());
+        actual.push((code, context.pipe, found));
+        expected.push((code, site, format!("{dispatch:?}")));
+    }
+    assert_eq!(actual, expected);
+}
+
+/// The dispatch object is read from syntax, so it can differ from the object R
+/// dispatches on. R's choice here is for
+/// `f <- function(x, y, ...) UseMethod("f")`.
+#[test]
+fn test_dispatch_ignores_the_formals_of_the_generic() {
+    for (code, dispatch) in [
+        // R dispatches on `o`, which is `x`
+        ("o |> f(x = _, <|>)", Dispatch::None),
+        ("f(x = o, <|>)", Dispatch::None),
+        // R dispatches on `2`: `x` is taken, so `o` is `y`
+        ("2 |> f(o, x = _, <|>)", Dispatch::FirstArgument("o")),
+        ("f(o, x = 2, <|>)", Dispatch::FirstArgument("o")),
+        // R dispatches on `o`: `2` is `y`
+        ("2 |> f(x = o, <|>)", Dispatch::PipeRoot("2")),
+        ("f(2, x = o, <|>)", Dispatch::FirstArgument("2")),
+        ("2 |> f(y = _, o, <|>)", Dispatch::None),
+        ("f(y = 2, o, <|>)", Dispatch::None),
+    ] {
+        assert_eq!((code, general_at(code).dispatch()), (code, dispatch));
+    }
+}
+
+/// Column-name completion needs the pipe root even when Oak can't place
+/// the input or the cursor is in a nested call.
+#[test]
+fn test_pipe_root_does_not_depend_on_placement() {
+    for (code, site) in [
+        ("df |> f(o, x<|>, data = _)", pipe("df", true)),
+        ("df |> f(is.na(x<|>), data = _)", pipe("df", false)),
+        ("df |> f(x<|>, _)", pipe("df", true)),
+        ("df |> f(is.na(x<|>), _)", pipe("df", false)),
+        ("df %>% f(x<|>)", pipe("df", true)),
+    ] {
+        assert_eq!((code, general_at(code).pipe), (code, site));
+    }
+}
+
 #[test]
 fn test_call_nested_in_a_piped_call_dispatches_on_its_own_argument() {
     let context = general_at("df |> f(g(obj, <|>))");

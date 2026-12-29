@@ -10,13 +10,15 @@ use aether_syntax::RStringValue;
 use biome_rowan::AstNode;
 use biome_rowan::AstSeparatedList;
 use biome_rowan::TextSize;
+use oak_core::syntax_ext::is_pipe_placeholder;
 use oak_core::syntax_ext::last_token_before;
+use oak_core::syntax_ext::Pipe;
+use oak_core::syntax_ext::RCallExt;
 use oak_db::Db;
 use oak_db::File;
 use oak_index::effects::CalleeDomains;
 use oak_index::effects::Domain;
 use oak_index::signature::match_arguments;
-use oak_index::signature::Formal;
 use oak_index::signature::MatchedArguments;
 
 use crate::call_site;
@@ -54,13 +56,18 @@ pub enum ValueSyntax {
 /// - The head type must identify a single function with a declaration.
 ///   Aliases can identify it too. Unknown adds no competing function.
 /// - [`CallSite::active_formal()`](crate::CallSite::active_formal()) matches
-///   the argument against the formals of the declaration's signature, with
-///   partial names and `...` as R matches them. An argument R would reject
-///   ([`ActiveFormal::Recovered`](crate::ActiveFormal::Recovered)) gets no candidates.
-/// - A call on the right of `|>` or `%>%` gets no candidates, because the pipe
-///   inserts its left side as the first argument.
+///   the argument against the declaration's signature. It matches partial
+///   names but counts a forwarded `...` as one argument without expanding it.
+///   A recovered match
+///   ([`ActiveFormal::Recovered`](crate::ActiveFormal::Recovered)) gets no
+///   candidates.
+/// - A native pipe supplies an argument like any other, so
+///   `"stats" |> library(package = dp|)` gets the candidates of
+///   `library("stats", package = dp|)`. A call on the right of `%>%`, or of a
+///   `|>` whose input Oak can't place, gets none.
 /// - The cursor must be at an empty value, within a bare name, or inside a
-///   string. A bare name such as `library(pack|)` also gets candidates even
+///   string, in the parentheses of the call. The `_` of a native pipe is none
+///   of these. A bare name such as `library(pack|)` also gets candidates even
 ///   though it could be completed to an argument name.
 /// - Bare names get candidates only for unevaluated domains
 ///   ([`Domain::Package`]'s `quoted` flag) whose
@@ -102,13 +109,15 @@ impl ResolvedCall<'_> {
         callee: CalleeDomains,
     ) -> Option<ArgumentValues> {
         let syntax = value_syntax(call, self.site.active, offset)?;
-        let signature = callee.signature();
-        let formals: Vec<&str> = signature.formals().iter().map(Formal::name).collect();
-        let formal = formals.get(self.matched_formal(call, signature)?)?;
-        let argument = callee.get(formal)?;
+        let bound = match_arguments(callee.signature(), call);
+        let formal = callee
+            .signature()
+            .formals()
+            .get(self.matched_formal(&bound)?)?;
+        let argument = callee.get(formal.name())?;
         let evaluated = argument
             .disabled_by
-            .is_some_and(|flag| !flag_is_false(&match_arguments(signature, call), flag));
+            .is_some_and(|flag| !flag_is_false(&bound, flag));
         if !accepts(argument.domain, syntax, evaluated) {
             return None;
         }
@@ -123,7 +132,9 @@ impl ResolvedCall<'_> {
     }
 }
 
-/// Returns `None` for argument names, whitespace past a bare name, or
+/// How the value at the cursor is written. `active` counts arguments inside
+/// the parentheses, not a prepended pipe input. Returns `None` for argument
+/// names, whitespace past a bare name, a native pipe placeholder, or
 /// expressions other than a bare name or string.
 fn value_syntax(call: &RCall, active: usize, offset: TextSize) -> Option<ValueSyntax> {
     let Some(argument) = call.arguments().ok()?.items().iter().nth(active) else {
@@ -141,6 +152,10 @@ fn value_syntax(call: &RCall, active: usize, offset: TextSize) -> Option<ValueSy
     let Some(value) = argument.value() else {
         return Some(ValueSyntax::Name);
     };
+    // Outside a native pipe, treat `_` like any other bare name.
+    if call.pipe() == Some(Pipe::Native) && is_pipe_placeholder(&value) {
+        return None;
+    }
     match value {
         AnyRExpression::RIdentifier(identifier)
             if identifier

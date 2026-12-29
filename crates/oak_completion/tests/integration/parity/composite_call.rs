@@ -19,9 +19,12 @@ fn test_call_request() {
     assert_eq!(general.call.as_ref().unwrap().callee, "match");
     assert_eq!(general.dispatch(), Dispatch::FirstArgument("1"));
 
-    // The pipe root takes precedence over an explicit first argument for dispatch.
+    // The pipe root comes before an explicit first argument, unless `_` puts it
+    // elsewhere. Ark's test has only the first case.
     let general = general_at("x |> match(1, tab<|>)");
     assert_eq!(general.dispatch(), Dispatch::PipeRoot("x"));
+    let general = general_at("x |> match(1, tab<|>, table = _)");
+    assert_eq!(general.dispatch(), Dispatch::FirstArgument("1"));
 
     let general = general_at("match(x = 1, tab<|>)");
     assert_eq!(general.dispatch(), Dispatch::None);

@@ -742,13 +742,18 @@ impl ArgumentEntry {
         self.view.written()
     }
 
+    /// Whether the tree has no readable argument at this position.
+    pub(crate) fn is_malformed(&self) -> bool {
+        self.view == ArgumentView::Malformed
+    }
+
     fn is_named(&self) -> bool {
         !matches!(self.name, ArgumentName::None)
     }
 
     /// The argument as a closure call supplies it.
     fn supplied(&self) -> SuppliedArgument<'_> {
-        if self.view == ArgumentView::Malformed {
+        if self.is_malformed() {
             return SuppliedArgument::Malformed;
         }
         // R expands `...` whatever name it is given, so `junk = ...` may supply
@@ -1006,6 +1011,12 @@ impl<'s> MatchedArguments<'s> {
     /// [`Self::arguments()`]: Oak can't place it, or the pipe is `%>%`.
     pub fn has_unplaced_input(&self) -> bool {
         self.has_unplaced_input
+    }
+
+    /// All argument entries in call order, including unmatched and malformed
+    /// arguments. A pipe input is included only when Oak can place it.
+    pub(crate) fn entries(&self) -> &[ArgumentEntry] {
+        &self.entries
     }
 
     /// The argument matched to `formal`, even if empty. `None` for `...`,

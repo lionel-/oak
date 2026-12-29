@@ -2,12 +2,8 @@ use std::sync::Arc;
 
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRValue;
-use aether_syntax::RArgumentList;
-use aether_syntax::RCall;
 use biome_rowan::AstNode;
-use biome_rowan::AstSeparatedList;
 use oak_core::string::decode_string;
-use oak_core::syntax_ext::RCallExt;
 use oak_core::syntax_ext::RIdentifierExt;
 
 use crate::declaration::Declaration;
@@ -71,17 +67,17 @@ impl CalleeDomains {
             .find(|argument| argument.name == formal)
     }
 
-    /// Literal package names in this call, whose arguments `bound` matches.
-    /// Do not evaluate expressions or look up variable bindings.
-    pub fn package_hints(&self, call: &RCall, bound: &MatchedArguments) -> Vec<String> {
-        if call.is_piped() {
+    /// Literal package names in the matched call, without evaluating
+    /// expressions or looking up variable bindings. A native pipe can supply
+    /// the name, as in `"dplyr" |> loadNamespace()`.
+    ///
+    /// If `bound` omits the pipe input, return no hints, even for an
+    /// explicitly named package argument.
+    pub fn package_hints(&self, bound: &MatchedArguments) -> Vec<String> {
+        if bound.has_unplaced_input() {
             return Vec::new();
         }
-        let Ok(args) = call.arguments() else {
-            return Vec::new();
-        };
-        let args = args.items();
-        let Some(exact_strings_only) = exact_strings_only(bound, &args) else {
+        let Some(exact_strings_only) = exact_strings_only(bound) else {
             return Vec::new();
         };
         if bound.is_rejected() {
@@ -116,15 +112,21 @@ impl CalleeDomains {
 
 /// Whether to skip positional and bare-name hints because the exact binder
 /// cannot account for all arguments. `None` means the syntax is malformed.
-fn exact_strings_only(bound: &MatchedArguments, args: &RArgumentList) -> Option<bool> {
+fn exact_strings_only(bound: &MatchedArguments) -> Option<bool> {
     let signature = bound.signature();
     let formals = signature.formals();
     let dots = signature.dots();
     let mut exact_only = bound.forwards_dots();
-    for item in args.iter() {
-        let argument = item.ok()?;
+    for entry in bound.entries() {
+        if entry.is_malformed() {
+            return None;
+        }
+        // The input of `x |> f()` has no tag.
+        let Some(argument) = entry.written() else {
+            continue;
+        };
         if argument.name_clause().is_some() {
-            let name = argument_name(&argument)?;
+            let name = argument_name(argument)?;
             // `argument_name()` leaves escapes undecoded, so a name with
             // escapes can't be compared with the formals here.
             if name == "..." ||
@@ -151,5 +153,60 @@ impl ArgumentDomain<'_> {
             self.disabled_by
                 .and_then(|flag| bound.get(flag))
                 .is_none_or(|value| matches!(value, AnyRExpression::RFalseExpression(_)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aether_parser::RParserOptions;
+    use aether_syntax::RBinaryExpression;
+    use aether_syntax::RCall;
+    use biome_rowan::AstNode;
+
+    use crate::signature::match_arguments;
+    use crate::stubs::bundled_declarations;
+
+    /// Both a malformed argument and a prepended pipe input lack a written
+    /// argument, but only the malformed one rules out package hints. The
+    /// parser creates a node even for an empty argument, so the test removes
+    /// one from the tree.
+    #[test]
+    fn test_missing_argument_gives_no_hints() {
+        let table = bundled_declarations();
+        let domains = table.lookup_domains("base", "loadNamespace").unwrap();
+        for code in [
+            r#"loadNamespace(package = "a", NULL)"#,
+            r#"NULL |> loadNamespace(package = "a", NULL)"#,
+            r#""a" |> loadNamespace(package = _, NULL)"#,
+        ] {
+            let root = aether_parser::parse(code, RParserOptions::default()).syntax();
+            let call = root.descendants().find_map(RCall::cast).unwrap();
+            let matched = match_arguments(domains.signature(), &call);
+            assert_eq!(
+                (code, domains.package_hints(&matched)),
+                (code, vec![String::from("a")])
+            );
+
+            let call = without_second_argument(call);
+            let matched = match_arguments(domains.signature(), &call);
+            assert!(!matched.is_rejected());
+            assert_eq!((code, domains.package_hints(&matched)), (code, vec![]));
+        }
+    }
+
+    fn without_second_argument(call: RCall) -> RCall {
+        let arguments = call.arguments().unwrap().into_syntax();
+        // Commas and arguments alternate.
+        let list = arguments.first_child().unwrap().splice_slots(2..=2, [None]);
+        let arguments = arguments.splice_slots(1..=1, [Some(list.into())]);
+        let pipe = call.syntax().parent().and_then(RBinaryExpression::cast);
+        let call = call
+            .into_syntax()
+            .splice_slots(1..=1, [Some(arguments.into())]);
+        let node = match pipe {
+            Some(pipe) => pipe.into_syntax().splice_slots(2..=2, [Some(call.into())]),
+            None => call,
+        };
+        node.descendants().find_map(RCall::cast).unwrap()
     }
 }
