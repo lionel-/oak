@@ -37,14 +37,29 @@ fn assert_linked(code: &str) {
     let mut db = OakDatabase::new();
     let file = upsert(&mut db, "test.R", &source);
     for &name in &names {
-        let refs = ranges(&find_references(&db, file, name, true));
-        let edits = rename(&db, file, name, "zq").map(|edits| edit_ranges(&edits));
-        let starts =
-            |found: Vec<TextRange>| -> Vec<_> { found.iter().map(|range| range.start()).collect() };
-        assert_eq!((code, starts(refs)), (code, names.clone()));
-        let edits = edits.map(starts).map_err(|err| err.to_string());
+        let refs = starts(ranges(&find_references(&db, file, name, true)));
+        assert_eq!((code, refs), (code, names.clone()));
+    }
+    assert_renamed_together(code);
+}
+
+/// Rename from each marked name of `code` edits exactly the marked names.
+/// References can give fewer names, because they don't go from one binding to
+/// another through a shared use.
+fn assert_renamed_together(code: &str) {
+    let (source, names) = marked(code);
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "test.R", &source);
+    for &name in &names {
+        let edits = rename(&db, file, name, "zq")
+            .map(|edits| starts(edit_ranges(&edits)))
+            .map_err(|err| err.to_string());
         assert_eq!((code, edits), (code, Ok(names.clone())));
     }
+}
+
+fn starts(found: Vec<TextRange>) -> Vec<TextSize> {
+    found.iter().map(|range| range.start()).collect()
 }
 
 /// `quote(x) <- 2` calls only the function `quote<-`, with the value of `x`,
@@ -314,6 +329,52 @@ fn test_placeholder_of_an_extraction_is_not_a_variable() {
     assert_linked("{`_`} <- function(x) x; lapply(1, {`_`}); lapply(1, _); _()");
     // R rejects this target. The index records no definition at the bare `_`.
     assert_linked("{`_`} <- 1; _[1] <- 7; {`_`}");
+}
+
+/// With `splice = TRUE`, the write in `..()` runs before `.(p)`. With `FALSE`,
+/// `bquote()` captures it. An unknown flag links the read to both bindings.
+#[test]
+fn test_possible_splice_links_both_bindings() {
+    for (splice, first, read, write) in [
+        ("TRUE", "p", "{p}", "{p}"),
+        ("FALSE", "{p}", "{p}", "p"),
+        ("k", "{p}", "{p}", "{p}"),
+    ] {
+        for body in [
+            format!("list(.({read}), tail = ..({write} <- 'b.R'))"),
+            format!("..({write} <- 'b.R') |> list(.({read}), tail = _)"),
+        ] {
+            assert_renamed_together(&format!(
+                "{first} <- 'a.R'; bquote({body}, splice = {splice})"
+            ));
+        }
+    }
+
+    // With `FALSE`, the hole reads the preceding write in call order,
+    // even when the pipe puts the read first in the source.
+    for body in [
+        "list(.({p} <- 'b.R'), tail = ..(.({p})))",
+        "..(.({p})) |> list(.({p} <- 'b.R'), tail = _)",
+    ] {
+        assert_renamed_together(&format!("p <- 'a.R'; bquote({body}, splice = FALSE)"));
+        assert_renamed_together(&format!("p <- 'a.R'; bquote({body}, splice = k)"));
+    }
+}
+
+/// With `TRUE`, R evaluates the operand of `..()` before the preceding
+/// hole, so the first `p` in the list reads the second binding. With
+/// `FALSE`, it evaluates only the nested hole, after the preceding one,
+/// so `p` reads the first binding. Oak visits the splice in the `FALSE`
+/// order.
+#[test]
+#[ignore = "known gap: a splice that contains a hole runs in two orders, and the index records one"]
+fn test_possible_splice_with_a_hole_links_both_orders() {
+    for code in [
+        "{p} <- 'a.R'; bquote(list(.({p}), ..(if (TRUE) ({p} <- 'b.R') else .(1))), splice = k)",
+        ". <- function(x) x; {p} <- 'a.R'; bquote(list(.({p}), ..(.({p} <- 'b.R'))), splice = k)",
+    ] {
+        assert_renamed_together(code);
+    }
 }
 
 /// The assignment modifies the first operand that R supplies.

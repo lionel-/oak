@@ -15,8 +15,8 @@ use crate::effects::QuoteHole;
 /// `..(foo)` when `splice` is on. A `splice` flag that isn't a known logical
 /// may be `TRUE`, so its `..()` holes are possible.
 ///
-/// `bquote()` receives `x |> f(y)` as the call `f(x, y)`, so the holes are in the
-/// order of that call's arguments, and `x |> .()` is the hole `x`.
+/// `bquote()` receives `x |> f(y)` as `f(x, y)`, so `evaluation_order()`
+/// sees `x` before `y`. In `x |> .()`, the hole is `x`.
 pub(crate) fn unquote_holes(expr: &AnyRExpression, splice: Option<bool>) -> Vec<QuoteHole> {
     let mut holes = Vec::new();
     let mut pending = vec![expr.clone()];
@@ -62,19 +62,33 @@ fn child_expressions(node: &RSyntaxNode) -> Vec<AnyRExpression> {
 /// `splice = TRUE`, it looks for the first `..()` among them and evaluates it
 /// before the operands to its left, then repeats this on the rest:
 /// `f(.(a), ..(b), .(c), ..(d))` runs `b`, `a`, `d`, `c`.
+///
+/// When `splice` is unknown, Oak visits `b` before `a` but keeps the path
+/// where `b` doesn't run. That covers both values of `splice` for `..(b)`.
+///
+/// If the splice contains a hole, the two orders can disagree. In
+/// `f(.(a), ..(.(b)))`, `FALSE` evaluates `b` after `a`, but `TRUE` evaluates
+/// `.(b)` before `a`. Oak keeps the splice in place and doesn't move later
+/// splices ahead of it, so it can miss effects of the `TRUE` order.
 fn evaluation_order(operands: Vec<AnyRExpression>, splice: Option<bool>) -> Vec<AnyRExpression> {
-    if splice != Some(true) {
+    if splice == Some(false) {
         return operands;
     }
     let mut ordered = Vec::with_capacity(operands.len());
     let mut rest = 0;
     for operand in operands {
-        if evaluated_call(&operand).is_some_and(|call| head_name(&call).as_deref() == Some("..")) {
-            ordered.insert(rest, operand);
-            rest = ordered.len();
-        } else {
+        let spliced = evaluated_call(&operand)
+            .filter(|call| head_name(call).as_deref() == Some(".."))
+            .map(|call| call.argument_value(0));
+        let Some(spliced) = spliced else {
             ordered.push(operand);
-        }
+            continue;
+        };
+        let has_own_hole = splice.is_none() &&
+            spliced.is_some_and(|value| !unquote_holes(&value, Some(false)).is_empty());
+        let position = if has_own_hole { ordered.len() } else { rest };
+        ordered.insert(position, operand);
+        rest = ordered.len();
     }
     ordered
 }

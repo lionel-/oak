@@ -635,6 +635,12 @@ fn test_bquote_splice_order() {
             "",
             "bquote(.({ p <- 'b.R' }) |> f(..({ p <- 'a.R' })), splice = k)",
             "bquote(f(.({ p <- 'b.R' }), ..({ p <- 'a.R' })), splice = k)",
+            &["b.R"],
+        ),
+        (
+            "",
+            "bquote(..({ p <- 'b.R' }) |> f(.(p), tail = _), splice = k)",
+            "bquote(f(.(p), tail = ..({ p <- 'b.R' })), splice = k)",
             &[],
         ),
     ]);
@@ -661,13 +667,23 @@ fn test_bquote_splice_order() {
         assert_eq!((body, hole_order(body, "TRUE")), (body, order.to_string()));
     }
 
-    // Without a known `TRUE`, the holes keep the order of the call. A splice
-    // is captured with `FALSE` and possible with an unknown flag.
+    // With `FALSE`, holes run in call order. With an unknown flag, Oak
+    // uses the order of `TRUE` unless a splice contains a hole that
+    // would run with `FALSE`.
     for (body, captured, possible) in [
-        ("f(.(a), ..(b), .(c))", "ac", "abc"),
-        ("f(.(a), list(.(b), ..(c)), ..(d))", "ab", "abcd"),
-        (".(a) |> f(..(b), .(c))", "ac", "abc"),
-        ("..(a) |> f(.(b), y = _)", "b", "ba"),
+        ("f(.(a), ..(b), .(c))", "ac", "bac"),
+        ("f(.(a), ..(b), .(c), ..(d), .(e))", "ace", "badce"),
+        ("f(.(a), list(.(b), ..(c)), ..(d))", "ab", "dacb"),
+        (".(a) |> f(..(b), .(c))", "ac", "bac"),
+        ("..(a) |> f(.(b), y = _)", "b", "ab"),
+        // With an unknown flag, `..(.(b))` stays after `.(a)` because
+        // `FALSE` evaluates `b` after `a`. Even `..(d)` stays after it.
+        ("f(.(a), ..(.(b)), .(c), ..(d))", "abc", "abdc"),
+        ("f(.(a), ..(b), .(c), ..(g(.(d))), ..(e))", "acd", "bacde"),
+        (".(a) |> f(..(.(b)), .(c), ..(d))", "abc", "abdc"),
+        ("..(d) |> f(.(a), ..(.(b)), .(c), y = _)", "abc", "abdc"),
+        // `FALSE` doesn't run a splice in a splice.
+        ("f(.(a), ..(..(b)))", "a", "ba"),
     ] {
         let found = (hole_order(body, "FALSE"), hole_order(body, "k"));
         let expected = (captured.to_string(), possible.to_string());
