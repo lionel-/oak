@@ -992,6 +992,11 @@ fn test_deep_calls_fit_a_small_stack() {
         // pipes, because it checks the stack only at a pipe stage.
         (nested("f(", "x", 230), 231, vec![]),
         (nested("f(x, ", "x", 230), 461, vec![]),
+        // Braces and `evalq()` send nested calls through `scan_expression()`
+        // rather than `scan_evaluated_call()`, so that path needs its own
+        // stack check.
+        (nested("f({", "x", 150).replace(')', "})"), 151, vec![]),
+        (nested("evalq(", "x", 150), 151, vec![]),
     ] {
         let worker = thread::Builder::new().stack_size(2 << 20).spawn(move || {
             let index = build(&code);

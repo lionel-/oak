@@ -45,6 +45,7 @@ use oak_core::syntax_ext::RBinaryExpressionExt;
 use oak_core::syntax_ext::RIdentifierExt;
 use rustc_hash::FxHashMap;
 pub(super) use sources::ScannedSource;
+use stdext::ensure_stack;
 
 use super::attaches::PossibleAttaches;
 use super::control::Cursor;
@@ -329,7 +330,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             },
 
             AnyRExpression::RCall(call) => {
-                self.scan_call(call, ResultUse::Discarded);
+                ensure_stack(|| self.scan_call(call, ResultUse::Discarded));
             },
 
             AnyRExpression::RIfStatement(stmt) => {
