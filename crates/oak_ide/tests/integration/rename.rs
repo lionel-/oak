@@ -3,6 +3,8 @@
 //! The notebook section pins which cells a rename edits, since that is
 //! user-visible behavior that the Positron e2e tests rely on.
 
+use aether_parser::parse;
+use aether_parser::RParserOptions;
 use aether_path::FilePath;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
@@ -508,6 +510,110 @@ fn test_rename_refuses_a_computed_name_that_is_also_a_linked_use() {
     );
 }
 
+/// Quotes and backticks can touch a keyword, but a bare name can't.
+#[test]
+fn test_rename_keeps_a_bare_name_apart_from_adjacent_keywords() {
+    // `^` marks the cursor.
+    let rows = [
+        // Keyword on the left
+        (
+            "^`f` <- 1; if (a) 1 else`f`",
+            "g",
+            "g <- 1; if (a) 1 else g",
+        ),
+        (
+            "^f <- b; if (a) 1 else\"f\"()",
+            "g",
+            "g <- b; if (a) 1 else g()",
+        ),
+        (
+            "^f <- b; if (a) 1 else'f'()",
+            "g",
+            "g <- b; if (a) 1 else g()",
+        ),
+        ("^f <- b; repeat\"f\"()", "g", "g <- b; repeat g()"),
+        ("^f <- 1; for (i in`f`) i", "g", "g <- 1; for (i in g) i"),
+        (
+            "^f <- 1; if (a) 1 else`f`",
+            ".g",
+            ".g <- 1; if (a) 1 else .g",
+        ),
+        (
+            "^f <- 1; if (a) 1 else`f`",
+            "\u{e9}",
+            "\u{e9} <- 1; if (a) 1 else \u{e9}",
+        ),
+        // Keyword on the right
+        ("^f <- 1; if (a) `f`else 2", "g", "g <- 1; if (a) g else 2"),
+        (
+            "^f <- 1; if (a) `f`else 2",
+            "g1",
+            "g1 <- 1; if (a) g1 else 2",
+        ),
+        (
+            "^f <- 1; if (a) `f`else 2",
+            "g.",
+            "g. <- 1; if (a) g. else 2",
+        ),
+        ("for (^`f`in x) f", "g", "for (g in x) g"),
+        // Both sides
+        (
+            "^f <- 1; if (a) if (b) 1 else`f`else 2",
+            "g",
+            "g <- 1; if (a) if (b) 1 else g else 2",
+        ),
+        // Backticks and quotes keep the new name apart.
+        (
+            "^f <- 1; if (a) `f`else`f`",
+            "a b",
+            "`a b` <- 1; if (a) `a b`else`a b`",
+        ),
+        (
+            "^f <- 1; if (a) 1 else`f`",
+            "`if`",
+            "`if` <- 1; if (a) 1 else`if`",
+        ),
+        ("if (a) 1 else'f' <- 2; ^f", "g", "if (a) 1 else'g' <- 2; g"),
+        // The punctuation and whitespace in these rows already separate tokens.
+        ("^`f` <- 1; -`f`+(`f`)*x[`f`]", "g", "g <- 1; -g+(g)*x[g]"),
+        (
+            "^f <- b; {\"f\"()}; \\(x)\"f\"()",
+            "g",
+            "g <- b; {g()}; \\(x)g()",
+        ),
+        ("^`f` <- 1\r\n`f`\r\n`f`", "g", "g <- 1\r\ng\r\ng"),
+        ("^`f`<-1;`f`#f", "g", "g<-1;g#f"),
+    ];
+    for (marked, new_name, expected) in rows {
+        let mut db = OakDatabase::new();
+        let cursor = offset(marked.find('^').unwrap() as u32);
+        let file = upsert(&mut db, "test.R", &marked.replacen('^', "", 1));
+        let edits = rename(&db, file, cursor, new_name).unwrap();
+        let actual = edited_text(&db, file, &edits);
+        assert_eq!((marked, actual.as_str()), (marked, expected));
+        assert!(!parse(&actual, RParserOptions::default()).has_errors());
+    }
+}
+
+#[test]
+fn test_rename_keeps_an_escaped_call_apart_from_a_keyword_in_another_file() {
+    let mut db = OakDatabase::new();
+    let main = upsert(&mut db, "main.R", "`a b` <- function() 42; source('h.R')");
+    let source = r#"if (FALSE) 1 else"a\ b"()"#;
+    let helpers = upsert(&mut db, "h.R", source);
+    place_in_workspace_scripts(&mut db, vec![main, helpers]);
+
+    let call = offset(source.find('"').unwrap() as u32);
+    for (file, cursor) in [(main, offset(0)), (helpers, call)] {
+        let edits = rename(&db, file, cursor, "g").unwrap();
+        assert_eq!(
+            edited_text(&db, main, &edits),
+            "g <- function() 42; source('h.R')"
+        );
+        assert_eq!(edited_text(&db, helpers, &edits), "if (FALSE) 1 else g()");
+    }
+}
+
 /// The left `x` of `x %<>% f()` reads the earlier binding and binds the
 /// new one. Rename doesn't link the two. Starting from the first `x`
 /// leaves the final read unchanged, while starting from the final `x`
@@ -527,6 +633,95 @@ fn test_rename_links_both_sides_of_a_binding_operator() {
         })
         .collect();
     assert_eq!(actual, vec!["library(magrittr); g <- 1; g %<>% f(); g"; 3]);
+}
+
+/// A name and a call to it in `h.R`, with ordinary and escaped spellings.
+const SOURCED_CALLS: [(&str, &str); 3] = [
+    ("foo", "foo()\n"),
+    ("`a b`", "`a b`()\n"),
+    ("`a b`", "\"a\\ b\"()\n"),
+];
+
+/// `main.R` and `h.R` after a rename to `g` from each binding of `name` in
+/// `main.R`, in source order, then from the call in `h.R`. `NAME` in `main`
+/// stands for `name`, and `h.R` holds `call`.
+fn renames_with_sourced_call(main: &str, name: &str, call: &str) -> Vec<(String, String)> {
+    let source = main.replace("NAME", name);
+    let mut db = OakDatabase::new();
+    let main = upsert(&mut db, "main.R", &source);
+    let helper = upsert(&mut db, "h.R", call);
+    place_in_workspace_scripts(&mut db, vec![main, helper]);
+
+    let bindings = source.match_indices(name).map(|(start, _)| (main, start));
+    bindings
+        .chain([(helper, 0)])
+        .map(|(file, start)| {
+            let edits = rename(&db, file, offset(start as u32), "g").unwrap();
+            (
+                edited_text(&db, main, &edits),
+                edited_text(&db, helper, &edits),
+            )
+        })
+        .collect()
+}
+
+/// `source(local = TRUE)` runs `h.R` in the frame of the block or function,
+/// where the inner binding shadows the outer one. Lookup in `h.R` reads the
+/// file scope of `main.R` instead. A rename from the outer binding then edits
+/// the call too, which silently makes it run the outer function.
+#[test]
+#[ignore = "known gap: lookup in a file sourced into a local frame misses the bindings of that frame"]
+fn test_rename_keeps_a_call_sourced_into_a_frame_with_its_nearer_binding() {
+    let mut mismatches = Vec::new();
+    for main in [
+        "NAME <- function() 1\nlocal({\n  NAME <- function() 2\n  source('h.R', local = TRUE)\n})\n",
+        "NAME <- function() 1\nf <- function() {\n  NAME <- function() 2\n  source('h.R', local = TRUE)\n}\nf()\n",
+    ] {
+        for (name, call) in SOURCED_CALLS {
+            let outer = main.replacen("NAME", "g", 1).replace("NAME", name);
+            let inner = main.replacen("NAME", name, 1).replace("NAME", "g");
+            let renamed = String::from("g()\n");
+            let expected = vec![
+                (outer, call.to_string()),
+                (inner.clone(), renamed.clone()),
+                (inner, renamed),
+            ];
+            let actual = renames_with_sourced_call(main, name, call);
+            if actual != expected {
+                mismatches.push((name, call, actual));
+            }
+        }
+    }
+    assert_eq!(mismatches, Vec::new());
+}
+
+#[test]
+fn test_rename_links_a_sourced_call_to_the_file_scope_binding_it_reads() {
+    for (name, call) in SOURCED_CALLS {
+        // No nearer binding shadows the outer one
+        let main = "NAME <- function() 1\nlocal({\n  source('h.R', local = TRUE)\n})\n";
+        let renamed = (main.replace("NAME", "g"), String::from("g()\n"));
+        assert_eq!(renames_with_sourced_call(main, name, call), vec![
+            renamed.clone(),
+            renamed
+        ]);
+
+        // `source()` runs `h.R` in the global environment by default
+        let main = "NAME <- function() 1\nlocal({\n  NAME <- function() 2\n  source('h.R')\n})\n";
+        let outer = (
+            main.replacen("NAME", "g", 1).replace("NAME", name),
+            String::from("g()\n"),
+        );
+        let inner = (
+            main.replacen("NAME", name, 1).replace("NAME", "g"),
+            call.to_string(),
+        );
+        assert_eq!(renames_with_sourced_call(main, name, call), vec![
+            outer.clone(),
+            inner,
+            outer
+        ]);
+    }
 }
 
 #[test]

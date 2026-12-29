@@ -1,6 +1,7 @@
 use anyhow::anyhow;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
+use oak_core::identifier::is_valid_identifier;
 use oak_core::identifier::RName;
 use oak_db::connected_deferred_reload;
 use oak_db::workspace_analysis_limit;
@@ -226,7 +227,7 @@ fn group_edits(
             Ok(RenameEdit {
                 file: edit.site.file,
                 range: edit.site.range,
-                new_text: render(delimiter, new_name),
+                new_text: render(db, &edit.site, delimiter, new_name),
             })
         })
         .collect()
@@ -337,11 +338,25 @@ pub fn parameter_rename_calls(
 
 /// Preserve quoted bindings because removing their quotes changes a binding name
 /// into a variable reference.
-fn render(delimiter: Option<char>, new_name: &RName) -> String {
-    match delimiter {
-        Some(delimiter) => new_name.quoted(delimiter),
-        None => new_name.identifier().to_string(),
-    }
+///
+/// Quotes and backticks can touch a keyword, as in ``if (a) `f`else"f"()``. A
+/// bare name needs a space there, or it would join the keyword.
+fn render(db: &dyn Db, site: &FileRange, delimiter: Option<char>, new_name: &RName) -> String {
+    let new_name = match delimiter {
+        Some(delimiter) => return new_name.quoted(delimiter),
+        None => new_name.identifier(),
+    };
+    let source = site.file.source_text(db);
+    let before = source[..site.range.start().into()].chars().next_back();
+    let after = source[site.range.end().into()..].chars().next();
+
+    // A backticked name is never part of a longer valid identifier.
+    let joins_before =
+        before.is_some_and(|neighbor| is_valid_identifier(&format!("{neighbor}{new_name}")));
+    let joins_after =
+        after.is_some_and(|neighbor| is_valid_identifier(&format!("{new_name}{neighbor}")));
+    let space = |joins: bool| if joins { " " } else { "" };
+    format!("{}{new_name}{}", space(joins_before), space(joins_after))
 }
 
 /// The quote to keep for a string site, or `None` for an identifier.
