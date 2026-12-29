@@ -427,9 +427,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let Some((name, range)) = assignment_name(&target) else {
             // The root of a `<<-` replacement such as `x$a <<- v` stays a plain
             // use. R reads and rebinds `x` in an enclosing frame, and the
-            // index records no definition there. A captured root, as in
-            // `names(quote(x)) <<- v`, gets no use: lookup would start in the
-            // current frame and could link it to a local `x` that R skips.
+            // index records no definition there. Lookup from the use starts
+            // in the current frame, so it can find a local `x` that R skips.
+            // Don't add a use for a captured root, as in
+            // `names(quote(x)) <<- v`: it would have the same problem.
             if super_assign {
                 self.walk_expression(&target);
             } else {

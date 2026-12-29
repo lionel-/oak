@@ -753,7 +753,29 @@ fn test_bquote_reads_every_spelling_of_its_operators() {
     }
 }
 
-/// The names from `a` to `e` that `bquote()` evaluates, in order.
+/// In `take(quote(h(x, ...))) <- v`, R calls `h()` before `quote()`.
+/// `quote()` captures the name of the temporary holding the result of
+/// `h()`, not the call. Here `h()` forces `width`, so `source(p)` reads
+/// `b.R`.
+///
+/// Oak skips the call to `h()` inside `quote()`. Since `h()` has no
+/// declaration, Oak should count the write to `p` as possible and leave
+/// the path unknown, as with `identity()` instead of `quote()`.
+#[test]
+#[ignore = "known gap: a capturing getter hides the arguments of the getter it reads"]
+fn test_getter_below_a_capture_runs_its_arguments() {
+    let functions = "h <- function(x, width) { force(width); x }; \
+        `take<-` <- `quote<-` <- `h<-` <- function(x, ..., value) value; x <- 1";
+    check(&[(
+        functions,
+        "x |> h(width = { p <- 'b.R' }) |> quote() |> take() <- 2",
+        "take(quote(h(x, width = { p <- 'b.R' }))) <- 2",
+        &[],
+    )]);
+}
+
+/// The uses of `a` through `e` in the order Oak visits them, including
+/// those in possible splices.
 fn hole_order(body: &str, splice: &str) -> String {
     let index = build(&format!("bquote({body}, splice = {splice})"));
     let file = ScopeId::from(0);
@@ -946,8 +968,10 @@ fn followed(code: &str) -> Vec<String> {
     sourced(&index).into_iter().map(String::from).collect()
 }
 
-/// Outside a valid pipe, R rejects a bare `_` at the root of an assignment
-/// target. Air parses it as an identifier, but Oak records no definition there.
+/// Outside a valid pipe, R rejects a bare `_` at the root of a complex
+/// assignment target. Air parses it as an identifier, but Oak records no
+/// replacement definition there. Oak still records a definition for `_ <- 7`,
+/// although R rejects it too.
 #[test]
 fn test_replacement_of_a_placeholder_binds_nothing() {
     let definitions = |code: &str| -> Vec<String> {

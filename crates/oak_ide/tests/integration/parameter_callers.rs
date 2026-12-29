@@ -3423,6 +3423,22 @@ fn test_rename_checks_a_pipe_across_files() {
     }
 }
 
+/// When `x` is bound, R calls `h()` with `width = 5` before `quote()` in
+/// both assignments. Renaming only the parameter leaves `width = 5` as
+/// an unused argument.
+#[test]
+#[ignore = "known gap: a capturing getter hides the call of the getter it reads"]
+fn test_rename_checks_a_getter_below_a_capture() {
+    let target = "`width =` at <width> is in the target of an assignment, which Oak doesn't check.";
+    check_pairs(&[(
+        "x, width = 1",
+        "x |> h(width = 5) |> quote() |> take() <- 3",
+        "take(quote(h(x, width = 5))) <- 3",
+        "size",
+        Some(target),
+    )]);
+}
+
 /// `relay(x, width = 10)[1] <- v` calls `relay()` with `width` and then `relay<-`
 /// with the same name. Oak can't edit a name that both get.
 #[test]
