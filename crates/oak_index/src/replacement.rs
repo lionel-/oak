@@ -4,6 +4,7 @@ use aether_syntax::AnyRExpression;
 use aether_syntax::RCall;
 use biome_rowan::AstNode;
 use biome_rowan::AstSeparatedList;
+use oak_core::call::piped_call;
 use oak_core::syntax_ext::assignment_target_root;
 use oak_core::syntax_ext::is_dots_symbol;
 use oak_core::syntax_ext::is_pipe_placeholder;
@@ -31,9 +32,7 @@ pub enum Replacement {
     /// it calls `h()`, because an assignment can't modify `...`.
     ///
     /// Compiled code can run both. In `h(..., width = 9)[1] <- v`, `h()` then gets
-    /// `width`, which we miss. We also use this answer for
-    /// `x |> h(...) |> names() <- v`, which modifies `x`, because we only look at
-    /// the first operand that is written in `h()`.
+    /// `width`, which we miss.
     Fails,
     /// Any of the above, or an ordinary call of `h()`. In `` `<-`(h(x), v) ``,
     /// the operator is called by name, and `<-` can also be a function that
@@ -82,7 +81,11 @@ pub fn replacement(call: &RCall) -> Option<Replacement> {
                     target = binary.into();
                     continue;
                 }
-                if let Some(placeholder) = placeholder(&stage) {
+                if piped_call(&binary).is_some() {
+                    if modified_expression(&binary.into())?? != target {
+                        return None;
+                    }
+                } else if let Some(placeholder) = placeholder(&stage) {
                     target = placeholder;
                     continue;
                 }
@@ -147,8 +150,8 @@ mod tests {
             ("1 ->> f(g(h(x))$a, 2)[[1]]", both),
             ("h(...) <- 1", Some(Replacement::Fails)),
             ("h(names(`...`)[1])[1] <- 1", Some(Replacement::Fails)),
-            // This modifies `x`.
-            ("x |> h(...) |> names() <- 1", Some(Replacement::Fails)),
+            ("... |> h() |> names() <- 1", Some(Replacement::Fails)),
+            ("x |> h(...) |> names() <- 1", both),
             ("x[h(1)] <- 1", None),
             ("x[h(...)] <- 1", None),
             ("f(x, h(1)) <- 1", None),

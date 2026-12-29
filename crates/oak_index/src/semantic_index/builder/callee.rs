@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use aether_syntax::RCall;
-use biome_rowan::AstSeparatedList;
+use oak_core::call::CallView;
 use oak_core::syntax_ext::strip_parentheses;
 
 use super::call_head;
@@ -456,21 +456,14 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     // the writer check, including through a re-export or mask. Only bare
     // symbols and strings add lookups. The value check covers `base::source`.
     fn spells_writer(&self, call: &RCall) -> bool {
-        let Ok(args) = call.arguments() else {
-            return false;
-        };
-        args.items()
-            .iter()
-            .flatten()
-            .filter_map(|arg| arg.value())
-            .any(
-                |value| match bare_head(&strip_parentheses(value), UseKind::Function) {
-                    CallHead::Bare { name, .. } => bare_declarations(&self.resolver, &name)
-                        .any(|declaration| declaration.may_write_through_reexport_or_mask()),
-                    CallHead::Undecodable => true,
-                    CallHead::Dynamic | CallHead::Qualified { .. } => false,
-                },
-            )
+        CallView::from_call(call).expressions().any(|value| {
+            match bare_head(&strip_parentheses(value), UseKind::Function) {
+                CallHead::Bare { name, .. } => bare_declarations(&self.resolver, &name)
+                    .any(|declaration| declaration.may_write_through_reexport_or_mask()),
+                CallHead::Undecodable => true,
+                CallHead::Dynamic | CallHead::Qualified { .. } => false,
+            }
+        })
     }
 
     /// An enclosing scope can bind `name` after a lazy body is defined

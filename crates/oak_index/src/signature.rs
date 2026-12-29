@@ -14,9 +14,13 @@ use aether_syntax::RParameter;
 use aether_syntax::RParameters;
 use biome_rowan::AstNode;
 use biome_rowan::AstSeparatedList;
+use oak_core::call::ArgumentView;
+use oak_core::call::CallView;
+use oak_core::call::PipeInput;
 use oak_core::identifier::is_valid_symbol;
 use oak_core::string::decode_string;
-use oak_core::syntax_ext::RArgumentExt;
+use oak_core::syntax_ext::is_dots_symbol;
+use oak_core::syntax_ext::RCallExt;
 use oak_core::syntax_ext::RIdentifierExt;
 
 use crate::value::Value;
@@ -680,19 +684,87 @@ pub fn expand_dots<'a>(
 pub struct MatchedArguments<'s> {
     signature: &'s Signature,
     matches: ArgumentMap,
-    /// One entry per call argument, in call order.
-    values: Vec<SuppliedValue>,
+    /// One entry per supplied argument, in call order.
+    entries: Vec<ArgumentEntry>,
     /// The call has no argument list, which only a malformed tree lacks.
     malformed: bool,
+    /// See [`Self::has_unplaced_input()`].
+    has_unplaced_input: bool,
     /// A call matched by position writes `...` or an empty argument in a
     /// slot (see [`match_arguments_by_position()`]). Evaluating either fails.
     evaluation_fails: bool,
 }
 
+/// An argument that R supplies to a call, with its name as the match reads it.
 #[derive(Debug, Clone)]
-struct SuppliedValue {
-    is_named: bool,
+pub struct ArgumentEntry {
+    view: ArgumentView,
+    /// The expression of `view`, stored so that a match can lend it.
     value: Option<AnyRExpression>,
+    name: ArgumentName,
+}
+
+#[derive(Debug, Clone)]
+enum ArgumentName {
+    /// The argument has no name clause.
+    None,
+    Read(String),
+    /// The name clause didn't parse.
+    Unreadable,
+}
+
+impl ArgumentEntry {
+    fn new(view: ArgumentView, read_name: fn(&AnyRArgumentName) -> String) -> Self {
+        let name = match view.written().and_then(|written| written.name_clause()) {
+            None => ArgumentName::None,
+            Some(clause) => match clause.name() {
+                Ok(name) => ArgumentName::Read(read_name(&name)),
+                Err(_) => ArgumentName::Unreadable,
+            },
+        };
+        Self {
+            value: view.expression(),
+            view,
+            name,
+        }
+    }
+
+    /// The expression R supplies, or `None` for an empty argument and one that
+    /// didn't parse. In `x |> f(data = _)`, this is `x`.
+    pub fn value(&self) -> Option<&AnyRExpression> {
+        self.value.as_ref()
+    }
+
+    /// The argument in the parentheses of the call, with its name: `data = _`
+    /// in `x |> f(data = _)`. `None` for a pipe input that no `_` stands for,
+    /// and for an argument that didn't parse.
+    pub fn written(&self) -> Option<&RArgument> {
+        self.view.written()
+    }
+
+    fn is_named(&self) -> bool {
+        !matches!(self.name, ArgumentName::None)
+    }
+
+    /// The argument as a closure call supplies it.
+    fn supplied(&self) -> SuppliedArgument<'_> {
+        if self.view == ArgumentView::Malformed {
+            return SuppliedArgument::Malformed;
+        }
+        // R expands `...` whatever name it is given, so `junk = ...` may supply
+        // nothing.
+        if self.value.as_ref().is_some_and(is_dots_symbol) {
+            return SuppliedArgument::ForwardedDots;
+        }
+        match &self.name {
+            ArgumentName::None => SuppliedArgument::Positional,
+            ArgumentName::Read(name) => SuppliedArgument::Named {
+                name,
+                empty: self.value.is_none(),
+            },
+            ArgumentName::Unreadable => SuppliedArgument::UnreadableName,
+        }
+    }
 }
 
 /// A matched call argument, including whether it was supplied with a name.
@@ -709,8 +781,8 @@ pub struct MatchedArgument<'a> {
     pub value: Option<&'a AnyRExpression>,
 }
 
-/// Match `call`'s arguments to `signature` (see [`match_supplied()`]). Types
-/// play no part.
+/// Match the arguments that R supplies to `call` to `signature` (see
+/// [`CallView::arguments()`] and [`match_supplied()`]). Types play no part.
 pub fn match_arguments<'s>(signature: &'s Signature, call: &RCall) -> MatchedArguments<'s> {
     match_call(signature, call, Slots::Closure)
 }
@@ -735,17 +807,17 @@ pub fn match_arguments_by_position<'s>(
     signature: &'s Signature,
     call: &RCall,
 ) -> MatchedArguments<'s> {
-    match_call(signature, call, Slots::Written)
+    match_call(signature, call, Slots::Position)
 }
 
-/// How the written arguments of a call become slots to match.
+/// How the supplied arguments of a call become slots to match.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Slots {
     /// R uses tags for name matching and expands `...` in closure calls.
     Closure,
-    /// Match by position, ignoring tags. Each written argument takes one
-    /// slot, including `...`.
-    Written,
+    /// Match by position, ignoring tags. Each argument takes one slot,
+    /// including `...`.
+    Position,
 }
 
 fn match_call<'s>(signature: &'s Signature, call: &RCall, slots: Slots) -> MatchedArguments<'s> {
@@ -765,57 +837,49 @@ fn match_call<'s>(signature: &'s Signature, call: &RCall, slots: Slots) -> Match
                 forwards_dots: false,
                 duplicates_exact_name: false,
             },
-            values: Vec::new(),
+            entries: Vec::new(),
             malformed: true,
+            has_unplaced_input: false,
             evaluation_fails: false,
         };
     };
     let supplied = match slots {
         Slots::Closure => arguments.supplied(),
-        Slots::Written => arguments
-            .items
+        Slots::Position => arguments
+            .entries
             .iter()
-            .map(|item| match item {
-                Some(_) => SuppliedArgument::Positional,
-                None => SuppliedArgument::Malformed,
+            .map(|entry| match &entry.view {
+                ArgumentView::Malformed => SuppliedArgument::Malformed,
+                _ => SuppliedArgument::Positional,
             })
             .collect(),
     };
 
-    let evaluation_fails = slots == Slots::Written &&
-        arguments
-            .items
-            .iter()
-            .flatten()
-            .any(|item| is_dots(item) || item.value().is_none());
+    // A closure call expands `...` instead (see `ArgumentView::expands_dots()`).
+    let evaluation_fails = slots == Slots::Position &&
+        arguments.entries.iter().any(|entry| {
+            entry.view != ArgumentView::Malformed &&
+                matches!(entry.value, None | Some(AnyRExpression::RDots(_)))
+        });
     let matches = match_supplied(signature, &supplied);
-    let values = arguments
-        .items
-        .into_iter()
-        .map(|item| SuppliedValue {
-            is_named: item
-                .as_ref()
-                .is_some_and(|item| item.name_clause().is_some()),
-            value: item.and_then(|item| item.value()),
-        })
-        .collect();
 
     MatchedArguments {
         signature,
         matches,
-        values,
+        entries: arguments.entries,
         malformed: false,
+        has_unplaced_input: arguments.has_unplaced_input,
         evaluation_fails,
     }
 }
 
-/// The arguments written in a call, with the names that
-/// [`SuppliedArgument::Named`] borrows. Use it to match one call to several
-/// signatures.
+/// The arguments that R supplies to a call, including the input of a native
+/// pipe that Oak can place, with the names that [`SuppliedArgument::Named`]
+/// borrows. Use it to match one call to several signatures.
 pub struct CallArguments {
     list: RCallArguments,
-    items: Vec<Option<RArgument>>,
-    names: Vec<Option<Option<String>>>,
+    entries: Vec<ArgumentEntry>,
+    has_unplaced_input: bool,
 }
 
 impl CallArguments {
@@ -828,52 +892,44 @@ impl CallArguments {
 
     fn with_names(call: &RCall, read_name: fn(&AnyRArgumentName) -> String) -> Option<Self> {
         let list = call.arguments().ok()?;
-        let items: Vec<Option<RArgument>> = list.items().iter().map(|item| item.ok()).collect();
-        let names = items
-            .iter()
-            .map(|item| {
-                let clause = item.as_ref()?.name_clause()?;
-                Some(clause.name().ok().map(|name| read_name(&name)))
-            })
+        let view = CallView::from_call(call);
+        let has_unplaced_input = match view.input() {
+            PipeInput::None => call.is_piped(),
+            PipeInput::Unplaced => true,
+            PipeInput::Prepended(_) | PipeInput::Substituted { .. } => false,
+        };
+        let entries = view
+            .arguments()
+            .map(|argument| ArgumentEntry::new(argument, read_name))
             .collect();
-        Some(Self { list, items, names })
+        Some(Self {
+            list,
+            entries,
+            has_unplaced_input,
+        })
     }
 
     /// The arguments as a closure call supplies them, in call order.
     /// Both `` `...` `` and the `_` in `... |> f(x = _)` count as
-    /// [`SuppliedArgument::ForwardedDots`] (see [`RArgumentExt::expands_dots()`]).
+    /// [`SuppliedArgument::ForwardedDots`] (see [`ArgumentView::expands_dots()`]).
     pub fn supplied(&self) -> Vec<SuppliedArgument<'_>> {
-        self.items
-            .iter()
-            .zip(&self.names)
-            .map(|(item, name)| match (item, name) {
-                (None, _) => SuppliedArgument::Malformed,
-                // R expands `...` whatever name it is given, so `junk = ...` may
-                // supply nothing.
-                (Some(item), _) if item.expands_dots() => SuppliedArgument::ForwardedDots,
-                (Some(_), None) => SuppliedArgument::Positional,
-                (Some(item), Some(Some(name))) => SuppliedArgument::Named {
-                    name,
-                    empty: item.value().is_none(),
-                },
-                (Some(_), Some(None)) => SuppliedArgument::UnreadableName,
-            })
-            .collect()
+        self.entries.iter().map(ArgumentEntry::supplied).collect()
     }
 
     /// These arguments without the name of the first one. In
     /// `h(width = x, 10)[1] <- v`, R matches `x` by position when it calls the
     /// getter `h()`.
     pub fn without_first_name(mut self) -> Self {
-        if let Some(name) = self.names.first_mut() {
-            *name = None;
+        if let Some(first) = self.entries.first_mut() {
+            first.name = ArgumentName::None;
         }
         self
     }
 
-    /// The syntax of the argument at `index`, `None` when it didn't parse.
+    /// The written argument at `index` in supplied argument order.
+    /// In `x |> f(y)`, index 0 has no written argument and index 1 is `y`.
     pub fn syntax(&self, index: usize) -> Option<&RArgument> {
-        self.items.get(index)?.as_ref()
+        self.entries.get(index)?.written()
     }
 
     /// Whether a delimiter is missing or a whole argument didn't parse, so
@@ -884,11 +940,14 @@ impl CallArguments {
         self.list.l_paren_token().is_err() ||
             self.list.r_paren_token().is_err() ||
             self.list.items().separators().any(|token| token.is_err()) ||
-            self.items.iter().any(|item| match item {
+            self.entries.iter().any(|entry| match &entry.view {
                 // The parser recovers from `f(2 = 1)` with a bogus value, which
                 // can hold what was meant as a name.
-                Some(item) => matches!(item.value(), Some(AnyRExpression::RBogusExpression(_))),
-                None => true,
+                ArgumentView::Written(written) | ArgumentView::Substituted { written, .. } => {
+                    matches!(written.value(), Some(AnyRExpression::RBogusExpression(_)))
+                },
+                ArgumentView::Prepended(_) => false,
+                ArgumentView::Malformed => true,
             })
     }
 
@@ -921,12 +980,6 @@ pub fn is_uncertain_name(name: &str) -> bool {
     name.contains(['\\', '\r'])
 }
 
-/// Whether the value is a bare `...`, for calls matched by position. A
-/// closure call expands `...`, so it uses [`RArgumentExt::expands_dots()`].
-fn is_dots(item: &RArgument) -> bool {
-    matches!(item.value(), Some(AnyRExpression::RDots(_)))
-}
-
 impl<'s> MatchedArguments<'s> {
     pub fn signature(&self) -> &'s Signature {
         self.signature
@@ -949,31 +1002,44 @@ impl<'s> MatchedArguments<'s> {
         self.matches.forwards_dots
     }
 
+    /// Whether a pipe supplies the call with an input that isn't among
+    /// [`Self::arguments()`]: Oak can't place it, or the pipe is `%>%`.
+    pub fn has_unplaced_input(&self) -> bool {
+        self.has_unplaced_input
+    }
+
+    /// The argument matched to `formal`, even if empty. `None` for `...`,
+    /// an unlisted formal or a formal that no argument matched.
+    pub fn entry(&self, formal: &str) -> Option<&ArgumentEntry> {
+        self.entry_at(self.signature.position(formal)?)
+    }
+
+    fn entry_at(&self, index: usize) -> Option<&ArgumentEntry> {
+        Some(&self.entries[self.matches.formal_argument(index)?])
+    }
+
     /// The expression bound to `formal`. `None` when the call omits it,
     /// supplies it empty, or the signature doesn't list it.
     pub fn get(&self, formal: &str) -> Option<&AnyRExpression> {
-        self.get_with_kind(formal).map(|(value, _)| value)
+        self.entry(formal)?.value()
     }
 
     /// The expression bound to `formal` and how it matched.
     pub(crate) fn get_with_kind(&self, formal: &str) -> Option<(&AnyRExpression, MatchKind)> {
-        let index = self.signature.position(formal)?;
-        self.get_at_with_kind(index)
+        let argument = self
+            .matches
+            .formal_argument(self.signature.position(formal)?)?;
+        let ArgumentMatch::Formal { kind, .. } = self.matches.arguments[argument] else {
+            return None;
+        };
+        Some((self.entries[argument].value()?, kind))
     }
 
     /// The expression bound to the formal at `index` in the signature. A
     /// caller walking the formals in order uses it instead of `get()`, which
     /// searches the signature for each name.
     pub(crate) fn get_at(&self, index: usize) -> Option<&AnyRExpression> {
-        self.get_at_with_kind(index).map(|(value, _)| value)
-    }
-
-    fn get_at_with_kind(&self, index: usize) -> Option<(&AnyRExpression, MatchKind)> {
-        let argument = self.matches.formal_argument(index)?;
-        let ArgumentMatch::Formal { kind, .. } = self.matches.arguments[argument] else {
-            return None;
-        };
-        Some((self.values[argument].value.as_ref()?, kind))
+        self.entry_at(index)?.value()
     }
 
     /// Each call argument in call order.
@@ -981,16 +1047,16 @@ impl<'s> MatchedArguments<'s> {
         self.matches
             .arguments
             .iter()
-            .zip(&self.values)
-            .map(|(matched, value)| MatchedArgument {
+            .zip(&self.entries)
+            .map(|(matched, entry)| MatchedArgument {
                 formal: match matched {
                     ArgumentMatch::Formal { index, .. } => {
                         Some(self.signature.formals[*index].name())
                     },
                     _ => None,
                 },
-                is_named: value.is_named,
-                value: value.value.as_ref(),
+                is_named: entry.is_named(),
+                value: entry.value(),
             })
     }
 
@@ -1009,8 +1075,8 @@ impl<'s> MatchedArguments<'s> {
         self.matches
             .arguments
             .iter()
-            .zip(&self.values)
-            .any(|(matched, value)| value.is_named && *matched == ArgumentMatch::Unknown)
+            .zip(&self.entries)
+            .any(|(matched, entry)| entry.is_named() && *matched == ArgumentMatch::Unknown)
     }
 
     /// The formals of a complete signature that receive no argument, or an
@@ -1023,9 +1089,8 @@ impl<'s> MatchedArguments<'s> {
             .enumerate()
             .filter(move |(index, formal)| {
                 let has_value = self
-                    .matches
-                    .formal_argument(*index)
-                    .is_some_and(|argument| self.values[argument].value.is_some());
+                    .entry_at(*index)
+                    .is_some_and(|entry| entry.value().is_some());
                 self.signature.complete &&
                     !formal.is_dots() &&
                     formal.default.is_none() &&
@@ -1054,11 +1119,11 @@ impl<'s> MatchedArguments<'s> {
     }
 
     pub fn len(&self) -> usize {
-        self.values.len()
+        self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.values.is_empty()
+        self.entries.is_empty()
     }
 }
 
@@ -1110,6 +1175,7 @@ mod tests {
     use aether_parser::RParserOptions;
     use aether_syntax::RCall;
     use aether_syntax::RFunctionDefinition;
+    use aether_syntax::RSyntaxNode;
     use biome_rowan::AstNode;
 
     use super::expand_dots;
@@ -1916,6 +1982,60 @@ mod tests {
             matched.get_with_kind("second").map(|(_, kind)| kind),
             Some(MatchKind::Positional)
         );
+    }
+
+    /// Each entry pairs the expression a native pipe supplies with the argument
+    /// written for it and the name the match reads.
+    #[test]
+    fn test_call_arguments_place_the_pipe_input() {
+        for (code, expected) in [
+            ("x |> f(b = 1)", &[("x", None), ("1", Some("b = 1"))][..]),
+            ("x |> f(1, b = _)", &[
+                ("1", Some("1")),
+                ("x", Some("b = _")),
+            ]),
+            ("f(1, b = x)", &[("1", Some("1")), ("x", Some("b = x"))]),
+            // The input isn't placed, so the arguments are the written ones.
+            ("x |> f(1, _)", &[("1", Some("1")), ("_", Some("_"))]),
+            ("x %>% f(1)", &[("1", Some("1"))]),
+        ] {
+            let arguments = CallArguments::new(&call(code)).unwrap();
+            let text = |node: &RSyntaxNode| node.text_trimmed().to_string();
+            let entries: Vec<_> = arguments
+                .entries
+                .iter()
+                .map(|entry| {
+                    let value = entry.value().map(|value| text(value.syntax()));
+                    let written = entry.written().map(|written| text(written.syntax()));
+                    (value.unwrap(), written)
+                })
+                .collect();
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|(value, written)| (value.to_string(), written.map(str::to_string)))
+                .collect();
+            assert_eq!((code, entries), (code, expected));
+        }
+
+        // A named placeholder matches by name. A prepended input takes
+        // the first position left open by named arguments.
+        let signature = Signature::from_names(["a", "b"]);
+        for (code, a, b) in [
+            ("x |> f(1)", "x", "1"),
+            ("x |> f(1, a = _)", "x", "1"),
+            ("x |> f(a = 1)", "1", "x"),
+        ] {
+            let matched = match_arguments(&signature, &call(code));
+            let value = |name| {
+                matched
+                    .get(name)
+                    .unwrap()
+                    .syntax()
+                    .text_trimmed()
+                    .to_string()
+            };
+            assert_eq!((code, value("a"), value("b")), (code, a.into(), b.into()));
+        }
     }
 
     #[test]

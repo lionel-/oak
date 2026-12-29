@@ -1840,33 +1840,57 @@ fn test_value_inexact_argument_names_withhold_values() {
 }
 
 #[test]
-fn test_value_native_pipe_withholds_values() {
-    // R evaluates `lhs |> f(args)` as `f(lhs, args)`.
-    for code in [
-        "p <- \"a.R\"\nlist(p = \"b.R\") |> with(source(p))\n",
-        "x |> source(\"a.R\")\n",
-    ] {
-        assert_eq!(sourced_paths(code), Vec::<String>::new());
+fn test_value_pipe_placement() {
+    // R evaluates `lhs |> f(args)` as `f(lhs, args)`. Oak can't place the
+    // left side of `%>%`, so it withholds the values.
+    for pipe in ["|>", "%>%"] {
+        for code in [
+            format!("p <- \"a.R\"\nlist(p = \"b.R\") {pipe} with(source(p))\n"),
+            format!("x {pipe} source(\"a.R\")\n"),
+        ] {
+            assert_eq!(sourced_paths(&code), Vec::<String>::new());
+        }
     }
 
-    // The scan would otherwise bind a variable called `b.R`.
-    let index = index_with_base("\"p\" |> assign(\"b.R\")");
+    // With `%>%`, Oak can't tell which argument names the variable.
+    // Treating `assign("b.R")` as the whole call would bind `b.R`.
+    let index = index_with_base("\"p\" %>% assign(\"b.R\")");
     assert!(only_assign_def(&index).is_none());
-    assert_eq!(
-        sourced_paths("p <- \"a.R\"\n\"p\" |> assign(\"b.R\")\nsource(p)\n"),
-        ["a.R"]
-    );
+    let index = index_with_base("\"p\" |> assign(\"b.R\")");
+    assert!(only_assign_def(&index).is_some());
+    assert_eq!(index.export("p").count(), 1);
+    // Only with `|>` can Oak identify the write to `p` and discard
+    // its earlier value. With `%>%`, `source(p)` still resolves to `a.R`.
+    for (pipe, sourced) in [("|>", &[][..]), ("%>%", &["a.R"])] {
+        assert_eq!(
+            sourced_paths(&format!(
+                "p <- \"a.R\"\n\"p\" {pipe} assign(\"b.R\")\nsource(p)\n"
+            )),
+            sourced
+        );
+    }
 }
 
 #[test]
-fn test_value_native_pipe_attach_is_dynamic() {
+fn test_value_pipe_attach() {
     // R evaluates `library("grid", pkg, character.only = TRUE)`, which
-    // attaches grid, not the package `pkg` holds.
-    for code in [
-        "pkg <- \"splines\"\n\"grid\" |> library(pkg, character.only = TRUE)\n",
-        "\"grid\" |> library(splines)\n",
+    // attaches grid, not the package `pkg` holds. Oak can't place the left
+    // side of `%>%`, so that attach is dynamic.
+    for (setup, call) in [
+        (
+            "pkg <- \"splines\"\n",
+            "library(pkg, character.only = TRUE)",
+        ),
+        ("", "library(splines)"),
     ] {
-        let index = index_with_base(code);
+        let index = index_with_base(&format!("{setup}\"grid\" |> {call}\n"));
+        assert_eq!(semantic_call_kinds(&index), [&SemanticCallKind::Attach {
+            package: "grid".into(),
+            region: AttachRegion::Unconditional,
+        }]);
+        assert!(!index.has_dynamic_attach());
+
+        let index = index_with_base(&format!("{setup}\"grid\" %>% {call}\n"));
         assert_eq!(semantic_call_kinds(&index), Vec::<&SemanticCallKind>::new());
         assert!(index.has_dynamic_attach());
     }
@@ -8945,6 +8969,10 @@ fn test_disputed_attach() {
             28..42,
             7..14,
         )]),
+        ("if (k) library <- identity; 'shiny' |> library()", vec![(
+            39..48,
+            7..14,
+        )]),
         (
             "if (k) library <- 1 else library <- identity; library(shiny)",
             vec![(46..60, 25..32)],
@@ -8987,7 +9015,7 @@ fn test_disputed_attach() {
 #[test]
 fn test_disputed_attach_without_candidates() {
     for code in [
-        "if (k) library <- identity; 'shiny' |> library()",
+        "if (k) library <- identity; 'shiny' %>% library()",
         "f <- function(...) { if (k) library <- identity; library(...) }",
         "if (k) library <- identity; library(pkg, character.only = TRUE)",
     ] {

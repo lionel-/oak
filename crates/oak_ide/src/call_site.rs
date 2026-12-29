@@ -18,7 +18,6 @@ use biome_rowan::TextSize;
 use oak_core::call::CallView;
 use oak_core::call::PipeInput;
 use oak_core::syntax_ext::delimiters_contain;
-use oak_core::syntax_ext::is_dots_symbol;
 use oak_core::syntax_ext::is_name_token;
 use oak_core::syntax_ext::last_token_before;
 use oak_core::syntax_ext::touches;
@@ -74,11 +73,7 @@ pub enum PipePlacement {
     /// The call isn't on the right of `|>`. It may be on the right of `%>%`.
     None,
     /// The input comes before the written arguments, as in `x |> f(y)`.
-    Prepended {
-        /// Whether the input is `...`, which R expands into any number of
-        /// arguments.
-        is_dots: bool,
-    },
+    Prepended,
     /// The input takes the place of `_` in a written argument, as in
     /// `x |> f(y, data = _)`. The supplied arguments have the names and order
     /// of the written ones.
@@ -120,18 +115,16 @@ impl CallSite {
     /// up the formals, and for an argument an incomplete signature can't
     /// place.
     pub fn active_formal(&self, signature: &Signature) -> Option<ActiveFormal> {
-        let written: Vec<SuppliedArgument> = self
-            .arguments
-            .iter()
-            .map(|argument| match &argument.name {
-                Some(name) => SuppliedArgument::Named {
-                    name,
-                    empty: argument.value.is_none(),
-                },
-                None => SuppliedArgument::Positional,
-            })
-            .collect();
-        let (mut supplied, active) = self.supply(written, SuppliedArgument::Positional);
+        let input = (self.pipe == PipePlacement::Prepended).then_some(SuppliedArgument::Positional);
+        let written = self.arguments.iter().map(|argument| match &argument.name {
+            Some(name) => SuppliedArgument::Named {
+                name,
+                empty: argument.value.is_none(),
+            },
+            None => SuppliedArgument::Positional,
+        });
+        let mut supplied: Vec<SuppliedArgument> = input.into_iter().chain(written).collect();
+        let active = self.supply_active(&mut supplied);
 
         match match_supplied(signature, &supplied).arguments()[active] {
             ArgumentMatch::Formal { index, .. } => Some(ActiveFormal::Matched(index)),
@@ -159,7 +152,8 @@ impl CallSite {
     /// The formal that [`match_every_expansion()`] establishes for the
     /// argument at the cursor, for every expansion R accepts.
     ///
-    /// `written` identifies arguments that expand. [`Self::active_formal()`]
+    /// `arguments` include any native pipe input Oak can place and identify
+    /// arguments that expand. [`Self::active_formal()`]
     /// treats `...` as one argument and uses its written name, if any,
     /// even though R ignores the name in `x = ...`. So in
     /// `f(x = ..., x = 1)`, it takes the last argument for a repeated name.
@@ -170,9 +164,10 @@ impl CallSite {
     pub(crate) fn formal_in_every_expansion(
         &self,
         signature: &Signature,
-        written: &CallArguments,
+        arguments: &CallArguments,
     ) -> Option<usize> {
-        let (supplied, active) = self.supply(written.supplied(), SuppliedArgument::ForwardedDots);
+        let mut supplied = arguments.supplied();
+        let active = self.supply_active(&mut supplied);
         if self.pipe == PipePlacement::Unplaced || supplied.contains(&SuppliedArgument::Malformed) {
             return None;
         }
@@ -182,30 +177,17 @@ impl CallSite {
         }
     }
 
-    /// The arguments that R supplies, given the `written` ones, and the index
-    /// among them of the argument at the cursor. In `f(|)`, the argument list is
-    /// empty, so supply a positional argument there.
-    ///
-    /// `dots` stands for a `...` that the pipe puts before the written
-    /// arguments. One that replaces a `_` is already in `written`.
-    fn supply<'a>(
-        &self,
-        mut written: Vec<SuppliedArgument<'a>>,
-        dots: SuppliedArgument<'a>,
-    ) -> (Vec<SuppliedArgument<'a>>, usize) {
-        let active = self.active.min(written.len());
-        if active == written.len() {
-            written.push(SuppliedArgument::Positional);
+    /// The index of the argument at the cursor in `supplied`, which starts with
+    /// the pipe input if that comes before the written arguments. In `f(|)` and
+    /// `x |> f(|)`, nothing is written at the cursor, so supply a positional
+    /// argument there.
+    fn supply_active(&self, supplied: &mut Vec<SuppliedArgument>) -> usize {
+        let input = usize::from(self.pipe == PipePlacement::Prepended);
+        let active = (input + self.active).min(supplied.len());
+        if active == supplied.len() {
+            supplied.push(SuppliedArgument::Positional);
         }
-        let input = match self.pipe {
-            PipePlacement::Prepended { is_dots: true } => dots,
-            PipePlacement::Prepended { is_dots: false } => SuppliedArgument::Positional,
-            PipePlacement::None | PipePlacement::Substituted | PipePlacement::Unplaced => {
-                return (written, active);
-            },
-        };
-        written.insert(0, input);
-        (written, active + 1)
+        active
     }
 }
 
@@ -325,9 +307,7 @@ pub fn call_site(call: &RCall, offset: TextSize) -> Option<CallSite> {
 fn pipe_placement(view: &CallView) -> PipePlacement {
     match view.input() {
         PipeInput::None => PipePlacement::None,
-        PipeInput::Prepended(input) => PipePlacement::Prepended {
-            is_dots: is_dots_symbol(input),
-        },
+        PipeInput::Prepended(_) => PipePlacement::Prepended,
         PipeInput::Substituted { .. } => PipePlacement::Substituted,
         PipeInput::Unplaced => PipePlacement::Unplaced,
     }
@@ -401,6 +381,36 @@ mod tests {
             None => call,
         };
         node.descendants().find_map(RCall::cast).unwrap()
+    }
+
+    /// A piped `...` expands just like a written `...`. In `x |> f(|)`,
+    /// the cursor adds a position after the input, as in `f(x, |)`.
+    #[test]
+    fn test_native_pipe_supplies_its_input_once() {
+        let signature = Signature::from_names(["a", "b", "c"]);
+        for (piped, ordinary, formal) in [
+            ("x |> f(|1)", "f(x, |1)", Some(1)),
+            ("x |> f(|)", "f(x, |)", Some(1)),
+            ("x |> f(|, a = _)", "f(|, a = x)", Some(1)),
+            ("x |> f(1, |)", "f(x, 1, |)", Some(2)),
+            ("... |> f(|)", "f(..., |)", None),
+            ("... |> f(|b = 1)", "f(..., |b = 1)", Some(1)),
+            ("... |> f(b = 1, |)", "f(..., b = 1, |)", None),
+            ("... |> f(tag = _, |...)", "f(tag = ..., |...)", None),
+            ("... |> f(tag = _, |b = 1)", "f(tag = ..., |b = 1)", Some(1)),
+            ("... |> f(|1, tag = _)", "f(|1, tag = ...)", None),
+        ] {
+            for code in [piped, ordinary] {
+                let offset = TextSize::try_from(code.rfind('|').unwrap()).unwrap();
+                let source = [&code[..offset.into()], &code[usize::from(offset) + 1..]].concat();
+                let root = aether_parser::parse(&source, RParserOptions::default()).syntax();
+                let call = root.descendants().find_map(RCall::cast).unwrap();
+                let site = call_site(&call, offset).unwrap();
+                let arguments = CallArguments::new(&call).unwrap();
+                let found = site.formal_in_every_expansion(&signature, &arguments);
+                assert_eq!((code, found), (code, formal));
+            }
+        }
     }
 
     /// The cursor stays on its own argument when another one is missing. A

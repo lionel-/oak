@@ -5,9 +5,10 @@ use aether_syntax::RSyntaxNode;
 use biome_rowan::AstNode;
 use biome_rowan::AstNodeList;
 use biome_rowan::AstSeparatedList;
+use oak_core::call::ArgumentView;
+use oak_core::call::CallView;
 use oak_core::identifier::is_dot_dot_n;
 use oak_core::syntax_ext::AnyRStatementExt;
-use oak_core::syntax_ext::RArgumentExt;
 use oak_core::syntax_ext::RCallExt;
 use oak_core::syntax_ext::RIdentifierExt;
 use oak_index::semantic_index::DefinitionKind;
@@ -209,12 +210,15 @@ fn whole_function_call(function: &RFunctionDefinition) -> Option<RCall> {
         return None;
     }
 
+    call.arguments().ok()?;
     let mut splices = 0;
-    for argument in call.arguments().ok()?.items().iter() {
-        let argument = argument.ok()?;
+    for argument in CallView::from_call(&call).arguments() {
+        if argument == ArgumentView::Malformed {
+            return None;
+        }
         if argument.expands_dots() {
             splices += 1;
-        } else if !is_plain_operand(&argument.value()?) {
+        } else if !is_plain_operand(&argument.expression()?) {
             return None;
         }
     }

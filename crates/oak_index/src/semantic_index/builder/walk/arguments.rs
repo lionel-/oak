@@ -6,6 +6,7 @@ use aether_syntax::RArgumentList;
 use aether_syntax::RCall;
 use biome_rowan::AstNode;
 use biome_rowan::AstSeparatedList;
+use oak_core::call::CallView;
 
 use super::OwnerSnapshot;
 use crate::effects::QuoteHole;
@@ -27,19 +28,14 @@ use crate::semantic_index::ScopeKind;
 
 impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     pub(super) fn walk_arguments(&mut self, args: &RArgumentList) {
-        self.walk_call_arguments(args, &[]);
+        for value in args.iter().flatten().filter_map(|arg| arg.value()) {
+            self.walk_ordinary_argument(&value, &[], ReturnBoundary::Passes);
+        }
     }
 
-    pub(super) fn walk_call_arguments(
-        &mut self,
-        args: &RArgumentList,
-        lookups: &[PublishedLookup],
-    ) {
-        for item in args.iter() {
-            let Ok(arg) = item else { continue };
-            if let Some(value) = arg.value() {
-                self.walk_ordinary_argument(&value, lookups, ReturnBoundary::Passes);
-            }
+    pub(super) fn walk_call_arguments(&mut self, call: &RCall, lookups: &[PublishedLookup]) {
+        for value in CallView::from_call(call).expressions() {
+            self.walk_ordinary_argument(&value, lookups, ReturnBoundary::Passes);
         }
     }
 
@@ -80,15 +76,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         effects: Vec<Actual>,
         lookups: &[PublishedLookup],
     ) {
-        let Ok(args) = call.arguments() else {
-            return;
-        };
-        let items = args.items();
-
-        // In `evalq(e <- 3, e)` the environment use reaches the definition
-        // from before the block. Only inert arguments move, so scopes
-        // and definitions stay in source order.
-        for (value, actual) in Actual::in_order(&items, &effects) {
+        let view = CallView::from_call(call);
+        // In `evalq(e <- 3, e)` the environment use must reach the
+        // definition from before the block. Visit inert environment
+        // arguments first, then the remaining arguments in call order.
+        for (value, actual) in Actual::in_order(&view, &effects) {
             if actual.also_captured {
                 self.walk
                     .also_captured

@@ -2364,12 +2364,17 @@ fn test_non_inert_siblings_keep_environment_uses_in_written_order() {
 
 #[test]
 fn test_misplaced_environment_use_stays_in_written_order() {
-    let code = "e <- environment()\nx |> evalq(e <- 3, e)";
+    let code = "e <- environment()\nx %>% evalq(e <- 3, e)";
     assert_eq!(reaching_lines(code, "e)"), [
         "e <- environment()",
-        "x |> evalq(e <- 3, e)"
+        "x %>% evalq(e <- 3, e)"
     ]);
     assert_eq!(nse_scopes(&index_with_base(code)), [UNIDENTIFIED_EAGER]);
+    // R gives `envir` to `e <- 3` and `enclos` to `e`.
+    for call in ["x |> evalq(e <- 3, e)", "evalq(x, e <- 3, e)"] {
+        let code = format!("e <- environment()\n{call}");
+        assert_eq!(reaching_lines(&code, "e)"), [call]);
+    }
 }
 
 #[test]

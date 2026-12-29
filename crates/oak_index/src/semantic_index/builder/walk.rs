@@ -147,35 +147,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             // Calls and subsets need explicit handling because argument name
             // clauses contain `RIdentifier` nodes that should not be recorded
             // as uses.
-            AnyRExpression::RCall(call) => {
-                // Record the callee as a use (a no-op for `pkg::fn`) before
-                // handling NSE.
-                if let Ok(func) = call.function() {
-                    self.walk_call_head(&func, call.syntax().text_trimmed_range());
-                }
-
-                let mut record = self.take_call_record(call);
-                let lookups = mem::take(&mut record.lookups);
-                match mem::take(&mut record.arguments) {
-                    ArgumentEffects::Ordinary => {
-                        if let Ok(args) = call.arguments() {
-                            self.walk_call_arguments(&args.items(), &lookups);
-                        }
-                    },
-                    ArgumentEffects::Scanned(actuals) => {
-                        self.walk_nse_call(call, actuals, &lookups)
-                    },
-                    ArgumentEffects::Walked => {
-                        stdext::debug_panic!(
-                            "Repeated walk of call at {:?}",
-                            call.syntax().text_trimmed_range()
-                        );
-                        return;
-                    },
-                }
-
-                self.apply_call_effects(call, record);
-            },
+            AnyRExpression::RCall(call) => self.walk_call(call),
             AnyRExpression::RSubset(subset) => {
                 if let Ok(object) = subset.function() {
                     self.walk_expression(&object);
@@ -236,6 +208,30 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 self.walk_descendants(expr.syntax());
             },
         }
+    }
+
+    fn walk_call(&mut self, call: &RCall) {
+        // Record the callee as a use (a no-op for `pkg::fn`) before
+        // handling NSE.
+        if let Ok(func) = call.function() {
+            self.walk_call_head(&func, call.syntax().text_trimmed_range());
+        }
+
+        let mut record = self.take_call_record(call);
+        let lookups = mem::take(&mut record.lookups);
+        match mem::take(&mut record.arguments) {
+            ArgumentEffects::Ordinary => self.walk_call_arguments(call, &lookups),
+            ArgumentEffects::Scanned(actuals) => self.walk_nse_call(call, actuals, &lookups),
+            ArgumentEffects::Walked => {
+                stdext::debug_panic!(
+                    "Repeated walk of call at {:?}",
+                    call.syntax().text_trimmed_range()
+                );
+                return;
+            },
+        }
+
+        self.apply_call_effects(call, record);
     }
 
     fn walk_call_head(&mut self, head: &AnyRExpression, call: TextRange) {
@@ -657,6 +653,9 @@ impl<R: ImportsResolver> LoopVisitor<Walk> for SemanticIndexBuilder<R> {
     type TargetMark = ();
     fn visit_other(&mut self, expr: &AnyRExpression) {
         self.walk_expression_inner(expr);
+    }
+    fn visit_piped_call(&mut self, _pipe: &AnyRExpression, call: &RCall) {
+        self.walk_call(call);
     }
     fn open_return_target(&mut self) {}
     fn close_return_target(&mut self, (): ()) {}

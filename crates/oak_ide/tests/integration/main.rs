@@ -20,6 +20,7 @@ mod lazy_sourcing_reads;
 mod loader_renames;
 mod name_questions;
 mod namespace_completions;
+mod native_pipe;
 mod observed_private_imports;
 mod parameter_callers;
 mod rename;

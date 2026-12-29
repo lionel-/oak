@@ -11,6 +11,7 @@ use biome_rowan::AstNode;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use biome_rowan::TokenAtOffset;
+use oak_core::call::piped_call;
 use oak_core::syntax_ext::AnyRSelectorExt;
 use oak_core::syntax_ext::RBinaryExpressionExt;
 use oak_index::semantic_index::DefinitionKind;
@@ -479,17 +480,20 @@ fn is_call_function(token: &RSyntaxToken) -> bool {
 }
 
 /// Whether `token` is the whole function node of a call that is itself the
-/// target of an assignment, as `p` is in `p(x) <- v` or `v -> p(x)`.
+/// target of an assignment, as `p` is in `p(x) <- v`, `v -> p(x)` or
+/// `x |> p() <- v`.
 fn is_replacement_function(token: &RSyntaxToken) -> bool {
     let Some(call) = function_call(token) else {
         return false;
     };
-    call.syntax()
-        .parent()
-        .and_then(RBinaryExpression::cast)
+    let parent = |node: &RSyntaxNode| node.parent().and_then(RBinaryExpression::cast);
+    let target = parent(call.syntax())
+        .filter(|pipe| piped_call(pipe).as_ref() == Some(&call))
+        .map_or_else(|| call.syntax().clone(), RBinaryExpression::into_syntax);
+    parent(&target)
         .filter(|assignment| assignment.is_assignment())
         .and_then(|assignment| assignment.assignment_target())
-        .is_some_and(|target| target.syntax() == call.syntax())
+        .is_some_and(|expr| *expr.syntax() == target)
 }
 
 fn function_call(token: &RSyntaxToken) -> Option<RCall> {

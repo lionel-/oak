@@ -124,13 +124,20 @@ fn declared_lookups_at_argument_occurrences() {
         ),
         // R gives `FUN` to `paste`, so the string is data.
         row("lapply(1, ^\"f\", FU = paste)", &[(E::None, L::None)]),
-        // Placement is unproven: a pipe or forwarded dots can shift the
-        // positions. The writer check stays cautious, but the index records
-        // no added lookup, for a string or a symbol.
-        row("files |> lapply(^\"f\")", &[(E::None, L::None)]),
+        // A native pipe supplies its input as an argument, before the
+        // written ones or at the placeholder.
+        row("files |> lapply(^\"f\")", &[(E::None, L::Function)]),
         row("xs |> lapply(attr, ^\"f\")", &[(E::None, L::None)]),
+        row("xs |> lapply(^f)", &[(E::Value, L::Fallback)]),
+        row("^\"f\" |> lapply(xs, FUN = _)", &[(E::None, L::Function)]),
+        row("^f |> lapply(xs, FUN = _)", &[(E::Value, L::Fallback)]),
+        row("^\"f\" |> do.call(args)", &[(E::None, L::Function)]),
+        // Placement is unproven: magrittr's pipe or forwarded dots can shift
+        // the positions. The writer check stays cautious, but the index
+        // records no added lookup, for a string or a symbol.
+        row("files %>% lapply(^\"f\")", &[(E::None, L::None)]),
         row("xs %>% lapply(attr, ^\"f\")", &[(E::None, L::None)]),
-        row("xs |> lapply(^f)", &[(E::Value, L::None)]),
+        row("xs %>% lapply(^f)", &[(E::Value, L::None)]),
         row("run <- function(...) lapply(xs, print, ^\"f\", ...)", &[(
             E::None,
             L::None,

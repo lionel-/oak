@@ -5,13 +5,14 @@ use std::borrow::Cow;
 use aether_syntax::AnyRExpression;
 use aether_syntax::RCall;
 use biome_rowan::AstNode;
-use biome_rowan::AstSeparatedList;
 use biome_rowan::TextRange;
+use oak_core::call::CallView;
 use oak_core::syntax_ext::strip_parentheses;
 use oak_core::syntax_ext::RCallExt;
 use rustc_hash::FxHashSet;
 use smallvec::smallvec;
 
+use super::arguments::is_visited_operand;
 use super::arguments::ActualValue;
 use super::arguments::VisitedOperands;
 use super::flow::names_unknown_binding;
@@ -54,9 +55,20 @@ use crate::semantic_index::PathCoverage;
 use crate::semantic_index::UseKind;
 #[cfg(feature = "testing")]
 use crate::value::Value;
+use crate::value_eval::with_evaluated_call;
 use crate::value_eval::Produced;
 
 impl<R: ImportsResolver> SemanticIndexBuilder<R> {
+    /// Scan the call that `expr` stands for ([`with_evaluated_call()`]), or return
+    /// `None` without scanning if it isn't one.
+    pub(super) fn scan_evaluated_call(
+        &mut self,
+        expr: &AnyRExpression,
+        target: ResultUse,
+    ) -> Option<FlowValue> {
+        with_evaluated_call(expr, |call| self.scan_call(call, target))
+    }
+
     /// R chooses the function before an argument can rebind it. That choice
     /// determines both the effects and the result. A declared result folds
     /// after all arguments have been scanned. It reads each call or
@@ -71,7 +83,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Plan helper entry at the call head, which fixes the helper and the
     /// frame of a function literal argument. An argument that is a call or
     /// an identifier supplies its value at its own visit instead, after
-    /// the arguments written before it (see `scan_call_arguments()`).
+    /// earlier arguments in call order (see `scan_call_arguments()`).
     pub(super) fn scan_call(&mut self, call: &RCall, target: ResultUse) -> FlowValue {
         let head = match call.function() {
             Ok(func) => {
@@ -96,7 +108,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
         self.observe_call(call, &resolution);
         let mut lookup_sites = Vec::new();
-        let effects = self.match_with_observations(call, &head, &mut resolution, &mut lookup_sites);
+        let effects =
+            self.match_with_observations(call, &head, &mut resolution, &mut lookup_sites, target);
         let plan = self.plan_helper_entry(call, &head, &resolution, target);
         let enters = plan.enters();
         let mut visited = plan.visited_actuals();
@@ -185,12 +198,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// `observed_calls` first. Put them back before returning, because
     /// `scan_observed_imports()` reads them and a loop can scan the call
     /// again.
+    ///
+    /// In `source(p) <- v`, R calls `` `source<-`() ``. The call then only keeps
+    /// what doesn't depend on the declaration of `source()`: its arguments are
+    /// ordinary and may pass a function that writes unknown names.
     fn match_with_observations(
         &mut self,
         call: &RCall,
         head: &CallHead,
         resolution: &mut CalleeResolution,
         lookup_sites: &mut Vec<TextRange>,
+        target: ResultUse,
     ) -> CallEffects {
         let range = call.syntax().text_trimmed_range();
         let observed = if self.scan.invocation.is_some() {
@@ -204,7 +222,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
         let (uses, frame_reads) = self.join_argument_uses(call, resolution, observed.as_ref());
         *lookup_sites = self.record_argument_lookups(call, resolution, &uses, frame_reads);
-        let effects = self.resolve_effects(call, head, resolution, &uses, observed.as_ref());
+        let effects = if matches!(target, ResultUse::Replaced) {
+            CallEffects {
+                continuation: resolution.continuation,
+                unknown_write: self.may_write_unknown_names(call, head, resolution, &uses),
+                ..CallEffects::default()
+            }
+        } else {
+            self.resolve_effects(call, head, resolution, &uses, observed.as_ref())
+        };
 
         if let Some(observed) = observed {
             self.scan.observed_calls.insert(range, observed);
@@ -287,9 +313,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// `visited` identifies the calls and identifiers that supply helper
     /// formals by their ranges without surrounding parentheses. Deferred
     /// source paths and `return()` values can use the same mechanism. Visit
-    /// these operands once in written order so reading their results
-    /// doesn't repeat their effects, and so each reads the writes of the
-    /// arguments before it. Return the results left for this call's helper
+    /// these operands once in call order so reading their results doesn't
+    /// repeat their effects, and so each reads the writes of the arguments
+    /// before it. Return the results left for this call's helper
     /// entry, and whether the call consumed its callee's effects (see
     /// [`consumes_effects()`]).
     ///
@@ -366,9 +392,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         };
 
         // As for helper formals, only a call or an identifier needs its
-        // argument visit to supply the return value: the call's result, or
-        // the identifier's value after the arguments written before it (see
-        // `read_actual()`).
+        // argument visit to supply the return value. The visit gives the
+        // call's result or the identifier's value after earlier argument
+        // visits (see `read_actual()`).
         let returned = (return_early && self.collects_returned_values()).then(|| match returned {
             Some(ReturnedOperand::Supplied(value)) => self.read_actual(&value),
             Some(ReturnedOperand::Value(value)) => {
@@ -560,23 +586,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 /// without parentheses, when the selected callee declares a result that
 /// folds its arguments. Their visits supply the values the fold reads
 /// (see [`ScopeContext::visited_operand()`]).
-fn folded_operands(call: &RCall, resolution: &CalleeResolution) -> impl Iterator<Item = TextRange> {
-    let folds = resolution.handler().is_some_and(Declaration::has_value);
-    call.arguments()
-        .ok()
-        .filter(|_| folds)
-        .into_iter()
-        .flat_map(|arguments| arguments.items().iter())
-        .flatten()
-        .filter_map(|argument| argument.value())
+fn folded_operands(call: &RCall, resolution: &CalleeResolution) -> Vec<TextRange> {
+    if !resolution.handler().is_some_and(Declaration::has_value) {
+        return Vec::new();
+    }
+    CallView::from_call(call)
+        .expressions()
         .map(strip_parentheses)
-        .filter(|value| {
-            matches!(
-                value,
-                AnyRExpression::RCall(_) | AnyRExpression::RIdentifier(_)
-            )
-        })
+        .filter(is_visited_operand)
         .map(|value| value.syntax().text_trimmed_range())
+        .collect()
 }
 
 /// Backs a [`CallContext`]'s [`ScopeContext`] with live scan state. Resolving
@@ -661,10 +680,7 @@ impl<R: ImportsResolver> ScopeContext for ScanBindings<'_, R> {
         operand: &AnyRExpression,
     ) -> Option<Result<Cow<'_, StaticValue>, Cow<'_, Lookups>>> {
         let visited = self.visited?;
-        if !matches!(
-            operand,
-            AnyRExpression::RCall(_) | AnyRExpression::RIdentifier(_)
-        ) {
+        if !is_visited_operand(operand) {
             return None;
         }
         let Some(value) = visited.get(operand.syntax().text_trimmed_range()) else {
@@ -705,9 +721,10 @@ pub(in crate::semantic_index::builder) enum ResultUse<'a> {
     /// direct `source()` in that argument.
     Argument,
     /// The call itself is the replacement target. In `f(x) <- v`, R calls
-    /// `` `f<-`() ``, not `f()`. The scan visits the arguments without
-    /// planning entry into `f()`. Counting this as a refusal would make
-    /// an enclosing helper's result unknown.
+    /// `` `f<-`() ``, not `f()`. The scan visits the arguments as ordinary ones,
+    /// without the declared effects of `f()` and without planning entry into
+    /// it. Counting this as a refusal would make an enclosing helper's result
+    /// unknown.
     Replaced,
 }
 

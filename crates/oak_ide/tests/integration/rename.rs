@@ -1934,12 +1934,29 @@ type RenameRow<'a> = (&'a str, &'a [&'a str], Result<&'a [&'a str], &'a str>);
 #[test]
 fn test_rename_refuses_the_function_of_a_replacement_target() {
     let refused = "Can't rename: `p` at test.R:1:21 is the function of a replacement call, which R evaluates by calling `p<-` rather than `p`.";
+    let refused_piped = refused.replace("1:21", "1:26");
+    let refused_assigned = refused.replace("1:21", "1:36");
     // Each needle marks the one-letter name at its start.
-    let rows: [RenameRow; 8] = [
+    let rows: [RenameRow; 11] = [
         (
             "p <- function(x) 2; p(x) <- 42\n",
             &["p <-", "p(x) <-"],
             Err(refused),
+        ),
+        (
+            "p <- function(x) 2; x |> p() <- 42\n",
+            &["p <-", "p() <-"],
+            Err(&refused_piped),
+        ),
+        (
+            "\"p\" |> assign(function(x) 2); x |> p() <- 42\n",
+            &["p\"", "p() <-"],
+            Err(&refused_assigned),
+        ),
+        (
+            "p <- function(x) 2; x <- 1 |> p()\n",
+            &["p <-", "p()"],
+            Ok(&["p <-", "p()"]),
         ),
         (
             "p <- function(x) 2; x <- p(x)\n",

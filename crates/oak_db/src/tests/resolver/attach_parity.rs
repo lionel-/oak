@@ -3,7 +3,8 @@
 //! answer. `before` stays in the enclosing function for the nested run.
 //! `after` always runs at file scope, so a later binding can shadow a call.
 //! Add a `row` with the exports of `mask`, the fragment, the three expected
-//! answers and the attach coverage in source order. Use `[answer; 3]` unless
+//! answers and the attach coverage in the order of `semantic_calls()`.
+//! Use `[answer; 3]` unless
 //! an `Exception` permits the differing fields. A `KnownGap` states the
 //! correct answer even when all runs agree on the wrong one. Neither can
 //! allow a lazy run more certainty than the file run.
@@ -306,6 +307,45 @@ fn test_conditional_attach_parity() {
                 attaches,
             ),
         ]);
+    }
+    // R parses `x |> f(y)` as `f(x, y)`. Base `quote()` keeps the assignment
+    // from running and mask's `quote()` may run it.
+    for (piped, ordinary, answer, attaches) in [
+        (
+            "library(mask) |> f(); quote(p <- 'b.R')",
+            "f(library(mask)); quote(p <- 'b.R')",
+            bound_p,
+            &[Full("mask")][..],
+        ),
+        (
+            "library(mask) |> quote(); quote(p <- 'b.R')",
+            "quote(library(mask)); quote(p <- 'b.R')",
+            exact,
+            &[],
+        ),
+        (
+            "library(mask) |> f(quote(p <- 'b.R'))",
+            "f(library(mask), quote(p <- 'b.R'))",
+            bound_p,
+            &[Full("mask")],
+        ),
+        (
+            "library(mask) |> f(quote(p <- 'b.R'), later = _)",
+            "f(quote(p <- 'b.R'), later = library(mask))",
+            exact,
+            &[Full("mask")],
+        ),
+        (
+            "quote(p <- 'b.R') |> f(library(mask), value = _)",
+            "f(library(mask), value = quote(p <- 'b.R'))",
+            bound_p,
+            &[Full("mask")],
+        ),
+    ] {
+        rows.extend([piped, ordinary].map(|call| {
+            let body = format!("p <- 'a.R'; {call}; source(p)");
+            row("quote", &body, [answer; 3], attaches)
+        }));
     }
     rows.extend([
         row(
@@ -1450,7 +1490,7 @@ fn test_conditional_attach_parity() {
             &[],
         )
         .preceded_by(function),
-        // R gives `FUN` to `paste`, and the pipe makes placement unproven.
+        // `paste` and `attr` match `FUN`, so both calls pass `'f'` as data.
         row("lapply", "lapply(1, 'f', FU = paste); f", [one_f; 3], &[]).preceded_by(function),
         row("lapply", "xs |> lapply(attr, 'f'); f", [one_f; 3], &[]).preceded_by(function),
         // mask's lapply declares nothing, so the read at the string is

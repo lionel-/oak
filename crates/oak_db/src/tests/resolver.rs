@@ -2152,8 +2152,10 @@ fn writer_arguments_follow_the_full_signature() {
         // "source" as data. Oak can't prove placement with forwarded dots.
         // Scan the body at file scope to observe its write summary.
         (r#"lapply(xs, print, "source", ...)"#, true),
-        // R passes "source" to attr as data. Oak doesn't shift positions.
-        (r#"xs |> lapply(attr, "source")"#, true),
+        // R pipes xs into X, gives FUN to attr and passes it "source" as data.
+        (r#"xs |> lapply(attr, "source")"#, false),
+        // magrittr does the same, but Oak can't prove where `%>%` puts xs.
+        (r#"xs %>% lapply(attr, "source")"#, true),
         // R rejects the extra argument before calling assign.
         (r#"do.call("assign", list(), extra = 1)"#, false),
     ] {

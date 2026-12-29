@@ -113,13 +113,11 @@ fn test_plain_operators_do_not_bind() {
 
 #[test]
 fn test_pipe_placement_is_uncertain() {
-    // Both pipes splice the left-hand side in as the first argument, so
+    // The pipe splices the left-hand side in as the first argument, so
     // `x <- 1` is `with()`'s `expr`, evaluated in `d`, not its `data`.
-    for code in ["d %>% with(x <- 1)", "d |> with(x <- 1)"] {
-        let index = index_with_attached(code, &["magrittr"]);
-        assert_eq!(index.export("x").count(), 1);
-        assert!(!index.export_is_bound("x"));
-    }
+    let index = index_with_attached("d %>% with(x <- 1)", &["magrittr"]);
+    assert_eq!(index.export("x").count(), 1);
+    assert!(!index.export_is_bound("x"));
 }
 
 #[test]

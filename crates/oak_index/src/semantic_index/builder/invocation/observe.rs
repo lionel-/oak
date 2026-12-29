@@ -5,10 +5,10 @@ use std::rc::Rc;
 
 use aether_syntax::RCall;
 use biome_rowan::AstNode;
-use biome_rowan::AstSeparatedList;
 use biome_rowan::TextRange;
 use indexmap::IndexMap;
 use indexmap::IndexSet;
+use oak_core::call::CallView;
 use rustc_hash::FxBuildHasher;
 use rustc_hash::FxHashSet;
 use url::Url;
@@ -187,9 +187,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if self.scan.cursor.dead {
             return;
         }
-        let has_arguments = call
-            .arguments()
-            .is_ok_and(|arguments| arguments.items().len() != 0);
+        let has_arguments = CallView::from_call(call).arguments().next().is_some();
         let callees = has_arguments.then(|| resolution.observed_callees());
         let mut witnesses = resolution
             .attach_witnesses_within(body)

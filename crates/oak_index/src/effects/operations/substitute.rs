@@ -4,6 +4,7 @@ use aether_syntax::RIdentifier;
 use aether_syntax::RParameter;
 use biome_rowan::AstNode;
 use biome_rowan::WalkEvent;
+use oak_core::syntax_ext::is_pipe_placeholder;
 use oak_core::syntax_ext::RIdentifierExt;
 
 use crate::effects::CallContext;
@@ -18,7 +19,8 @@ use crate::effects::QuoteHole;
 /// R walks the whole parse tree and replaces every symbol the frame binds,
 /// `$`/`@` members and both sides of `::` included, but never the tags that
 /// name an argument (`f(x = .)`) or a formal (`function(x) .`). So we collect
-/// every frame-bound `RIdentifier` outside those two tag positions.
+/// every frame-bound `RIdentifier` outside those two tag positions. The `_` of
+/// a native pipe isn't a symbol: R's parser puts the input in its place.
 pub(crate) fn substituted_symbols(expr: &AnyRExpression, ctx: &CallContext<'_>) -> Vec<QuoteHole> {
     let mut holes = Vec::new();
     for event in expr.syntax().preorder() {
@@ -28,11 +30,12 @@ pub(crate) fn substituted_symbols(expr: &AnyRExpression, ctx: &CallContext<'_>) 
         let Some(ident) = RIdentifier::cast(node) else {
             continue;
         };
-        if is_protected_name(&ident) {
+        if is_protected_name(&ident) || !ctx.is_bound(&ident.name_text(), false) {
             continue;
         }
-        if ctx.is_bound(&ident.name_text(), false) {
-            holes.push(QuoteHole::Eager(AnyRExpression::RIdentifier(ident)));
+        let symbol = AnyRExpression::RIdentifier(ident);
+        if !is_pipe_placeholder(&symbol) {
+            holes.push(QuoteHole::Eager(symbol));
         }
     }
     holes

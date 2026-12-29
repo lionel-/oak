@@ -6,6 +6,7 @@ mod declarations;
 mod diagnostics;
 mod fuzz;
 mod helper_observations;
+mod native_pipe;
 mod replacement;
 mod resolvers;
 mod source_calls;

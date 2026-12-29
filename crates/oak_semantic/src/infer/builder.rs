@@ -8,9 +8,10 @@ use aether_syntax::RRoot;
 use aether_syntax::RSyntaxNode;
 use biome_rowan::AstNode;
 use biome_rowan::AstNodeList;
-use biome_rowan::AstSeparatedList;
 use biome_rowan::TextRange;
 use biome_rowan::WalkEvent;
+use oak_core::call::piped_call;
+use oak_core::call::CallView;
 use oak_core::syntax_ext::AnyRStatementExt;
 use oak_core::syntax_ext::Pipe;
 use oak_core::syntax_ext::RBinaryExpressionExt;
@@ -36,6 +37,7 @@ use oak_index::semantic_index::UseKind;
 use oak_index::value::Value;
 use oak_index::value_eval::literal_constant;
 use rustc_hash::FxHashMap;
+use stdext::ensure_stack;
 
 use super::infer_definition_types;
 use super::DefinitionInference;
@@ -241,12 +243,26 @@ impl<'db> InferenceBuilder<'db> {
 
             AnyRExpression::RCall(call) => self.infer_call(call),
 
+            // The pipe and the call on its right are one evaluation, so give
+            // both its type.
+            AnyRExpression::RBinaryExpression(binary) => match piped_call(binary) {
+                Some(call) => {
+                    // A long chain of pipes nests one call per stage.
+                    let ty = ensure_stack(|| self.infer_call(&call));
+                    self.record(&call.into(), ty);
+                    ty
+                },
+                None => {
+                    self.infer_children(binary.syntax());
+                    Type::Unknown
+                },
+            },
+
             // A literal without an indexed scope has no identity. Its body
             // never belongs to the enclosing scope.
             AnyRExpression::RFunctionDefinition(_) => Type::Unknown,
 
             AnyRExpression::AnyRValue(_) |
-            AnyRExpression::RBinaryExpression(_) |
             AnyRExpression::RBogusExpression(_) |
             AnyRExpression::RBreakExpression(_) |
             AnyRExpression::RDotDotI(_) |
@@ -466,13 +482,7 @@ impl<'db> InferenceBuilder<'db> {
     /// the walk visited. A hole can be the whole argument (`substitute(x)`),
     /// so infer it directly without checking for capture again.
     fn infer_arguments(&mut self, call: &RCall) {
-        let Ok(arguments) = call.arguments() else {
-            return;
-        };
-        for argument in arguments.items().iter().flatten() {
-            let Some(value) = argument.value() else {
-                continue;
-            };
+        for value in CallView::from_call(call).expressions() {
             let Some(holes) = self.scope.captured_holes(self.db, &value) else {
                 self.infer_expression(&value);
                 continue;

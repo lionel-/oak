@@ -861,7 +861,7 @@ pub trait ScopeContext {
     /// What the visit of `operand` computed, for a call whose declared
     /// result is folded. `operand` is an argument of that call without
     /// its parentheses. The scan visits each call or identifier argument
-    /// once, in written order, so the fold reads what it computed where it
+    /// once, in call order, so the fold reads what it computed where it
     /// ran. Looking it up again after the call's later arguments, or after
     /// the effects of a helper entered in it, could find another binding.
     ///
@@ -952,7 +952,7 @@ pub(crate) enum SourcePlan {
 /// exactly one path.
 pub(crate) struct DeferredSource {
     /// The path argument without its parentheses.
-    pub(crate) operand: RCall,
+    pub(crate) operand: AnyRExpression,
     pub(crate) target: SourceTarget,
     pub(crate) env: SelectedEnv,
     /// Evidence from reading the destination at the start of the call.

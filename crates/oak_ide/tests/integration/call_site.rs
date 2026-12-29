@@ -336,14 +336,8 @@ fn test_call_site_describes_a_native_pipe() {
     for (code, expected) in [
         ("h(<|>)", PipePlacement::None),
         ("x %>% h(<|>)", PipePlacement::None),
-        ("x |> h(<|>)", PipePlacement::Prepended { is_dots: false }),
-        ("... |> h(<|>)", PipePlacement::Prepended { is_dots: true }),
-        ("`...` |> h(<|>)", PipePlacement::Prepended {
-            is_dots: true,
-        }),
-        ("'...' |> h(<|>)", PipePlacement::Prepended {
-            is_dots: false,
-        }),
+        ("x |> h(<|>)", PipePlacement::Prepended),
+        ("... |> h(<|>)", PipePlacement::Prepended),
         ("... |> h(<|>, a = _)", PipePlacement::Substituted),
         ("x |> h(<|>, _)", PipePlacement::Unplaced),
     ] {
@@ -381,6 +375,6 @@ fn test_call_site_does_not_list_the_pipe_input() {
         arguments: vec![argument(None, Some("3"), start + 2, start + 3)],
         active: 0,
         position: ArgumentPosition::Name,
-        pipe: PipePlacement::Prepended { is_dots: false },
+        pipe: PipePlacement::Prepended,
     });
 }

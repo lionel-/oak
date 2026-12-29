@@ -125,10 +125,10 @@ struct AssignSite {
 /// The effect-based bindings of a file, keyed by the call or operator node
 /// that creates them, and the set of their value nodes.
 ///
-/// A call site's value is always a direct argument of that call, as matched
-/// by `match_arguments()` for the assign handler. So when
-/// `Collector::argument()` meets a value in the set, it is the value of the
-/// call being walked.
+/// When `Collector::argument()` finds a value in the set, it belongs to
+/// the call being walked. The assign handler takes the value from a
+/// supplied argument. A native pipe can supply it from outside the call,
+/// but the outline collector doesn't descend into either operand of `|>`.
 fn assign_sites(
     index: &SemanticIndex,
 ) -> (

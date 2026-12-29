@@ -13,6 +13,7 @@ use aether_syntax::AnyRExpression;
 use aether_syntax::RBinaryExpression;
 use biome_rowan::AstNode;
 use biome_rowan::AstPtr;
+use oak_core::call::evaluated_call;
 use oak_core::syntax_ext::strip_parentheses;
 use oak_core::syntax_ext::RIdentifierExt;
 
@@ -243,7 +244,7 @@ impl Declaration {
 
     /// Whether the effects place evaluated bodies, source paths or assigned
     /// names through the matched arguments. When R may place the arguments
-    /// differently than the matcher does (a pipe's left-hand side, a
+    /// differently than the matcher does (the input of a `%>%`, a
     /// forwarded `...`), the scan withholds values in every argument and
     /// drops the source and assign effects.
     ///
@@ -302,9 +303,9 @@ impl CallMatch<'_> {
         let captured = |name: &str| {
             declaration.visit_of(name).is_some() || delayed.is_some_and(|(value, _)| value == name)
         };
-        // A handler agrees with written order unless an environment read
-        // must cross captured code. The same code is exempt from the
-        // inertness check because it runs after the environment is read.
+        // A handler follows call order unless an environment read must
+        // cross captured code. The same code is exempt from the inertness
+        // check because it runs after the environment is read.
         let mut supplied = false;
         let mut saw_code = false;
         let mut reorder = false;
@@ -445,9 +446,9 @@ impl CallMatch<'_> {
     /// The package `Attach()` attaches, or `None` when the declaration has no
     /// `Attach()`, R rejects the call, or the call names no package
     /// (`library()`). A package Oak can't name is `Dynamic`, as is any
-    /// package when R may place the arguments differently: a pipe's
-    /// left-hand side or a forwarded `...` may supply the package or
-    /// `character.only`, and `"grid" |> library(pkg)` attaches grid.
+    /// package when R may place the arguments differently: the input of a
+    /// `%>%` or a forwarded `...` may supply the package or
+    /// `character.only`, and `"grid" %>% library(pkg)` attaches grid.
     ///
     /// When a flag that isn't a known logical chooses between reading the
     /// package quoted or evaluated (`character.only = flag`), both readings
@@ -538,9 +539,11 @@ impl CallMatch<'_> {
                     ctx.add_evidence(std::mem::take(&mut probe));
                     Ok(paths)
                 },
-                None => match strip_parentheses(value.clone()) {
-                    AnyRExpression::RCall(operand) if defer_calls => Err(operand),
-                    _ => {
+                None => {
+                    let operand = strip_parentheses(value.clone());
+                    if defer_calls && evaluated_call(&operand).is_some() {
+                        Err(operand)
+                    } else {
                         ctx.add_evidence(probe);
                         let range = value.syntax().text_trimmed_range();
                         if let AnyRExpression::RIdentifier(ident) = value {
@@ -549,7 +552,7 @@ impl CallMatch<'_> {
                             log::trace!("Source path at {range:?} unresolved: expression has no static character value");
                         }
                         return SourcePlan::Unresolved;
-                    },
+                    }
                 },
             },
             FormalValue::Default(FormalDefault::Value(value)) => {
@@ -728,11 +731,10 @@ impl CallMatch<'_> {
         };
         let name = match value {
             AnyRExpression::RIdentifier(identifier) => identifier.name_text(),
-            AnyRExpression::RCall(call) => match call_head(call) {
-                CallHead::Bare { name, .. } => name.to_string(),
+            _ => match evaluated_call(value).as_ref().map(call_head) {
+                Some(CallHead::Bare { name, .. }) => name.to_string(),
                 _ => return false,
             },
-            _ => return false,
         };
         let captured = self
             .declaration
@@ -867,7 +869,7 @@ impl CallMatch<'_> {
     /// vectors, ignoring `NULL`. Elements are coerced to the highest storage
     /// type among them in that order. No value if double-to-character
     /// conversion is unsupported (see [`Value::coerce_up()`]), or if R may
-    /// place the arguments differently than the match, as when a pipe
+    /// place the arguments differently than the match, as when a `%>%`
     /// adds an element. The value must fit the folding budget after coercion.
     ///
     /// Named elements are rejected conservatively because [`Value`] cannot

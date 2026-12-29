@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRParameterName;
+use aether_syntax::RCall;
 use aether_syntax::RForStatement;
 use aether_syntax::RFunctionDefinition;
 use aether_syntax::RIfStatement;
@@ -960,9 +961,9 @@ pub(super) fn frame_identity(function: &RFunctionDefinition) -> TextRange {
 /// Whether Oak treats the operands as ordinary call arguments, as in
 /// `1 + g()` and `` `+`(1, g()) ``.
 ///
-/// `~` captures its operands. R parses `g() |> h()` as `h(g())`, so `h()`
-/// may force `g()` or capture it like `quote()` does. Oak doesn't match
-/// the left side of the pipe to a parameter of `h()`.
+/// `~` captures its operands. A native pipe reaches this check only when
+/// [`piped_call()`](oak_core::call::piped_call) returns `None`. The scan
+/// then can't tell whether the right side evaluates the input.
 fn applies_to_operands(operator: RSyntaxToken) -> bool {
     !matches!(operator.kind(), RSyntaxKind::TILDE | RSyntaxKind::PIPE)
 }
@@ -1103,10 +1104,10 @@ impl Visit {
             .promise()
     }
 
-    /// Oak doesn't enter `g()` in `1 + (y ~ g())` or `g() |> quote()`
-    /// (see [`applies_to_operands()`]). In `h(y ~ g())` and `h(g() |> quote())`,
-    /// the operands stay part of the live argument, so Oak can enter `g()`
-    /// even though R doesn't call it.
+    /// Oak doesn't enter `g()` in `1 + (y ~ g())` or ``g() |> `[`(_, 1)``
+    /// (see [`applies_to_operands()`]). In `h(y ~ g())`, the operands stay part
+    /// of the live argument, so Oak can enter `g()` even though R doesn't call
+    /// it.
     fn unapplied_operand(self) -> Self {
         self.live(
             self.live_promise
@@ -1116,9 +1117,10 @@ impl Visit {
     }
 }
 
-/// Can a lexical lookup use this point in source order? A repeated loop
-/// header, a default forced later, and an unidentified environment cannot.
-/// None of those by itself installs an outstanding write.
+/// Can a lexical lookup use the bindings at this point in scan order?
+/// A repeated loop header, a default forced later, and an unidentified
+/// environment cannot. None of those by itself installs an outstanding
+/// write.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ScanOrder {
     AtSite,
@@ -1159,7 +1161,7 @@ pub(super) struct SuspendedCaller {
 
 /// An argument or operand that Oak treats as running at the call site
 /// despite its delayed writes. Only a live argument keeps the operands of
-/// `~` and `|>` live (see [`Visit::unapplied_operand()`]).
+/// `~` and of an unplaced `|>` live (see [`Visit::unapplied_operand()`]).
 #[derive(Clone, Copy)]
 pub(super) enum LivePromise {
     /// An ordinary argument, as in `h({ g() })` (see
@@ -1233,6 +1235,9 @@ impl<R: ImportsResolver> LoopVisitor<Scan> for SemanticIndexBuilder<R> {
     type TargetMark = Option<ReturnedValues>;
     fn visit_other(&mut self, expr: &AnyRExpression) {
         self.scan_expression_inner(expr);
+    }
+    fn visit_piped_call(&mut self, _pipe: &AnyRExpression, call: &RCall) {
+        self.scan_call(call, ResultUse::Discarded);
     }
     fn open_return_target(&mut self) -> Option<ReturnedValues> {
         self.scan.returned_values.take()

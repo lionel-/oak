@@ -3,13 +3,13 @@
 //! (see [`replacement_root()`]).
 
 use aether_syntax::AnyRExpression;
-use aether_syntax::RArgumentList;
 use aether_syntax::RCall;
 use aether_syntax::RIdentifier;
 use biome_rowan::AstNode;
-use biome_rowan::AstSeparatedList;
 use biome_rowan::TextRange;
-use oak_core::syntax_ext::assignment_target_root;
+use oak_core::call::evaluated_call;
+use oak_core::call::CallView;
+use oak_core::syntax_ext::modified_expression;
 use rustc_hash::FxHashMap;
 use url::Url;
 
@@ -257,25 +257,31 @@ impl Actual {
         )
     }
 
-    /// Keep the decisions in source order for syntax lookups. Both passes
-    /// visit inert environments first: even a name must see the bindings
-    /// and attached packages from before the block runs.
+    /// The expressions that `call` supplies ([`CallView::arguments()`]), each
+    /// with its decision. `actuals` has one decision per supplied argument, in
+    /// the same order.
+    ///
+    /// Both passes visit inert environments first: even a name must see the
+    /// bindings and attached packages from before the block runs.
     pub(in crate::semantic_index::builder) fn in_order<'a>(
-        items: &'a RArgumentList,
+        call: &'a CallView,
         actuals: &'a [Self],
     ) -> impl Iterator<Item = (AnyRExpression, &'a Self)> + 'a {
-        assert_eq!(items.len(), actuals.len(), "missing argument treatment");
+        assert_eq!(
+            call.arguments().count(),
+            actuals.len(),
+            "missing argument treatment"
+        );
         let passes: &[bool] = if actuals.iter().any(|actual| actual.before_code) {
             &[true, false]
         } else {
             &[false]
         };
         passes.iter().flat_map(move |&early| {
-            items
-                .iter()
+            call.arguments()
                 .zip(actuals)
                 .filter(move |(_, actual)| actual.before_code == early)
-                .filter_map(|(item, actual)| Some((item.ok()?.value()?, actual)))
+                .filter_map(|(supplied, actual)| Some((supplied.expression()?, actual)))
         })
     }
 }
@@ -299,20 +305,22 @@ pub(in crate::semantic_index::builder) fn replacement_root(
     target: &AnyRExpression,
     call_records: &FxHashMap<TextRange, CallRecord>,
 ) -> Option<RIdentifier> {
-    let AnyRExpression::RIdentifier(root) = assignment_target_root(target)? else {
-        return None;
-    };
-    for node in root.syntax().ancestors() {
-        if let Some(call) = RCall::cast_ref(&node) {
-            if !evaluates_first_argument_here(&call, call_records) {
-                return None;
-            }
+    let mut modified = target.clone();
+    loop {
+        if evaluated_call(&modified)
+            .is_some_and(|call| !evaluates_first_argument_here(&call, call_records))
+        {
+            return None;
         }
-        if &node == target.syntax() {
-            break;
+        match modified_expression(&modified) {
+            Some(operand) => modified = operand?,
+            None => break,
         }
     }
-    Some(root)
+    match modified {
+        AnyRExpression::RIdentifier(root) => Some(root),
+        _ => None,
+    }
 }
 
 fn evaluates_first_argument_here(

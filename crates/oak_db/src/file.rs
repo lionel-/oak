@@ -221,9 +221,9 @@ impl File {
 
     /// Package names from unconditional `library()` / `require()` attaches in
     /// eager scopes, including those propagated through `source()` chains (see
-    /// [`SemanticIndex::attached_packages()`]). Results follow call-site order,
-    /// not lookup order. A newly attached package shadows earlier packages
-    /// that export the same name.
+    /// [`SemanticIndex::attached_packages()`]). Results follow the order in
+    /// which the walk records the attaches, not lookup order. A newly
+    /// attached package shadows earlier packages that export the same name.
     ///
     /// Collation successors, `source()` callers, and later notebook cells use
     /// this query, so guarded attaches such as `if (flag) library(p)` and
@@ -538,23 +538,18 @@ pub(crate) fn root_by_path(db: &dyn SourceDb, path: &FilePath) -> Option<Root> {
 }
 
 /// Guard against stack overflow when `semantic_index` recurses across files.
-const STACK_RED_ZONE: usize = 1024 * 1024;
-const STACK_GROW_BY: usize = 8 * 1024 * 1024;
-
 fn build_semantic_index(file: File, db: &dyn Db) -> SemanticIndex {
     #[cfg(test)]
     let _depth = recursion_depth::enter();
 
-    if matches!(stacker::remaining_stack(), Some(left) if left < STACK_RED_ZONE) {
+    if matches!(stacker::remaining_stack(), Some(left) if left < stdext::STACK_RED_ZONE) {
         log::trace!(
             "Deep cross-file recursion building semantic index for {}, growing the stack",
             file.path(db)
         );
     }
 
-    stacker::maybe_grow(STACK_RED_ZONE, STACK_GROW_BY, || {
-        build_semantic_index_inner(file, db)
-    })
+    stdext::ensure_stack(|| build_semantic_index_inner(file, db))
 }
 
 fn build_semantic_index_inner(file: File, db: &dyn Db) -> SemanticIndex {

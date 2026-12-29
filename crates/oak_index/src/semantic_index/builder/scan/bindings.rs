@@ -124,11 +124,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             // Target calls such as `quote()` can hide the root from lookup.
             // Scan them first so `replacement_root()` has their argument effects.
             None => {
-                self.visiting(Visit::operand, |this| match &target {
-                    AnyRExpression::RCall(call) => {
-                        this.scan_call(call, ResultUse::Replaced);
-                    },
-                    _ => this.scan_expression(&target),
+                self.visiting(Visit::operand, |this| {
+                    if this
+                        .scan_evaluated_call(&target, ResultUse::Replaced)
+                        .is_none()
+                    {
+                        this.scan_expression(&target);
+                    }
                 });
                 self.scan_replacement(bin, &target);
                 FlowValue::unknown()
@@ -144,7 +146,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             AnyRExpression::RBinaryExpression(inner) if inner.is_assignment() => {
                 Some(self.scan_assignment(inner))
             },
-            AnyRExpression::RCall(call) => Some(self.scan_call(call, target)),
             AnyRExpression::RIfStatement(stmt) => Some(self.scan_if(stmt, target)),
             AnyRExpression::RBracedStatements(block) => {
                 let mut expressions = block
@@ -161,8 +162,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 None
             },
             _ => {
-                self.scan_expression(value);
-                None
+                let result = self.scan_evaluated_call(value, target);
+                if result.is_none() {
+                    self.scan_expression(value);
+                }
+                result
             },
         }
     }

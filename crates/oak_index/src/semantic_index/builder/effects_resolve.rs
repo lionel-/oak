@@ -7,8 +7,9 @@ use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
 use aether_syntax::RSyntaxKind;
 use biome_rowan::AstNode;
-use biome_rowan::AstSeparatedList;
 use biome_rowan::TextRange;
+use oak_core::call::evaluated_call;
+use oak_core::call::CallView;
 use oak_core::syntax_ext::strip_parentheses;
 
 use super::control::LoopVisitor;
@@ -573,18 +574,15 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Compared with ordinary evaluation, does the handler introduce a
     /// scope or suppress a write in a supplied argument?
     fn changes_argument_index(&self, call: &RCall, arguments: &[ArgumentEffect]) -> bool {
-        let Ok(actuals) = call.arguments() else {
-            return false;
-        };
         arguments
             .iter()
-            .zip(actuals.items().iter())
-            .any(|(argument, actual)| match &argument.effect {
+            .zip(CallView::from_call(call).arguments())
+            .any(|(argument, supplied)| match &argument.effect {
                 Some(ResolvedArgumentEffect::EvalQ { env, timing }) => {
                     (*env, *timing) != (EvalEnv::Current, EvalTiming::Eager)
                 },
                 Some(ResolvedArgumentEffect::Quote { .. }) => {
-                    let Some(value) = actual.ok().and_then(|actual| actual.value()) else {
+                    let Some(value) = supplied.expression() else {
                         return false;
                     };
                     let writes = frame_writes(&value, &self.resolver);
@@ -640,9 +638,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         &mut self,
         value: AnyRExpression,
     ) -> Option<(RCall, Option<WrittenScope>, AnyRExpression)> {
-        let AnyRExpression::RCall(call) = strip_parentheses(value) else {
-            return None;
-        };
+        let call = evaluated_call(&strip_parentheses(value))?;
         let resolution = self.resolve_callee(&call);
         let declaration = resolution.handler()?;
         if resolution.is_uncertain(|declaration| declaration.returns_quoted_formal().is_some()) {
@@ -668,7 +664,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     ///
     /// Any other call is assumed to write only its own frame, including calls
     /// to functions defined in the file.
-    fn may_write_unknown_names(
+    pub(super) fn may_write_unknown_names(
         &mut self,
         call: &RCall,
         head: &CallHead,
@@ -950,7 +946,7 @@ fn join_observed_treatments(
             conflicting: false,
         };
     }
-    let count = call.arguments().map_or(0, |args| args.items().len());
+    let count = CallView::from_call(call).arguments().count();
     let written = written.unwrap_or_else(|| vec![ArgumentEffect::default(); count]);
     let mut actuals: Vec<ObservedActual> =
         written.iter().map(|_| ObservedActual::default()).collect();
@@ -1015,7 +1011,7 @@ fn observed_treatment(
             );
         },
         ObservedCallee::EvaluatedBlock { block } => {
-            return evaluated_block_arguments(call, *block);
+            return Some(evaluated_block_arguments(call, *block));
         },
         ObservedCallee::Named(_) => {},
     }
@@ -1196,16 +1192,9 @@ pub(super) fn writer_argument<'a>(
     added: impl IntoIterator<Item = &'a ArgumentUse>,
     mut is_writer: impl FnMut(CallHead) -> bool,
 ) -> bool {
-    let Ok(args) = call.arguments() else {
-        return false;
-    };
-
     // Even a rejected match leaves the ordinary probe in place. A local
     // function of the same name may accept the call.
-    args.items().iter().any(|arg| {
-        let Some(value) = arg.ok().and_then(|arg| arg.value()) else {
-            return false;
-        };
+    CallView::from_call(call).expressions().any(|value| {
         let head = named_head(strip_parentheses(value), UseKind::Value);
         !matches!(head, CallHead::Dynamic) && is_writer(head)
     }) || added

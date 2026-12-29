@@ -2,12 +2,17 @@
 //! indexing after a jump; only a live cursor can contribute a predecessor.
 
 use aether_syntax::AnyRExpression;
+use aether_syntax::RBinaryExpression;
+use aether_syntax::RCall;
 use aether_syntax::RForStatement;
 use aether_syntax::RSyntaxKind;
 use biome_rowan::AstNode;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
+use oak_core::call::piped_call;
+use oak_core::syntax_ext::Pipe;
 use oak_core::syntax_ext::RBinaryExpressionExt;
+use stdext::ensure_stack;
 
 use crate::effects::QuoteHole;
 use crate::semantic_index::EvalEnv;
@@ -226,6 +231,13 @@ pub(super) trait LoopVisitor<Pass>: Sized {
 
     fn visit_other(&mut self, expr: &AnyRExpression);
 
+    /// The scan and walk visit the call on the right with the pipe input
+    /// among its arguments (see [`piped_call()`]). The default visits the
+    /// pipe as written.
+    fn visit_piped_call(&mut self, pipe: &AnyRExpression, _call: &RCall) {
+        self.visit_other(pipe);
+    }
+
     /// A disputed treatment or an unidentified environment can write the
     /// caller, but need not. Keep both predecessors without walking the expression twice.
     fn in_actual<T>(
@@ -374,6 +386,10 @@ pub(super) trait LoopVisitor<Pass>: Sized {
     /// search nor a copy of all reaching bindings. `visit_return_target()`
     /// clears the cache because calls ignored outside a target can transfer
     /// control inside it.
+    ///
+    /// Inside a return target, stop at a native pipe with a call on its
+    /// right. Otherwise the search for a call can descend to the first
+    /// stage of a chain from every later stage.
     fn has_no_transfer_syntax(&mut self, expr: &AnyRExpression) -> bool {
         let range = expr.syntax().text_trimmed_range();
         if self
@@ -386,7 +402,12 @@ pub(super) trait LoopVisitor<Pass>: Sized {
         let calls_transfer = self.has_return_target();
         let transfers = expr.syntax().descendants().any(|node| {
             node.kind() == RSyntaxKind::R_REPEAT_STATEMENT ||
-                (calls_transfer && node.kind() == RSyntaxKind::R_CALL)
+                (calls_transfer &&
+                    (node.kind() == RSyntaxKind::R_CALL ||
+                        RBinaryExpression::cast(node).is_some_and(|bin| {
+                            bin.pipe() == Some(Pipe::Native) &&
+                                matches!(bin.right(), Ok(AnyRExpression::RCall(_)))
+                        })))
         });
         if transfers {
             return false;
@@ -544,12 +565,15 @@ pub(super) trait LoopVisitor<Pass>: Sized {
                 return;
             },
             RBinaryExpression(bin) if bin.is_assignment() => Evaluation::Immediate,
+            RBinaryExpression(bin) => match piped_call(bin) {
+                // See `with_evaluated_call()`.
+                Some(call) => return ensure_stack(|| self.visit_piped_call(expr, &call)),
+                None => Evaluation::PossibleArgument,
+            },
             RFunctionDefinition(_) => Evaluation::Isolated,
             // Operator operands and ordinary call arguments can be promises.
             // Visiting them for editor support does not prove they ran.
-            RUnaryExpression(_) | RBinaryExpression(_) | RSubset(_) | RSubset2(_) => {
-                Evaluation::PossibleArgument
-            },
+            RUnaryExpression(_) | RSubset(_) | RSubset2(_) => Evaluation::PossibleArgument,
             _ => Evaluation::Immediate,
         };
         self.in_region(evaluation, expr, |this| this.visit_other(expr));

@@ -9,10 +9,12 @@ use aether_syntax::RSyntaxKind;
 use aether_syntax::RUnaryExpression;
 use biome_rowan::AstNode;
 use biome_rowan::TextRange;
+use oak_core::call::evaluated_call;
 use oak_core::string::decode_string;
 use oak_core::syntax_ext::strip_parentheses;
 use oak_core::syntax_ext::RIdentifierExt;
 use rustc_hash::FxHashSet;
+use stdext::ensure_stack;
 
 use crate::builder::call_head;
 use crate::builder::CallHead;
@@ -429,11 +431,15 @@ impl CallContext<'_> {
                     .record_static_read(ident.syntax().text_trimmed_range(), &value);
                 value
             },
-            AnyRExpression::RCall(call) => {
-                let resolution = self.scope.resolve_callee(call);
-                return self.static_call_value(call, &resolution);
+            _ => {
+                return match with_evaluated_call(value, |call| {
+                    let resolution = self.scope.resolve_callee(call);
+                    self.static_call_value(call, &resolution)
+                }) {
+                    Some(value) => value,
+                    None => literal_constant(value),
+                };
             },
-            _ => return literal_constant(value),
         };
         within_budget(&value).then_some(value)
     }
@@ -527,22 +533,24 @@ impl CallContext<'_> {
     /// An inert producer need not return an identifiable frame. In particular,
     /// `parent.frame()` in `enclos` doesn't prevent placing an `evalq` block.
     pub(crate) fn inert(&mut self, value: &AnyRExpression) -> bool {
-        match value {
-            AnyRExpression::RIdentifier(_) => true,
-            AnyRExpression::RCall(call) => {
-                let resolution = self.scope.resolve_callee(call);
-                let Some(declaration) = resolution
-                    .handler()
-                    .filter(|decl| decl.produces_environment())
-                else {
-                    return false;
-                };
-                self.consume_skip(&resolution);
-                !resolution.is_uncertain(Declaration::produces_environment) &&
-                    self.inert_arguments(&CallMatch::new(declaration, call))
-            },
-            _ => literal_value(value).is_some(),
+        if matches!(value, AnyRExpression::RIdentifier(_)) {
+            return true;
         }
+        with_evaluated_call(value, |call| self.inert_call(call))
+            .unwrap_or_else(|| literal_value(value).is_some())
+    }
+
+    fn inert_call(&mut self, call: &RCall) -> bool {
+        let resolution = self.scope.resolve_callee(call);
+        let Some(declaration) = resolution
+            .handler()
+            .filter(|decl| decl.produces_environment())
+        else {
+            return false;
+        };
+        self.consume_skip(&resolution);
+        !resolution.is_uncertain(Declaration::produces_environment) &&
+            self.inert_arguments(&CallMatch::new(declaration, call))
     }
 
     fn inert_arguments(&mut self, call: &CallMatch<'_>) -> bool {
@@ -630,6 +638,23 @@ impl CallContext<'_> {
             evaluation: resolution.evaluation,
         });
     }
+}
+
+/// Run `read` on the call that `expr` stands for ([`evaluated_call()`]), or
+/// return `None` if it isn't one.
+///
+/// Check the stack at each pipe stage. Even a chain with no nested
+/// parentheses adds one nested call to `read` per stage. Pipes inside
+/// arguments add to the same recursion.
+pub(crate) fn with_evaluated_call<T>(
+    expr: &AnyRExpression,
+    read: impl FnOnce(&RCall) -> T,
+) -> Option<T> {
+    let call = evaluated_call(expr)?;
+    Some(match expr {
+        AnyRExpression::RCall(_) => read(&call),
+        _ => ensure_stack(|| read(&call)),
+    })
 }
 
 const MAX_VALUE_ELEMENTS: usize = 1024;

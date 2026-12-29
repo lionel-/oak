@@ -3,6 +3,7 @@
 //! environment operand names.
 
 use aether_syntax::AnyRExpression;
+use aether_syntax::RCall;
 use oak_core::syntax_ext::RIdentifierExt;
 
 use crate::builder::call_head;
@@ -29,6 +30,7 @@ use crate::signature::FormalDefault;
 use crate::signature::MatchedArguments;
 use crate::value::Value;
 use crate::value_eval::literal_value;
+use crate::value_eval::with_evaluated_call;
 
 /// A declaration with a call's arguments matched to its signature.
 pub(crate) struct CallOperands<'a> {
@@ -372,8 +374,8 @@ impl ArgumentReader for CallContext<'_> {
             AnyRExpression::RIdentifier(identifier) => {
                 self.environment_binding(&identifier.name_text())
             },
-            AnyRExpression::RCall(call) => self.resolve_producer(call),
-            _ => CallEnv::Unknown,
+            _ => with_evaluated_call(value, |call| self.resolve_producer(call))
+                .unwrap_or(CallEnv::Unknown),
         }
     }
 }
@@ -406,9 +408,13 @@ impl ArgumentReader for SyntaxReader<'_> {
     }
 
     fn environment(&mut self, value: &AnyRExpression) -> CallEnv {
-        let AnyRExpression::RCall(call) = value else {
-            return CallEnv::Unknown;
-        };
+        with_evaluated_call(value, |call| self.produced_environment(call))
+            .unwrap_or(CallEnv::Unknown)
+    }
+}
+
+impl SyntaxReader<'_> {
+    fn produced_environment(&mut self, call: &RCall) -> CallEnv {
         let qualified;
         let declaration = match (&*self, call_head(call)) {
             (

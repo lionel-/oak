@@ -18,6 +18,7 @@ use biome_rowan::SyntaxSlot;
 use biome_rowan::WalkEvent;
 
 use crate::string::decode_string;
+use crate::syntax_ext::is_dots_symbol;
 use crate::syntax_ext::is_pipe_placeholder;
 use crate::syntax_ext::native_pipe_input;
 use crate::syntax_ext::Pipe;
@@ -68,6 +69,32 @@ pub enum ArgumentView {
     Malformed,
 }
 
+/// The call that Oak analyzes for `expr`: `expr` itself, or the right side of a
+/// native pipe if Oak places its input ([`piped_call()`]).
+///
+/// Visit its head and [`CallView::arguments()`], not the operands of the pipe:
+/// the input is one of the arguments. The input can be outside the range of the
+/// call and before its head, so use the range of `expr` for the whole expression.
+pub fn evaluated_call(expr: &AnyRExpression) -> Option<RCall> {
+    match expr {
+        AnyRExpression::RCall(call) => Some(call.clone()),
+        AnyRExpression::RBinaryExpression(binary) => piped_call(binary),
+        _ => None,
+    }
+}
+
+/// The call on the right of a native pipe if Oak can place its input.
+/// Otherwise the scan and walk visit the two operands separately.
+pub fn piped_call(pipe: &RBinaryExpression) -> Option<RCall> {
+    if pipe.pipe() != Some(Pipe::Native) {
+        return None;
+    }
+    let AnyRExpression::RCall(call) = pipe.right().ok()? else {
+        return None;
+    };
+    (pipe_input(&call) != PipeInput::Unplaced).then_some(call)
+}
+
 impl CallView {
     /// The arguments of `call`, accounting for a native pipe directly to its
     /// left.
@@ -86,6 +113,7 @@ impl CallView {
     ///   `x |> return()`.
     /// - The call head is `=>`, even with a `_`. R doesn't build a call to a
     ///   function of that name.
+    /// - The call has no argument list, which only a malformed tree lacks.
     pub fn from_call(call: &RCall) -> Self {
         Self {
             call: call.clone(),
@@ -145,6 +173,13 @@ impl CallView {
             });
         prepended.into_iter().chain(written)
     }
+
+    /// The expressions of [`Self::arguments()`], without the empty and malformed
+    /// arguments.
+    pub fn expressions(&self) -> impl Iterator<Item = AnyRExpression> + '_ {
+        self.arguments()
+            .filter_map(|argument| argument.expression())
+    }
 }
 
 impl ArgumentView {
@@ -169,6 +204,17 @@ impl ArgumentView {
             ArgumentView::Malformed => None,
         }
     }
+
+    /// Whether R expands this argument into the contents of `...` when calling
+    /// a closure. R ignores the name on `...` during argument matching, so
+    /// `f(x = ...)` and `f(...)` supply the same arguments. In `... |> f()` and
+    /// `... |> f(x = _)`, the input is the `...`.
+    ///
+    /// This holds for every spelling that R reads as the symbol, including
+    /// `` `...` `` and `` `\x2e..` ``, but not for the string `"..."`.
+    pub fn expands_dots(&self) -> bool {
+        self.expression().as_ref().is_some_and(is_dots_symbol)
+    }
 }
 
 fn pipe_input(call: &RCall) -> PipeInput {
@@ -179,7 +225,7 @@ fn pipe_input(call: &RCall) -> PipeInput {
         return PipeInput::Unplaced;
     };
     let head = head_name(call);
-    if head.as_deref() == Some(PIPE_BIND) {
+    if head.as_deref() == Some(PIPE_BIND) || call.arguments().is_err() {
         return PipeInput::Unplaced;
     }
     match placeholders(call).as_slice() {
@@ -458,6 +504,68 @@ mod tests {
             let expected: Option<Vec<String>> =
                 expected.map(|arguments| arguments.into_iter().map(String::from).collect());
             assert_eq!((code, arguments), (code, expected));
+        }
+    }
+
+    /// The call that Oak analyzes for an expression, and its first argument.
+    #[test]
+    fn test_evaluated_call() {
+        for (code, expected) in [
+            ("h(1)", Some(("h(1)", "1"))),
+            ("x |> h(1)", Some(("h(1)", "x"))),
+            ("x |> h(1, a = _)", Some(("h(1, a = _)", "1"))),
+            ("x |> f() |> h()", Some(("h()", "x |> f()"))),
+            ("x |> h(y |> g())", Some(("h(y |> g())", "x"))),
+            // Oak can't place the input.
+            ("x |> h(_)", None),
+            ("x |> `[`(_, 1)", None),
+            ("x |> return()", None),
+            ("x |> _$h", None),
+            ("x %>% h(1)", None),
+            ("x + h(1)", None),
+            ("(x |> h(1))", None),
+        ] {
+            let found = evaluated_call(&parse(code)).map(|call| {
+                let first = call.argument_value(0).unwrap();
+                let call = AnyRExpression::from(call);
+                (text(code, &call), text(code, &first))
+            });
+            assert_eq!((code, found), (code, expected));
+        }
+    }
+
+    #[test]
+    fn test_arguments_that_expand_dots() {
+        for (code, expected) in [
+            ("h(...)", vec![true]),
+            ("h(1, junk = ...)", vec![false, true]),
+            ("h(`...`)", vec![true]),
+            (r"h(junk = `\x2e..`)", vec![true]),
+            ("x |> h(...)", vec![false, true]),
+            ("h(..., 1, ...)", vec![true, false, true]),
+            ("... |> h(w = 2)", vec![true, false]),
+            ("... |> h(junk = _)", vec![true]),
+            ("... |> h(junk = _, 1)", vec![true, false]),
+            (r"`\x2e..` |> h(junk = _)", vec![true]),
+            // Oak can't place the input.
+            ("... |> h(_)", vec![false]),
+            ("... |> h(junk = `_`)", vec![true, false]),
+            ("x |> h(junk = _)", vec![false]),
+            ("'...' |> h(junk = _)", vec![false]),
+            ("(...) |> h(junk = _)", vec![false]),
+            ("... |> g() |> h(junk = _)", vec![false]),
+            ("... %>% h(junk = _)", vec![false]),
+            ("h(junk = _)", vec![false]),
+            ("h('...', junk = '...')", vec![false, false]),
+            ("h(`....`, ..1, g(...))", vec![false, false, false]),
+            ("h(junk = )", vec![false]),
+        ] {
+            let view = CallView::from_call(&call_of_h(&parse(code)));
+            let found: Vec<bool> = view
+                .arguments()
+                .map(|argument| argument.expands_dots())
+                .collect();
+            assert_eq!((code, found), (code, expected));
         }
     }
 

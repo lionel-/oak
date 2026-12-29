@@ -6,8 +6,9 @@ use aether_syntax::AnyRValue;
 use aether_syntax::RCall;
 use aether_syntax::RIdentifier;
 use biome_rowan::AstNode;
-use biome_rowan::AstSeparatedList;
 use biome_rowan::TextRange;
+use oak_core::call::evaluated_call;
+use oak_core::call::CallView;
 use oak_core::syntax_ext::strip_parentheses;
 use oak_core::syntax_ext::RIdentifierExt;
 use rustc_hash::FxHashMap;
@@ -63,11 +64,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         expr: &AnyRExpression,
         argument: TextRange,
     ) {
-        let Ok(args) = call.arguments() else { return };
-        let items = args.items();
-        let actuals: Vec<_> = items
-            .iter()
-            .map(|item| Actual {
+        let view = CallView::from_call(call);
+        let actuals: Vec<_> = view
+            .arguments()
+            .map(|supplied| Actual {
                 uncertain: false,
                 delayed_value: false,
                 unplaced: false,
@@ -75,13 +75,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 placement: ActualPlacement::Selected,
                 competitor_catches_return: false,
                 also_captured: false,
-                before_code: item
-                    .ok()
-                    .and_then(|arg| arg.value())
+                before_code: supplied
+                    .expression()
                     .is_some_and(|value| value.syntax().text_trimmed_range() != argument),
             })
             .collect();
-        for (value, actual) in Actual::in_order(&items, &actuals) {
+        for (value, actual) in Actual::in_order(&view, &actuals) {
             if actual.before_code {
                 self.scan_ordinary_argument(&value, ResultUse::Discarded);
             } else {
@@ -101,9 +100,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// [`ObservedCallee::EvaluatedBlock`]).
     fn scan_quoted_block_in_caller(&mut self, quoted: &RCall, expr: &AnyRExpression) {
         let block = expr.syntax().text_trimmed_range();
-        let Some(arguments) = evaluated_block_arguments(quoted, block) else {
-            return;
-        };
+        let arguments = evaluated_block_arguments(quoted, block);
         self.observe_evaluated_block(quoted, block);
         self.scan_call_arguments(
             quoted,
@@ -152,9 +149,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         lookup_sites: &[TextRange],
     ) -> VisitedOperands {
         let mut operands = VisitedOperands::default();
-        let Ok(args) = call.arguments() else {
-            return operands;
-        };
         // Most calls read no result, so skip the range computation.
         let wanted = |value: &AnyRExpression| {
             if visited.is_empty() {
@@ -165,21 +159,19 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 .text_trimmed_range();
             visited.contains(&range).then_some(range)
         };
-        let items = args.items();
+        let view = CallView::from_call(call);
         let Some(arguments) = arguments else {
-            for arg in items.iter().flatten() {
-                if let Some(value) = arg.value() {
-                    let wanted = wanted(&value);
-                    let target = match wanted {
-                        Some(_) => ResultUse::Operand,
-                        None => ResultUse::Argument,
-                    };
-                    let result = self.scan_ordinary_argument(&value, target);
-                    if let (Some(range), Some(result)) = (wanted, result) {
-                        operands.insert(range, result);
-                    }
-                    self.record_string_lookup(&value, lookup_sites);
+            for value in view.expressions() {
+                let wanted = wanted(&value);
+                let target = match wanted {
+                    Some(_) => ResultUse::Operand,
+                    None => ResultUse::Argument,
+                };
+                let result = self.scan_ordinary_argument(&value, target);
+                if let (Some(range), Some(result)) = (wanted, result) {
+                    operands.insert(range, result);
                 }
+                self.record_string_lookup(&value, lookup_sites);
             }
             return operands;
         };
@@ -208,7 +200,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 }
             })
             .collect();
-        for (value, actual) in Actual::in_order(&items, &actuals) {
+        for (value, actual) in Actual::in_order(&view, &actuals) {
             let elsewhere = actual.placement == ActualPlacement::Unidentified;
             let effect = &actual.effect;
             // A lazy body in an environment Oak doesn't identify is analyzed
@@ -370,24 +362,23 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             return None;
         }
         let enter = |visit: Visit| visit.promise().live(Some(LivePromise::Argument));
-        self.visiting(enter, |this| match strip_parentheses(value.clone()) {
-            AnyRExpression::RCall(call) => {
-                let result = this.scan_call(&call, target);
-                matches!(target, ResultUse::Operand).then_some(result)
-            },
-            AnyRExpression::RIdentifier(identifier) if matches!(target, ResultUse::Operand) => {
-                this.scan_expression(value);
-                Some(this.operand_value(&identifier))
-            },
-            _ => {
-                this.scan_expression(value);
-                None
-            },
+        self.visiting(enter, |this| {
+            let operand = strip_parentheses(value.clone());
+            if let Some(result) = this.scan_evaluated_call(&operand, target) {
+                return matches!(target, ResultUse::Operand).then_some(result);
+            }
+            this.scan_expression(value);
+            match operand {
+                AnyRExpression::RIdentifier(identifier) if matches!(target, ResultUse::Operand) => {
+                    Some(this.operand_value(&identifier))
+                },
+                _ => None,
+            }
         })
     }
 
     /// The value of `identifier` where its argument runs, after the writes
-    /// of the arguments written before it. As for a call's result, keep
+    /// of the arguments visited before it. As for a call's result, keep
     /// only the lookups where scan order or reachability rules out the
     /// value. The reader that consumes the value records the read (see
     /// `take_actual()` and `ScopeContext::visited_operand()`), so a visit
@@ -668,8 +659,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 
     /// For a call, use its visit's result so its effects run only once.
-    /// Read an identifier at its visit too, after the arguments written
-    /// before it have run: in `h(g(), p)`, `p` sees what `g()` writes.
+    /// Read an identifier at its visit too. In `h(g(), p)` and
+    /// `p |> h(g(), y = _)`, `p` sees what `g()` writes.
     /// Read any other argument, such as a constant or a function literal,
     /// at the start of the call.
     ///
@@ -682,7 +673,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         value: &AnyRExpression,
     ) -> ActualValue {
         match strip_parentheses(value.clone()) {
-            AnyRExpression::RCall(call) => ActualValue::Visited(call.syntax().text_trimmed_range()),
+            value if evaluated_call(&value).is_some() => {
+                ActualValue::Visited(value.syntax().text_trimmed_range())
+            },
             AnyRExpression::RIdentifier(identifier) => {
                 ActualValue::VisitedName(identifier.syntax().text_trimmed_range())
             },
@@ -734,21 +727,27 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     }
 }
 
+/// Whether the enclosing call can read `operand`'s value from its visit.
+/// This applies to identifiers and calls, including native pipes that
+/// [`evaluated_call()`] recognizes. Strip surrounding parentheses before
+/// the check. For a pipe, the key in [`VisitedOperands`] is the range of
+/// the whole pipe.
+pub(super) fn is_visited_operand(operand: &AnyRExpression) -> bool {
+    matches!(operand, AnyRExpression::RIdentifier(_)) || evaluated_call(operand).is_some()
+}
+
 /// The treatment of `quoted`'s arguments when an enclosing `eval()` runs
 /// `block`, the expression `quoted` returns, in the caller's frame. The
 /// other arguments are ordinary.
 pub(in crate::semantic_index::builder) fn evaluated_block_arguments(
     quoted: &RCall,
     block: TextRange,
-) -> Option<Vec<ArgumentEffect>> {
-    let arguments = quoted.arguments().ok()?;
-    let arguments = arguments
-        .items()
-        .iter()
-        .map(|item| {
-            let is_block = item
-                .ok()
-                .and_then(|arg| arg.value())
+) -> Vec<ArgumentEffect> {
+    CallView::from_call(quoted)
+        .arguments()
+        .map(|supplied| {
+            let is_block = supplied
+                .expression()
                 .is_some_and(|value| value.syntax().text_trimmed_range() == block);
             ArgumentEffect {
                 uncertain: false,
@@ -764,15 +763,14 @@ pub(in crate::semantic_index::builder) fn evaluated_block_arguments(
                 also_captured: false,
             }
         })
-        .collect();
-    Some(arguments)
+        .collect()
 }
 
 /// Argument values for one call's effects and helper entry, keyed by the
-/// range of each argument call or identifier without surrounding
-/// parentheses. Each is the value where the argument ran. Discard the set
-/// with the enclosing call so a later visit to the same syntax can't reuse
-/// an earlier result.
+/// operand's range without surrounding parentheses (see
+/// [`is_visited_operand()`]). Each value comes from the argument's visit.
+/// Discard the set with the enclosing call so a later visit to the same
+/// syntax can't reuse an earlier result.
 #[derive(Default)]
 pub(in crate::semantic_index::builder) struct VisitedOperands(FxHashMap<TextRange, FlowValue>);
 

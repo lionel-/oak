@@ -9,7 +9,6 @@ use aether_syntax::RCall;
 use biome_rowan::AstNode;
 use biome_rowan::TextRange;
 use oak_core::syntax_ext::strip_parentheses;
-use oak_core::syntax_ext::RCallExt;
 use smallvec::SmallVec;
 
 use crate::declaration::Declaration;
@@ -47,13 +46,14 @@ pub struct CallMatch<'a> {
 pub enum Placement {
     /// R places every argument as the match does.
     Certain,
-    /// R may place the arguments differently: a pipe splices its
-    /// left-hand side in as the first argument (`d |> with(body)` is
-    /// `with(d, body)`), a forwarded `...` holds arguments the match doesn't
-    /// see (`assign("b.R", ...)` writes `p` when `...` holds `x = "p"`), or
-    /// an incomplete signature can't place a name. Also a call to a
-    /// primitive whose match a closure would reject (see
-    /// [`Declaration::matches_after_evaluation()`]).
+    /// R may place the arguments differently. The match can miss a pipe
+    /// input ([`MatchedArguments::has_unplaced_input()`]) or the contents
+    /// of a forwarded `...`. For example, `assign("b.R", ...)` writes `p`
+    /// when `...` holds `x = "p"`. An incomplete signature can also leave
+    /// a name unmatched.
+    ///
+    /// This includes a call to a primitive whose match a closure would
+    /// reject (see [`Declaration::matches_after_evaluation()`]).
     Uncertain,
     /// R rejects the call while matching its arguments, before it forces
     /// any of them, for every expansion of a forwarded `...` (see
@@ -439,7 +439,7 @@ impl<'a> CallMatch<'a> {
         let placement = if rejected && !declaration.matches_after_evaluation() {
             Placement::Rejected
         } else if rejected ||
-            call.is_piped() ||
+            matched.has_unplaced_input() ||
             matched.forwards_dots() ||
             matched.has_unplaced_name()
         {
@@ -535,10 +535,11 @@ impl<'a> CallMatch<'a> {
         if self.placement == Placement::Certain {
             return argument.formal == Some(name);
         }
-        // A pipe or forwarded dots can shift positions. They can't turn a
-        // named dots element into a match, or redirect an unambiguous name
-        // to a different formal. Only an exactly named argument counts as
-        // filling the formal; a partial name is treated as leaving it open.
+        // An unplaced pipe input or forwarded dots can shift positions.
+        // They can't turn a named dots element into a match or redirect
+        // an unambiguous name to a different formal. Only an exact name
+        // with a value counts as filling the formal. A partial name
+        // leaves it open.
         // That over-approximates, which is the cautious side: in
         // `lapply(..., FU = print, "source")` the string is still tried as a
         // function name.
@@ -657,19 +658,44 @@ mod tests {
     }
 
     #[test]
-    fn uncertain_arguments_can_reach_only_open_formals() {
+    fn argument_uses_place_the_input_of_a_native_pipe() {
         let source = &[("source", Function)][..];
         let print = &[("print", Function)][..];
+        assert_uses(APPLY, r#"files |> lapply("source")"#, &[&[], source]);
         assert_uses(APPLY, r#"xs |> lapply(FUN = print, "source")"#, &[
+            &[],
             print,
             &[],
         ]);
-        assert_uses(APPLY, r#"1 |> lapply(paste, sep = "source")"#, &[
+        // R gives X to "source", so xs is the function.
+        assert_uses(APPLY, r#"xs |> lapply(X = "source", print)"#, &[
+            &[("xs", Function)],
+            &[],
+            &[],
+        ]);
+        assert_uses(APPLY, r#""source" |> lapply(xs, FUN = _)"#, &[&[], source]);
+        assert_uses(APPLY, r#""source" |> lapply(xs)"#, &[&[], &[(
+            "xs", Function,
+        )]]);
+    }
+
+    #[test]
+    fn uncertain_arguments_can_reach_only_open_formals() {
+        let source = &[("source", Function)][..];
+        let print = &[("print", Function)][..];
+        assert_uses(APPLY, r#"xs %>% lapply(FUN = print, "source")"#, &[
+            print,
+            &[],
+        ]);
+        assert_uses(APPLY, r#"1 %>% lapply(paste, sep = "source")"#, &[
             &[("paste", Function)],
             &[],
         ]);
-        assert_uses(APPLY, r#"files |> lapply("source")"#, &[source]);
-        assert_uses(APPLY, r#"xs |> lapply(X = "source", print)"#, &[&[], print]);
+        assert_uses(APPLY, r#"files %>% lapply("source")"#, &[source]);
+        assert_uses(APPLY, r#"xs %>% lapply(X = "source", print)"#, &[
+            &[],
+            print,
+        ]);
         assert_uses(APPLY, r#"lapply(..., "source")"#, &[&[], source]);
         assert_uses(APPLY, r#"lapply(..., FUN = print, "source")"#, &[
             &[],
@@ -743,9 +769,18 @@ mod tests {
             (r#"lapply(1, "f", FU = paste)"#, vec![Some(lapply)], vec![(
                 "paste", false,
             )]),
+            (r#"files |> lapply("f")"#, vec![Some(lapply)], vec![(
+                "\"f\"", false,
+            )]),
+            (r#""f" |> lapply(xs, FUN = _)"#, vec![Some(lapply)], vec![(
+                "\"f\"", false,
+            )]),
+            (r#"xs |> lapply(attr, "f")"#, vec![Some(lapply)], vec![(
+                "attr", false,
+            )]),
             // Unproven placement: probed, not published.
-            (r#"files |> lapply("f")"#, vec![Some(lapply)], vec![]),
-            (r#"xs |> lapply(attr, "f")"#, vec![Some(lapply)], vec![]),
+            (r#"files %>% lapply("f")"#, vec![Some(lapply)], vec![]),
+            (r#"xs %>% lapply(attr, "f")"#, vec![Some(lapply)], vec![]),
             (r#"lapply(xs, print, "f", ...)"#, vec![Some(lapply)], vec![]),
             // Rejected: neither probed nor published.
             (

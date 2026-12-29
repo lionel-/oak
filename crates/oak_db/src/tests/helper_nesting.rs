@@ -1897,6 +1897,8 @@ fn test_an_operator_does_not_run_captured_or_deferred_code() {
         "g() |> quote()",
         "z <- 1 + (g() |> quote())",
         "z <- 1 + (2 |> d())",
+        // Forcing `quote(g())` returns the call without running `g()`.
+        "h(g() |> quote())",
     ];
     for code in not_run {
         let main = format!("{setup}{code}\nsource(p)\n");
@@ -1913,8 +1915,6 @@ fn test_an_operator_does_not_run_captured_or_deferred_code() {
         "h(~g())",
         "h(1 + (y ~ g()))",
         "z <- `+`(1, y ~ g())",
-        // Forcing `quote(g())` returns the call without running `g()`.
-        "h(g() |> quote())",
     ] {
         let main = format!("{setup}{code}\nsource(p)\n");
         assert_eq!(
@@ -1924,6 +1924,53 @@ fn test_an_operator_does_not_run_captured_or_deferred_code() {
                 (String::from("source"), String::from("b.R")),
             ])
         );
+    }
+}
+
+/// R parses `x |> f(y)` as `f(x, y)`, so a helper receives the input of a
+/// native pipe like any other argument.
+#[test]
+fn test_a_native_pipe_supplies_an_argument_of_a_helper() {
+    let setup = "p <- 'a.R'\ng <- function() { source('set.R'); 1 }\n";
+    type Row<'a> = (&'a str, &'a str, &'a str, &'a [(&'a str, &'a str)]);
+    let rows: &[Row] = &[
+        ("h <- function(x) force(x)", "g() |> h()", "h(g())", &[
+            ("g", "set.R"),
+            ("source", "b.R"),
+        ]),
+        ("h <- function(x) source('set.R')", "1 |> h()", "h(1)", &[
+            ("h", "set.R"),
+            ("source", "b.R"),
+        ]),
+        (
+            "h <- function(x) source(x)",
+            "'set.R' |> h()",
+            "h('set.R')",
+            &[("h", "set.R"), ("source", "b.R")],
+        ),
+        (
+            "h <- function(k, x) source(x)",
+            "'set.R' |> h(1, x = _)",
+            "h(1, x = 'set.R')",
+            &[("h", "set.R"), ("source", "b.R")],
+        ),
+        ("h <- function(x) p <<- x", "'b.R' |> h()", "h('b.R')", &[]),
+        (
+            "h <- function(x) x",
+            "p <- 'b.R' |> h()",
+            "p <- h('b.R')",
+            &[("source", "b.R")],
+        ),
+    ];
+    for (helper, piped, ordinary, expected) in rows {
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(head, path)| (head.to_string(), path.to_string()))
+            .collect();
+        for code in [piped, ordinary] {
+            let main = format!("{setup}{helper}\n{code}\nsource(p)\n");
+            assert_eq!((&main, operations(&main)), (&main, expected.clone()));
+        }
     }
 }
 
@@ -1940,16 +1987,6 @@ fn test_known_gaps_in_operands() {
             ("g", "set.R"),
             ("source", "b.R"),
         ]),
-        // R parses these pipes as `h(g())` and `i(1)`. `h()` forces `g()`
-        // and `i()` sources `set.R` itself, so R sources `set.R`, then `b.R`
-        // in both cases. Oak sees `h()` and `i()` with no argument for `x`,
-        // so it enters neither helper.
-        ("h <- function(x) force(x)\ng() |> h()", &[(
-            "source", "a.R",
-        )]),
-        ("i <- function(x) source('set.R')\n1 |> i()", &[(
-            "source", "a.R",
-        )]),
         // R runs `g()` before testing `k`, so it sources `set.R`, then `b.R`
         // whether `k` is true or false. With infix `+`, the possible return
         // makes Oak consider a path that skips the whole sum. With `` `+`() ``,

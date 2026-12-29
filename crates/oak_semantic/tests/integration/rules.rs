@@ -1,5 +1,7 @@
 //! One test per inference rule, read through `SemanticModel::type_at()`.
 
+use std::thread;
+
 use oak_db::OakDatabase;
 
 use crate::support::install_package;
@@ -396,13 +398,63 @@ fn test_offset_off_a_token_has_no_type() {
 }
 
 #[test]
-fn test_call_on_the_right_of_a_native_pipe_is_unknown() {
-    // R splices the left-hand side in as the first argument.
-    assert_eq!(type_in("x <- \"a\" |> c(\"b\")\n", "("), shown("Unknown"));
-    assert_eq!(type_in("x <- 1 |> c()\n", "("), shown("Unknown"));
-    assert_eq!(type_in("x <- 1 |> base::c(2)\n", "("), shown("Unknown"));
-    // The written arguments are still inferred.
-    assert_eq!(type_in("x <- 1 |> c(\"b\")\n", "\"b\""), shown("\"b\""));
+fn test_native_pipe_has_the_type_of_its_call() {
+    // R parses `x |> f(y)` as `f(x, y)`.
+    for (setup, piped, ordinary, ty) in [
+        (
+            "",
+            "\"a\" |> c(\"b\")",
+            "c(\"a\", \"b\")",
+            "c(\"a\", \"b\")",
+        ),
+        ("", "1 |> c()", "c(1)", "1"),
+        ("", "1 |> base::c(2)", "base::c(1, 2)", "c(1, 2)"),
+        (
+            "",
+            "FALSE |> c(\"a\", recursive = _)",
+            "c(\"a\", recursive = FALSE)",
+            "\"a\"",
+        ),
+        ("", "1 |> c(2) |> c(3)", "c(c(1, 2), 3)", "c(1, 2, 3)"),
+        (
+            "if (k) c <- function(...) 1\n",
+            "1 |> c(2)",
+            "c(1, 2)",
+            "Unknown | c(1, 2)",
+        ),
+        ("c <- function(...) 1\n", "1 |> c(2)", "c(1, 2)", "Unknown"),
+        ("", "sum |> stop()", "stop(sum)", "Never"),
+        ("", "1 |> globalenv()", "globalenv(1)", "Unknown"),
+    ] {
+        for call in [piped, ordinary] {
+            let code = format!("{setup}x <- {call}\n");
+            assert_eq!((&code, type_in(&code, "x <-")), (&code, shown(ty)));
+        }
+    }
+    // The call on the right has the type of the pipe, and each written
+    // argument its own.
+    assert_eq!(type_in("1 |> c(\"b\")\n", "("), shown("c(\"1\", \"b\")"));
+    assert_eq!(type_in("1 |> c(\"b\")\n", "\"b\""), shown("\"b\""));
+    // Oak can't place the left side of `%>%`.
+    assert_eq!(type_in("x <- 1 %>% c(2)\n", "x"), shown("Unknown"));
+}
+
+/// A long chain and pipes nested inside arguments both recurse through
+/// `infer_call()`, even when the chain has no nested parentheses.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`join()` carries a panic to the test"
+)]
+fn test_deep_native_pipes_fit_a_small_stack() {
+    let stages = format!("x <- 1{}\n", " |> c()".repeat(600));
+    let nested = format!("x <- {}1{}\n", "NULL |> c(".repeat(400), ")".repeat(400));
+    for code in [stages, nested] {
+        let worker = thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || type_in(&code, "x <-"));
+        assert_eq!(worker.unwrap().join().unwrap(), shown("1"));
+    }
 }
 
 #[test]
