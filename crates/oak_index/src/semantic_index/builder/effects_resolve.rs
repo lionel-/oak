@@ -1150,6 +1150,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
         let op_text = op.text_trimmed();
 
+        // Both a write and an ambiguity require a declared effect. Local
+        // bindings supply none. If no package declares an effect for `%>%`,
+        // the scan skips the package search at every link in the chain.
+        if !self.resolver.declarations().needs_operator_lookup(op_text) {
+            return None;
+        }
+
         let resolution = self.resolve_symbol(op_text, UseKind::Function, None);
         if let Some(reason) = resolution.ambiguity(Declaration::has_effects) {
             self.record_ambiguity(op_text, bin.syntax().text_trimmed_range(), reason);

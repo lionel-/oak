@@ -115,8 +115,9 @@ impl DeclarationTable {
         }
     }
 
-    /// Disable the scan's package search shortcuts for undeclared names and
-    /// names with only argument lookups.
+    /// Disable the scan's package search shortcuts for undeclared names,
+    /// names with only argument lookups and operators without a declared
+    /// effect.
     #[cfg(feature = "testing")]
     pub fn with_full_package_lookup(mut self) -> Self {
         self.full_package_lookup = true;
@@ -189,6 +190,18 @@ impl DeclarationTable {
     /// a handler, such as an argument domain alone.
     pub(crate) fn declares(&self, name: &str) -> bool {
         self.by_name.contains_key(name)
+    }
+
+    /// Whether looking up the operator `name` can change what the scan does.
+    /// That takes a declaration with an effect ([`Declaration::has_effects()`]).
+    pub(crate) fn needs_operator_lookup(&self, name: &str) -> bool {
+        #[cfg(feature = "testing")]
+        if self.full_package_lookup {
+            return true;
+        }
+        self.named(name)
+            .iter()
+            .any(|entry| entry.declaration.has_effects())
     }
 
     pub(crate) fn only_argument_lookups(&self, name: &str) -> bool {

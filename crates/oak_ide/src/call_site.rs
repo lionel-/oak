@@ -181,11 +181,11 @@ impl CallSite {
     ///
     /// `arguments` include any native pipe input Oak can place and identify
     /// arguments that expand. They never include the `.` that magrittr adds.
-    /// Completion passes `pipe` separately because [`Self::pipe`] comes from
-    /// syntax alone and identifying magrittr's operator requires a lookup.
-    /// [`Self::active_formal()`]
-    /// treats `...` as one argument and uses its written name, if any,
-    /// even though R ignores the name in `x = ...`. So in
+    /// Completion passes `pipe` separately because its [`Self::pipe`] comes
+    /// from syntax alone. Identifying magrittr's `%>%` requires a lookup.
+    ///
+    /// [`Self::active_formal()`] treats `...` as one argument and uses its
+    /// written name, if any, even though R ignores the name in `x = ...`. So in
     /// `f(x = ..., x = 1)`, it takes the last argument for a repeated name.
     ///
     /// Returns `None` if `arguments` leave out the input of a pipe

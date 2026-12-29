@@ -9,6 +9,7 @@ use syn::visit::Visit;
 use syn::LitStr;
 use walkdir::WalkDir;
 
+use super::add_stub;
 use super::attach_to_workspace;
 use super::file_path;
 use super::finding_kind;
@@ -16,6 +17,7 @@ use super::install_library;
 use super::make_package;
 use super::make_script;
 use super::setup_workspace;
+use super::source_paths;
 use super::File;
 use super::FileRevision;
 use super::TestDb;
@@ -56,6 +58,101 @@ fn full_lookup_reaches_both_skipped_names() {
     assert_same_index(&db, file, &full, other);
     assert_eq!(db.executions_of("Package::declared_binding"), 0);
     assert_eq!(full.executions_of("Package::declared_binding"), 2);
+}
+
+/// `keeps` says whether the scan still knows that `p` is `'a.R'` at
+/// `source(p)`. In the rows that attach `mixed`, both `mixed` and magrittr
+/// declare `%>%`, but only `mixed` declares that it binds the left operand.
+#[test]
+fn operators_need_a_declared_effect() {
+    let setup = |db: &mut TestDb, mixed: bool| {
+        setup_workspace(db, &[("a.R", "v <- 1")]);
+        if mixed {
+            add_stub(
+                db,
+                "mixed",
+                "`%>%` <- function(lhs, rhs) declare(oak({ BindingOperator }))",
+            );
+        }
+        install_library(db, &[
+            ("magrittr", "export('%>%', '%<>%')", None, ""),
+            ("S7", "export(':=')", None, ""),
+            ("mixed", "export('%>%')", None, ""),
+            ("own", "export('%>%', '%<>%')", None, ""),
+        ]);
+    };
+    for (attach, operation, keeps) in [
+        ("library(magrittr)", "p %>% f()", true),
+        ("if (k) library(magrittr)", "p %>% f()", true),
+        ("library(magrittr)", "p %o% f()", true),
+        ("if (k) library(magrittr)", "p %o% f()", true),
+        ("library(magrittr)", "p %<>% f()", false),
+        ("if (k) library(magrittr)", "p %<>% f()", false),
+        ("library(own)", "p %<>% f()", true),
+        (
+            "library(magrittr); if (k) library(own)",
+            "p %<>% f()",
+            false,
+        ),
+        ("library(S7)", "p := f()", false),
+        ("if (k) library(S7)", "p := f()", false),
+        ("library(mixed)", "p %>% f()", false),
+        ("if (k) library(mixed)", "p %>% f()", false),
+        ("library(mixed); library(magrittr)", "p %>% f()", true),
+        (
+            "library(magrittr); if (k) library(mixed)",
+            "p %>% f()",
+            false,
+        ),
+        // The scan doesn't follow a local operator to the function it holds.
+        (
+            "library(magrittr)",
+            "`%>%` <- magrittr::`%<>%`; p %>% f()",
+            true,
+        ),
+        (
+            "library(magrittr)",
+            "if (k) `%>%` <- `%<>%`; p %>% f()",
+            true,
+        ),
+        (
+            "library(magrittr)",
+            "`%o%` <- magrittr::`%<>%`; p %o% f()",
+            true,
+        ),
+    ] {
+        let code = format!("{attach}; p <- 'a.R'; {operation}; source(p)");
+        let mut db = TestDb::new();
+        let mut full = TestDb::with_full_package_lookup();
+        let mixed = attach.contains("mixed");
+        setup(&mut db, mixed);
+        setup(&mut full, mixed);
+        let file = make_script(&mut db, "main.R", &code);
+        let other = make_script(&mut full, "main.R", &code);
+        assert_same_index(&db, file, &full, other);
+        assert_eq!((&code, !source_paths(&db, file).is_empty()), (&code, keeps));
+    }
+}
+
+#[test]
+fn an_operator_without_effects_skips_the_search() {
+    let searches = |db: &mut TestDb, code: &str| {
+        install_library(db, &[
+            ("magrittr", "export('%>%', '%<>%')", None, ""),
+            ("other", "export(other)", None, ""),
+        ]);
+        let file = make_script(db, "main.R", code);
+        file.semantic_index(db);
+        db.executions_of("Package::declared_binding")
+    };
+    let code = |operator| format!("library(magrittr); if (k) library(other); x {operator} y");
+    let undeclared = searches(&mut TestDb::new(), &code("%o%"));
+    let pipe = searches(&mut TestDb::new(), &code("%>%"));
+    let binding = searches(&mut TestDb::new(), &code("%<>%"));
+    let full = searches(&mut TestDb::with_full_package_lookup(), &code("%>%"));
+    assert_eq!(pipe, undeclared);
+    assert!(binding > undeclared);
+    assert!(full > undeclared);
 }
 
 const EVAL_CALLS: [&str; 4] = [

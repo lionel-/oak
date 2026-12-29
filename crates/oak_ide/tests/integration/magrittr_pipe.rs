@@ -3,6 +3,7 @@
 
 use aether_syntax::RBinaryExpression;
 use biome_rowan::AstNode;
+use biome_rowan::TextRange;
 use oak_db::lookup_counts;
 use oak_db::reset_lookup_counts;
 use oak_db::Db;
@@ -954,6 +955,112 @@ fn test_rename_refuses_an_infix_use_of_another_operator() {
             "Can't rename: `%o%` at test.R:2:3 is used as an infix operator, which Oak can't rewrite."
         ))
     );
+}
+
+/// Renaming the `%>%` that the workspace package `mine` defines. Returns
+/// whether that succeeds, the references in the script `code`, and the
+/// placement at its cursor.
+fn workspace_operator(code: &str) -> (Result<(), String>, Vec<TextRange>, PipePlacement) {
+    let mut db = library();
+    let (script, cursor) = upsert_at_cursor(&mut db, code);
+    place_in_workspace_scripts(&mut db, vec![script]);
+    let mine = add_workspace_package(&mut db, "mine", "export(\"%>%\")\n", &[(
+        "mine.R",
+        "`%>%` <- function(l, r) r\n",
+    )])[0];
+    let references = find_references(&db, mine, offset(1), true)
+        .into_iter()
+        .filter(|reference| reference.file == script)
+        .map(|reference| reference.range)
+        .collect();
+    let renamed = rename(&db, mine, offset(1), "%p%")
+        .map(|_| ())
+        .map_err(|error| error.to_string());
+    let help = static_signature_help(&db, script, cursor).unwrap();
+    (renamed, references, help.call.pipe)
+}
+
+/// The answer when the only `%>%` of `code`, on its second line, is the one
+/// `mine` defines.
+fn used_in(code: &str) -> (Result<(), String>, Vec<TextRange>, PipePlacement) {
+    let start = code.find("%>%").unwrap();
+    let column = start - code.find('\n').unwrap();
+    let message = format!(
+        "Can't rename: `%>%` at test.R:2:{column} is used as an infix operator, which Oak can't rewrite."
+    );
+    let range = TextRange::at(offset(start as u32), offset(3));
+    (Err(message), vec![range], PipePlacement::None)
+}
+
+const INPUT_ATTACHES_MAGRITTR: &str = "library(mine)\n{ library(magrittr); 1 } %>% h(<|>3)";
+const INPUT_ATTACHES_MINE: &str = "library(magrittr)\n{ library(mine); 1 } %>% h(<|>3)";
+
+#[test]
+fn test_rename_of_a_workspace_operator() {
+    let code = "library(mine)\n1 %>% h(<|>3)";
+    assert_eq!(workspace_operator(code), used_in(code));
+    assert_eq!(
+        workspace_operator("library(mine)\nlibrary(magrittr)\n1 %>% h(<|>3)"),
+        (Ok(()), vec![], PipePlacement::PrependedDot)
+    );
+}
+
+/// R finds `%>%` in `mine` before it evaluates the left operand. Oak uses
+/// the operator's source offset to determine which attaches are visible,
+/// so it finds magrittr's `%>%` instead. The rename succeeds and leaves
+/// this use of `mine`'s operator behind.
+#[test]
+#[ignore = "known gap: the lookup of `%>%` sees an attach in its left operand"]
+fn test_rename_refuses_a_pipe_whose_input_attaches_magrittr() {
+    let code = INPUT_ATTACHES_MAGRITTR;
+    assert_eq!(workspace_operator(code), used_in(code));
+}
+
+/// R finds magrittr's `%>%` before the left operand attaches `mine`.
+/// Oak counts the pipe as a reference to `mine`'s `%>%` and refuses
+/// to rename it.
+#[test]
+#[ignore = "known gap: the lookup of `%>%` sees an attach in its left operand"]
+fn test_rename_allows_a_pipe_whose_input_attaches_the_package() {
+    assert_eq!(
+        workspace_operator(INPUT_ATTACHES_MINE),
+        (Ok(()), vec![], PipePlacement::None)
+    );
+}
+
+/// An attach in the left operand rules out adjusting the arguments for
+/// signature help, even when lookup finds magrittr's `%>%`.
+#[test]
+fn test_no_adjustment_when_the_input_attaches_a_package() {
+    for code in [INPUT_ATTACHES_MAGRITTR, INPUT_ATTACHES_MINE] {
+        let (_, _, placement) = workspace_operator(code);
+        assert_eq!((code, placement), (code, PipePlacement::None));
+    }
+}
+
+/// `\x25` is `%` in a backticked name and in a string, so each of these defines
+/// `%>%`.
+#[test]
+#[ignore = "known gap: the index doesn't decode escapes in names"]
+fn test_an_escaped_definition_masks_the_operator() {
+    for name in [r"`\x25>\x25`", r"'\x25>\x25'"] {
+        let code = format!("{name} <- function(a, b) b\n10 %>% h(<|>3)");
+        assert_eq!(
+            (&code, placement(&code)),
+            (&code, Some(PipePlacement::None))
+        );
+    }
+}
+
+#[test]
+fn test_a_definition_masks_the_operator_in_either_quoting() {
+    for name in ["`%>%`", "'%>%'"] {
+        let code = format!("{name} <- function(a, b) b\n10 %>% h(<|>3)");
+        assert_eq!(
+            (&code, placement(&code)),
+            (&code, Some(PipePlacement::None))
+        );
+    }
 }
 
 /// Assignments to a whole pipe, `x %>% h(3) <- 5`, written as calls of the

@@ -411,8 +411,9 @@ impl<'db> InferenceBuilder<'db> {
         let callee = self.infer_call_head(call);
         self.infer_arguments(call);
 
-        // A magrittr stage need not run the call: `. %>% stop()` builds a
-        // function. Without a declaration for the pipe, withhold its result.
+        // The call on the right of `%>%` need not run. For example,
+        // magrittr's `. %>% stop()` builds a function instead of calling
+        // `stop()`. We can't infer `Never` from that call.
         if call.pipe() == Some(Pipe::Magrittr) {
             return Type::Unknown;
         }
