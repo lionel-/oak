@@ -18,6 +18,7 @@ mod help_topic_range;
 mod helper_expansion;
 mod lazy_sourcing_reads;
 mod loader_renames;
+mod magrittr_pipe;
 mod name_questions;
 mod namespace_completions;
 mod native_pipe;

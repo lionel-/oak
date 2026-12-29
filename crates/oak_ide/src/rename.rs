@@ -57,7 +57,8 @@ pub fn prepare_rename(
 /// edit) or shares a workspace use with one, when `new_name` isn't a valid R
 /// name, when nothing in the database binds the cursor's symbol, or when a
 /// site isn't a name we can rewrite in place (a computed name, a raw
-/// string, or a replacement call head such as `p` in `p(x) <- v`).
+/// string, a replacement call head such as `p` in `p(x) <- v`, or an infix
+/// operator such as `%>%` in `x %>% f()`).
 /// Also refuse if a linked use can read a supplier without a site or
 /// skip a write that can hide one of the functions being renamed.
 ///
@@ -380,6 +381,10 @@ fn editable_delimiter(db: &dyn Db, name: Name, edit: &EditSite) -> anyhow::Resul
                 "Can't rename: `{name}` at {location} is the function of a replacement call, which R evaluates by calling `{name}<-` rather than `{name}`."
             ))
         },
+        Some(NameSpelling::InfixOperator) => Err(anyhow!(
+            "Can't rename: `{text}` at {} is used as an infix operator, which Oak can't rewrite.",
+            location()
+        )),
         Some(NameSpelling::Identifier) => Ok(None),
         Some(NameSpelling::Quoted(delimiter)) => Ok(Some(delimiter)),
         // A new name could need different dashes or brackets to delimit it,

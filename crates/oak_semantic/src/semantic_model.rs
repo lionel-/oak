@@ -1,5 +1,6 @@
 use aether_syntax::AnyRExpression;
 use aether_syntax::RArgumentNameClause;
+use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
 use aether_syntax::RParameters;
 use biome_rowan::AstNode;
@@ -13,7 +14,9 @@ use crate::infer::infer_scope_types;
 use crate::infer::qualified_type;
 use crate::infer::ExpressionKey;
 use crate::name_sites;
+use crate::pipe_operator;
 use crate::DefinitionTargets;
+use crate::PipeOperator;
 use crate::References;
 use crate::RenameConflict;
 use crate::RenameCursor;
@@ -23,8 +26,8 @@ use crate::Type;
 /// by source offset. Inference regions, query selection and the choice of
 /// lookups at a name are hidden from callers.
 ///
-/// The three questions about a name snap `offset` to the name it touches, so a
-/// cursor at the end of a name still asks about it.
+/// Definition, reference and rename queries snap `offset` to the name it
+/// touches, so a cursor at the end of a name still asks about it.
 pub struct SemanticModel<'db> {
     db: &'db dyn Db,
     file: File,
@@ -92,6 +95,18 @@ impl<'db> SemanticModel<'db> {
                 infer_scope_types(self.db, scope).expression_type(&ExpressionKey::new(&function))
             })
             .unwrap_or(Type::Unknown)
+    }
+
+    /// Whether Oak can identify magrittr's `%>%` and which installed packages
+    /// the lookup consulted. Pass the link that [`PipeStage::operator()`]
+    /// selects.
+    ///
+    /// Without an indexed use, as in quoted code, Oak can't identify the
+    /// operator. See [`PipeOperator::is_magrittr`] for the lookup requirements.
+    ///
+    /// [`PipeStage::operator()`]: oak_index::magrittr::PipeStage::operator()
+    pub fn pipe_operator(&self, pipe: &RBinaryExpression) -> PipeOperator {
+        pipe_operator::pipe_operator(self.db, self.file, pipe)
     }
 
     /// The bindings to show for the name at `offset`. Empty when `offset`

@@ -28,7 +28,8 @@ const RAW_NAVIGATION: CallerReport = CallerReport {
     skipped_crates: &[],
 };
 
-/// The entry points of `name_sites.rs` and the methods that expose them.
+/// The entry points of `name_sites.rs` and `pipe_operator.rs`, and the methods
+/// that expose them.
 const NAME_QUESTIONS: CallerReport = CallerReport {
     title: "questions about a name",
     accessors: &[
@@ -38,6 +39,7 @@ const NAME_QUESTIONS: CallerReport = CallerReport {
         Accessor::named("references_at"),
         Accessor::named("rename_cursor"),
         Accessor::named("rename_cursor_at"),
+        Accessor::named("pipe_operator"),
     ],
     skipped_crates: &[],
 };
@@ -46,9 +48,9 @@ const NAME_QUESTIONS: CallerReport = CallerReport {
 /// have different signatures from the shipped declarations. Only the
 /// request-time resolver may ask oak_db to project a walk to sites.
 ///
-/// Outside `resolver.rs`, only `name_sites.rs` may call the raw navigation
-/// methods. It also reads package sites directly. Only `SemanticModel` calls
-/// its three entry points.
+/// Outside `resolver.rs`, only `name_sites.rs` and `pipe_operator.rs` may call
+/// the raw navigation methods. `name_sites.rs` also reads package sites
+/// directly. Only `SemanticModel` calls their entry points.
 ///
 /// These reports check direct callers in non-test code in `oak_semantic`.
 /// Before accepting a new caller, check that no inference query can reach it.
@@ -69,6 +71,7 @@ oak_semantic/src/name_sites.rs: namespace_references -> resolve"
         "\
 == questions about a name ==
 oak_semantic/src/semantic_model.rs: SemanticModel::definition_targets_at -> definition_targets
+oak_semantic/src/semantic_model.rs: SemanticModel::pipe_operator -> pipe_operator
 oak_semantic/src/semantic_model.rs: SemanticModel::references_at -> references
 oak_semantic/src/semantic_model.rs: SemanticModel::rename_cursor_at -> rename_cursor"
     );
@@ -80,7 +83,8 @@ oak_semantic/src/name_sites.rs: definition_targets -> resolve_at
 oak_semantic/src/name_sites.rs: linked_uses -> resolve_uses_of
 oak_semantic/src/name_sites.rs: reaching_uses -> resolve_uses_of
 oak_semantic/src/name_sites.rs: references -> resolve_at
-oak_semantic/src/name_sites.rs: rename_cursor -> resolve_variable_at"
+oak_semantic/src/name_sites.rs: rename_cursor -> resolve_variable_at
+oak_semantic/src/pipe_operator.rs: pipe_operator -> suppliers_at"
     );
 }
 

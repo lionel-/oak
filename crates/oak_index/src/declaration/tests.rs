@@ -2009,6 +2009,75 @@ fn test_qualified_operations() {
     );
 }
 
+/// A pipe declaration must return `magrittr::Pipe()` with both operands
+/// captured in order. The scan doesn't treat it as an effect.
+#[test]
+fn test_magrittr_pipe_operation() {
+    let failures: Vec<&str> = [
+        (
+            "function(lhs, rhs) declare(oak({ Returns(magrittr::Pipe(.(substitute(lhs)), .(substitute(rhs)))) }))",
+            true,
+        ),
+        // Formals match an infix call by position, whatever their names.
+        (
+            "function(e1, e2) declare(oak({ Returns(magrittr::Pipe(.(substitute(e1)), .(substitute(e2)))) }))",
+            true,
+        ),
+        // The operands are swapped, forced, named or missing.
+        (
+            "function(lhs, rhs) declare(oak({ Returns(magrittr::Pipe(.(substitute(rhs)), .(substitute(lhs)))) }))",
+            false,
+        ),
+        (
+            "function(lhs, rhs) declare(oak({ Returns(magrittr::Pipe(.(lhs), .(substitute(rhs)))) }))",
+            false,
+        ),
+        (
+            "function(lhs, rhs) declare(oak({ Returns(magrittr::Pipe(.(substitute(lhs)), .(rhs))) }))",
+            false,
+        ),
+        (
+            "function(lhs, rhs) declare(oak({ Returns(magrittr::Pipe(lhs = .(substitute(lhs)), .(substitute(rhs)))) }))",
+            false,
+        ),
+        (
+            "function(lhs, rhs) declare(oak({ Returns(magrittr::Pipe(.(substitute(lhs)))) }))",
+            false,
+        ),
+        // The formals aren't the two operands.
+        (
+            "function(lhs, rhs, more) declare(oak({ Returns(magrittr::Pipe(.(substitute(lhs)), .(substitute(rhs)))) }))",
+            false,
+        ),
+        // Another operation, or more than one.
+        (
+            "function(lhs, rhs) declare(oak({ Returns(magrittr::Tee(.(substitute(lhs)), .(substitute(rhs)))) }))",
+            false,
+        ),
+        (
+            "function(lhs, rhs) declare(oak({ Returns(pkg::Pipe(.(substitute(lhs)), .(substitute(rhs)))) }))",
+            false,
+        ),
+        (
+            "function(lhs, rhs) declare(oak({ magrittr::Pipe(.(substitute(lhs)), .(substitute(rhs))) }))",
+            false,
+        ),
+        (
+            "function(lhs, rhs) declare(oak({ pkg::Effect; Returns(magrittr::Pipe(.(substitute(lhs)), .(substitute(rhs)))) }))",
+            false,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(source, expected)| {
+        let declaration = parse_clean(source);
+        // Whatever the arguments, the scan doesn't interpret the operation.
+        let answer = (declaration.is_magrittr_pipe(), declaration.is_semantic());
+        (answer != (expected, false)).then_some(source)
+    })
+    .collect();
+    assert_eq!(failures, Vec::<&str>::new());
+}
+
 #[test]
 fn test_package_operation_names() {
     assert_eq!(
@@ -2146,7 +2215,7 @@ fn test_round_trip_every_stub() {
             count += 1;
         }
     }
-    assert_eq!(count, 74);
+    assert_eq!(count, 75);
 }
 
 /// The `sourceDir()` idiom is shipped too, outside the stubs.

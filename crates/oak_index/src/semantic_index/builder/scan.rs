@@ -60,6 +60,7 @@ use super::SemanticIndexBuilder;
 use crate::effects::EffectSite;
 use crate::effects::Lookups;
 use crate::effects::StaticValue;
+use crate::magrittr::looked_up_pipe;
 use crate::name_set::NameSet;
 use crate::resolver::ExportFact;
 use crate::resolver::ImportsResolver;
@@ -265,7 +266,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     fn scan_expression_inner(&mut self, expr: &AnyRExpression) {
         match expr {
             AnyRExpression::RIdentifier(ident) => {
-                self.record_attach_candidates(ident.syntax());
+                self.record_attach_candidates(ident.syntax().text_trimmed_range());
             },
 
             AnyRExpression::RFunctionDefinition(func) => {
@@ -292,6 +293,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 if bin.is_assignment() {
                     self.scan_assignment(bin);
                 } else {
+                    // The walk records the operator as a use before either
+                    // operand, so an attach in an operand isn't a candidate.
+                    if let Some(operator) = looked_up_pipe(bin) {
+                        self.record_attach_candidates(operator.text_trimmed_range());
+                    }
                     // A binding operator (`x %<>% f()`) binds its left operand.
                     // Scan the operands as uses first, then record the binding,
                     // so a later callee in this scope sees that name shadowed.

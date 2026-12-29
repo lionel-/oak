@@ -3,6 +3,7 @@ use std::iter;
 use std::slice;
 use std::sync::Arc;
 
+use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use camino::Utf8Path;
 use oak_index::semantic_index::AttachRegion;
@@ -1271,6 +1272,12 @@ impl File {
     /// [`File::imports()`], with one walk of its own attaches.
     pub fn imports_at(self, db: &dyn Db, offset: TextSize) -> Vec<ImportLayer> {
         self.imports_in(db, ImportView::at(db, self, offset), DirectLayers::Merged)
+    }
+
+    /// Whether the index records a package attach within `range`, including
+    /// a possible attach or one forwarded from a sourced file.
+    pub fn attaches_within(self, db: &dyn Db, range: TextRange) -> bool {
+        attach_calls(self.semantic_index(db)).any(|(call, ..)| range.contains_range(call.range()))
     }
 
     /// Return the layers [`File::visible_names_at()`] lists and the insertion

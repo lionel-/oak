@@ -21,9 +21,13 @@ use crate::DocumentationLookup;
 #[derive(Debug, Clone, PartialEq)]
 pub struct StaticSignatureHelp {
     /// The call as written, with the callee's help topic
-    /// ([`CallSite::topic`]). [`CallSite::active_formal()`] can match its
-    /// arguments against either the static parameters or parameters
-    /// supplied by a host.
+    /// ([`CallSite::topic`]) and the placement of its pipe input
+    /// ([`CallSite::pipe`]). For a recognized `%>%` stage, Oak accounts for
+    /// the `.` only if lookup identifies magrittr's operator and every
+    /// consulted package has settled.
+    ///
+    /// [`CallSite::active_formal()`] can match the arguments against either
+    /// the static parameters or parameters supplied by a host.
     pub call: CallSite,
     /// The callee's formals from
     /// [`callee_description()`](crate::callee_description()), in order.
@@ -71,7 +75,10 @@ pub fn static_signature_help(
 
     let last = last_token_before(&root, offset)?;
     let call_node = enclosing_call(&last, offset)?;
-    let call = call_site(&call_node, offset)?;
+    let mut call = call_site(&call_node, offset)?;
+    if let Some(stage) = call.resolve_stage(db, file, &call_node) {
+        call = stage.site;
+    }
 
     let CalleeHelp {
         callee,

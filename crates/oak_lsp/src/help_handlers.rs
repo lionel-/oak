@@ -559,6 +559,7 @@ mod tests {
     use oak_ide::CalleeTopic;
     use oak_ide::DocumentationLookup;
     use oak_package_metadata::namespace::Namespace;
+    use oak_scan::DbScan;
     use salsa::Setter;
     use stdext::SortedVec;
     use tower_lsp_server::ls_types::Documentation;
@@ -735,6 +736,17 @@ mod tests {
         );
         pkg.set_source_files(db, vec![file]);
         pkg
+    }
+
+    fn install_magrittr(state: &mut WorldState) -> Package {
+        let db = state.db_mut();
+        let namespace = Namespace {
+            exports: SortedVec::from_vec(vec![String::from("%>%")]),
+            ..Default::default()
+        };
+        let magrittr = library_package(db, "magrittr", Some(namespace));
+        install_library(db, vec![magrittr]);
+        magrittr
     }
 
     fn library_package(db: &mut OakDatabase, name: &str, namespace: Option<Namespace>) -> Package {
@@ -1463,6 +1475,58 @@ mod tests {
                 assert_eq!(
                     (call, &label[start as usize..end as usize]),
                     (call, parameter)
+                );
+            }
+        }
+    }
+
+    /// The parameter highlighted at `position` (line, character). The host
+    /// supplies `width` and `height` if Oak has no formals.
+    fn highlighted(state: &WorldState, uri: &Uri, position: (u32, u32)) -> String {
+        let help = handle_signature_help(
+            signature_help_params(uri, position.0, position.1),
+            state,
+            |_| Ok(SignatureHelpReply::Decline),
+            |_| {
+                let formals = ["width", "height"].map(|name| parameter(name, name, None));
+                Ok(Some(formals.to_vec()))
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let [start, end] = label_offsets(&help)[help.active_parameter.unwrap() as usize];
+        signature_label(&help)[start as usize..end as usize].to_string()
+    }
+
+    /// With either static or host-supplied formals, signature help matches
+    /// the written arguments while the operator's package is pending. Once
+    /// it settles, the next request accounts for magrittr's input.
+    #[test]
+    fn test_signature_help_of_magrittr_pipes() {
+        for (call, pending, settled) in [
+            ("h(10, 3)", "height", "height"),
+            ("10 %>% h(3)", "width", "height"),
+            ("10 %>% h(3, height = .)", "width", "width"),
+            ("10 %>% h(3, width = .)", "height", "height"),
+            ("10 %>% { h(3) }", "width", "width"),
+            ("1 %>% h(2) %>% h(3) %>% h(4)", "width", "height"),
+        ] {
+            let position = (2, call.find('3').unwrap() as u32);
+            for definition in ["h <- function(width, height) NULL", "NULL"] {
+                let (mut state, uri) = open(&format!("library(magrittr)\n{definition}\n{call}\n"));
+                let magrittr = install_magrittr(&mut state);
+
+                state.db_mut().set_facts_may_be_computed(true);
+                assert_eq!(
+                    (call, highlighted(&state, &uri, position).as_str()),
+                    (call, pending)
+                );
+
+                let db = state.db_mut();
+                db.merge_package_facts(magrittr, Default::default());
+                assert_eq!(
+                    (call, highlighted(&state, &uri, position).as_str()),
+                    (call, settled)
                 );
             }
         }

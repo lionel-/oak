@@ -240,6 +240,13 @@ impl Fixture {
         candidates(&self.db, file, &context, &options())
     }
 
+    /// The context at the cursor of `code`, opened as `project/{name}`.
+    pub fn context(&mut self, name: &str, code: &str) -> Option<CompletionContext> {
+        let (text, offset) = split_cursor(code);
+        let file = self.open(name, &text);
+        recognize(&self.db, file, offset, None)
+    }
+
     /// The call enclosing the cursor of `code`, opened as `project/{name}`.
     pub fn enclosing_call(&mut self, name: &str, code: &str) -> Option<EnclosingCall> {
         self.candidates(name, code).call().cloned()

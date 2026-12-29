@@ -12,6 +12,7 @@ use super::Lookup;
 use super::LookupOperation;
 use super::Operand;
 use super::Operation;
+use super::QualifiedArgument;
 use super::Statement;
 use super::Tag;
 use super::TypeExpr;
@@ -169,6 +170,37 @@ impl Declaration {
     pub fn forwards_caller_arguments(&self) -> bool {
         self.operations()
             .any(|(operation, _)| matches!(operation, Operation::ForwardCallerArguments))
+    }
+
+    /// Whether the declaration's only statement is
+    /// `Returns(magrittr::Pipe(.(substitute(lhs)), .(substitute(rhs))))`.
+    /// The signature must be complete, with exactly two formals and no `...`.
+    /// `lhs` and `rhs` stand for those formals in order, whatever their names.
+    ///
+    /// The operation has no effect that the scan knows about, so
+    /// [`Self::is_semantic()`] doesn't count it.
+    pub fn is_magrittr_pipe(&self) -> bool {
+        let [Statement::Operation {
+            operation: Operation::Qualified(operation),
+            returns: true,
+        }] = self.statements.as_slice()
+        else {
+            return false;
+        };
+        let captures = |argument: &QualifiedArgument, position: usize| {
+            argument.name.is_none() &&
+                argument.value == Operand::Hole(Hole::Substitute(FormalRef(position)))
+        };
+        let [lhs, rhs] = operation.arguments.as_slice() else {
+            return false;
+        };
+        operation.package == "magrittr" &&
+            operation.name == "Pipe" &&
+            captures(lhs, 0) &&
+            captures(rhs, 1) &&
+            self.signature.is_complete() &&
+            self.signature.formals().len() == 2 &&
+            self.signature.dots().is_none()
     }
 
     pub(crate) fn attach_operand(&self) -> Option<&Operand> {

@@ -82,19 +82,22 @@ pub(crate) fn recognize_with_call(
 ) -> Option<(CompletionContext, Option<ResolvedCall<'_>>)> {
     let root = file.syntax_tree(db);
     let resolved = Cell::new(None);
+    let pipe_pending = Cell::new(false);
     let mut context = recognize_in(&root, offset, trigger, &|call| {
         let Some(site) = call_site(call, offset) else {
             return false;
         };
         let call_lookup = site.resolve(db, file);
-        let prefers_bare_name = call_lookup.active_argument_prefers_bare_name(call);
+        let insertion = call_lookup.active_argument_insertion(call);
         resolved.set(Some(call_lookup));
-        prefers_bare_name
+        pipe_pending.set(insertion.pipe_pending);
+        insertion.prefers_bare_name
     })?;
     let resolved = resolved.into_inner();
-    context.callee_unsettled = resolved
-        .as_ref()
-        .is_some_and(|call| any_pending(db, call.packages()));
+    context.callee_unsettled = pipe_pending.get() ||
+        resolved
+            .as_ref()
+            .is_some_and(|call| any_pending(db, call.packages()));
     Some((context, resolved))
 }
 

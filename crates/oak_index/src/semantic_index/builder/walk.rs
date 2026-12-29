@@ -51,6 +51,7 @@ use super::scan::frame_identity;
 use super::CallHead;
 use super::SemanticIndexBuilder;
 use crate::effects::TargetAccess;
+use crate::magrittr::looked_up_pipe;
 use crate::resolver::ImportsResolver;
 use crate::semantic_index::DefinitionKind;
 use crate::semantic_index::NamespaceAccess;
@@ -119,6 +120,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 if bin.is_assignment() {
                     self.walk_assignment(bin);
                 } else {
+                    // R finds the operator before it evaluates either operand.
+                    // A write in an operand can't supply this use.
+                    if let Some(operator) = looked_up_pipe(bin) {
+                        self.add_use(
+                            operator.text_trimmed(),
+                            operator.text_trimmed_range(),
+                            UseKind::Function,
+                        );
+                    }
+
                     let range = bin.syntax().text_trimmed_range();
                     let reads_lhs = match self.records.call_records.get(&range) {
                         Some(record) if !record.assign.is_empty() => {

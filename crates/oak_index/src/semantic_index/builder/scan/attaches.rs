@@ -2,7 +2,6 @@
 //! their effects. The attach state itself is
 //! [`FlowAttaches`](crate::semantic_index::builder::attaches::FlowAttaches).
 
-use aether_syntax::RSyntaxNode;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use rustc_hash::FxHashSet;
@@ -20,11 +19,12 @@ use crate::semantic_index::PathCoverage;
 use crate::semantic_index::SemanticDiagnostic;
 
 impl<R: ImportsResolver> SemanticIndexBuilder<R> {
-    pub(super) fn record_attach_candidates(&mut self, node: &RSyntaxNode) {
+    /// The range must start at the name token, where the walk records the use.
+    pub(super) fn record_attach_candidates(&mut self, name: TextRange) {
         if let Some(attached) = self.attaches_at_use() {
             self.records
                 .attach_candidates
-                .insert(node.text_trimmed_range().start(), attached);
+                .insert(name.start(), attached);
         }
     }
 

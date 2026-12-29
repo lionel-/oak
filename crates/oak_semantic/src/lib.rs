@@ -18,6 +18,7 @@ mod forwarding;
 mod infer;
 mod length;
 mod name_sites;
+mod pipe_operator;
 mod place;
 mod place_load;
 mod printer;
@@ -48,6 +49,7 @@ pub use name_sites::References;
 pub use name_sites::RenameConflict;
 pub use name_sites::RenameCursor;
 pub use name_sites::RenameGroup;
+pub use pipe_operator::PipeOperator;
 pub use printer::print_types;
 #[cfg(feature = "testing")]
 pub use resolver::assert_lookup_paths;

@@ -12,8 +12,8 @@ use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use biome_rowan::TokenAtOffset;
 use oak_core::call::piped_call;
+use oak_core::syntax_ext::is_assignment_target;
 use oak_core::syntax_ext::AnyRSelectorExt;
-use oak_core::syntax_ext::RBinaryExpressionExt;
 use oak_index::semantic_index::DefinitionKind;
 use oak_index::semantic_index::Occurrence;
 use oak_index::semantic_index::ScopedUseId;
@@ -143,8 +143,8 @@ impl<'db> File {
         Some((name, range, defs))
     }
 
-    /// How to spell a replacement for the name at `range`, or `None` when
-    /// `range` isn't exactly one name token.
+    /// How the name at `range` is written, or `None` unless `range` covers
+    /// exactly one name token or a `%...%` operator.
     ///
     /// The token alone doesn't tell which name an edit there would change.
     /// `nm` in `assign(nm, 1)` spells the variable `nm`, not the name that
@@ -153,7 +153,13 @@ impl<'db> File {
     pub fn name_spelling_at(self, db: &'db dyn Db, range: TextRange) -> Option<NameSpelling> {
         let root = self.parse(db).syntax();
         let token = root.token_at_offset(range.start()).right_biased()?;
-        if !is_name_token(&token) || token.text_trimmed_range() != range {
+        if token.text_trimmed_range() != range {
+            return None;
+        }
+        if token.kind() == RSyntaxKind::SPECIAL {
+            return Some(NameSpelling::InfixOperator);
+        }
+        if !is_name_token(&token) {
             return None;
         }
         if is_replacement_function(&token) {
@@ -351,7 +357,7 @@ pub(crate) struct ResolvedUse<'db> {
     pub replacement: Option<Definition<'db>>,
 }
 
-/// How to write a replacement for a single name token.
+/// How a name is written at a site that rename must check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameSpelling {
     /// A bare or backticked identifier, including for a string call head.
@@ -364,6 +370,10 @@ pub enum NameSpelling {
     /// Changing it to `q` would make R call `` `q<-`() `` instead of
     /// `` `p<-`() ``, even though only `p` is being renamed.
     ReplacementCall,
+    /// An operator between percent signs, such as `%>%` in `x %>% f()`. A new
+    /// name would need percent signs too, or the expression would have to
+    /// become an ordinary call.
+    InfixOperator,
 }
 
 /// Check whether `token` is the RHS name of an `RExtractExpression`.
@@ -486,14 +496,13 @@ fn is_replacement_function(token: &RSyntaxToken) -> bool {
     let Some(call) = function_call(token) else {
         return false;
     };
-    let parent = |node: &RSyntaxNode| node.parent().and_then(RBinaryExpression::cast);
-    let target = parent(call.syntax())
+    let target = call
+        .syntax()
+        .parent()
+        .and_then(RBinaryExpression::cast)
         .filter(|pipe| piped_call(pipe).as_ref() == Some(&call))
         .map_or_else(|| call.syntax().clone(), RBinaryExpression::into_syntax);
-    parent(&target)
-        .filter(|assignment| assignment.is_assignment())
-        .and_then(|assignment| assignment.assignment_target())
-        .is_some_and(|expr| *expr.syntax() == target)
+    is_assignment_target(&target)
 }
 
 fn function_call(token: &RSyntaxToken) -> Option<RCall> {

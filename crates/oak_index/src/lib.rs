@@ -18,6 +18,7 @@ pub mod declaration;
 pub mod effects;
 #[cfg(feature = "testing")]
 pub mod fuzz;
+pub mod magrittr;
 pub mod name_set;
 pub mod replacement;
 pub mod resolver;

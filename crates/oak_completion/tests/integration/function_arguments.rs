@@ -7,6 +7,8 @@
 
 use oak_completion::Candidates;
 use oak_completion::CompletionData;
+use oak_completion::ContextKind;
+use oak_completion::Dispatch;
 use oak_db::lookup_counts;
 use oak_db::reset_lookup_counts;
 use oak_scan::DbScan;
@@ -18,6 +20,7 @@ use tower_lsp_server::ls_types::InsertTextFormat;
 
 use crate::support::Fixture;
 use crate::support::LibraryPackage;
+use crate::support::documenting_packages;
 use crate::support::item;
 
 /// Local functions available to the static completions in `insertion_at()`.
@@ -107,15 +110,17 @@ fn fixture() -> Fixture {
 /// The insertion of `name` at the cursor of `code`, which every route to the
 /// item must agree on.
 fn insertion_at(name: &str, code: &str) -> Insertion {
-    let mut fixture = fixture();
-    let code = format!("{DEFINITIONS}{code}");
+    insertion_in(&mut fixture(), name, &format!("{DEFINITIONS}{code}"))
+}
+
+fn insertion_in(fixture: &mut Fixture, name: &str, code: &str) -> Insertion {
     let data = CompletionData::Function {
         name: name.to_string(),
     };
     let kind = Some(CompletionItemKind::FUNCTION);
-    let offered = insertion(item(&fixture.complete("test.R", &code), name));
-    let found = insertion(&fixture.find_item("test.R", &code, name, kind).unwrap().item);
-    let host = insertion(&fixture.host_function("test.R", &code, name, data));
+    let offered = insertion(item(&fixture.complete("test.R", code), name));
+    let found = insertion(&fixture.find_item("test.R", code, name, kind).unwrap().item);
+    let host = insertion(&fixture.host_function("test.R", code, name, data));
     assert_eq!(offered, found, "{code}");
     assert_eq!(offered, host, "{code}");
     offered
@@ -423,8 +428,8 @@ fn test_unplaced_pipe_inputs_take_a_call() {
     );
 }
 
-/// R parses `%>%` as an ordinary infix operator. Its definition determines
-/// how the right side receives the input.
+/// When Oak can't identify magrittr's `%>%`, completion inserts a call
+/// even if the argument names a formal exactly.
 #[test]
 fn test_magrittr_pipes_take_a_call() {
     check(
@@ -437,6 +442,202 @@ fn test_magrittr_pipes_take_a_call() {
         "mean",
         called("mean"),
     );
+}
+
+/// `pkg` exports a function `mean`. `dplyr` re-exports magrittr's operator.
+fn piped_fixture() -> Fixture {
+    Fixture::with_library(&[
+        LibraryPackage {
+            name: "magrittr",
+            namespace: "export(\"%>%\")\n",
+            sources: &[("pipe.R", "`%>%` <- function(lhs, rhs) NULL\n")],
+            ..Default::default()
+        },
+        LibraryPackage {
+            name: "dplyr",
+            namespace: "importFrom(magrittr, \"%>%\")\nexport(\"%>%\")\n",
+            ..Default::default()
+        },
+        LibraryPackage {
+            name: "pkg",
+            namespace: "export(mean)\n",
+            sources: &[("pkg.R", "mean <- function(x, ...) x\n")],
+            ..Default::default()
+        },
+    ])
+}
+
+fn settled_piped_fixture() -> Fixture {
+    let mut fixture = piped_fixture();
+    for name in ["magrittr", "dplyr", "pkg"] {
+        fixture.settle(name);
+    }
+    fixture
+}
+
+/// Each stage completes like the call that magrittr makes.
+#[test]
+fn test_resolved_magrittr_pipes_complete_like_the_calls_they_make() {
+    let mut failures = Vec::new();
+    for (piped, ordinary, expected) in [
+        ("xs %>% lapply(me<|>)", "lapply(., me<|>)", plain("mean")),
+        (
+            "xs %>% lapply(me<|>, FUN = .)",
+            "lapply(me<|>, FUN = .)",
+            called("mean"),
+        ),
+        (
+            "xs %>% lapply(FUN = me<|>)",
+            "lapply(., FUN = me<|>)",
+            plain("mean"),
+        ),
+        (
+            "xs %>% lapply(X = me<|>)",
+            "lapply(., X = me<|>)",
+            called("mean"),
+        ),
+        ("xs %>% lapply(., me<|>)", "lapply(., me<|>)", plain("mean")),
+        (
+            "xs %>% lapply(me<|>, .)",
+            "lapply(me<|>, .)",
+            called("mean"),
+        ),
+        (
+            "xs %>% lapply(me<|>, !!!.)",
+            "lapply(me<|>, !!!.)",
+            called("mean"),
+        ),
+        (
+            "xs %>% lapply(me<|>, (.))",
+            "lapply(., me<|>, (.))",
+            plain("mean"),
+        ),
+        (
+            "xs %>% lapply(me<|>, FUN = f)",
+            "lapply(., me<|>, FUN = f)",
+            called("mean"),
+        ),
+        (
+            "xs %>% lapply(me<|>, X = 1)",
+            "lapply(., me<|>, X = 1)",
+            called("mean"),
+        ),
+        (
+            "xs %>% lapply(, me<|>)",
+            "lapply(., , me<|>)",
+            called("mean"),
+        ),
+        (
+            "xs %>% lapply(me<|>, )",
+            "lapply(., me<|>, )",
+            plain("mean"),
+        ),
+        ("x %>% debug(me<|>)", "debug(., me<|>)", called("mean")),
+        ("x %>% debug(me<|>, .)", "debug(me<|>, .)", plain("mean")),
+        (
+            "x %>% debug(fun = me<|>)",
+            "debug(., fun = me<|>)",
+            plain("mean"),
+        ),
+        // Only the call on the right of the operator gets the dot.
+        ("xs %>% { lapply(me<|>) }", "lapply(me<|>)", called("mean")),
+        (
+            "xs %>% { lapply(., me<|>) }",
+            "lapply(., me<|>)",
+            plain("mean"),
+        ),
+        ("xs %>% lapply(debug(me<|>))", "debug(me<|>)", plain("mean")),
+        ("xs %>% lapply(k(me<|>))", "k(me<|>)", called("mean")),
+        // Every stage.
+        (
+            "xs %>% lapply(me<|>) %>% k(1)",
+            "lapply(., me<|>)",
+            plain("mean"),
+        ),
+        (
+            "xs %>% k(1) %>% lapply(me<|>)",
+            "lapply(., me<|>)",
+            plain("mean"),
+        ),
+        (
+            "xs %>% debug(me<|>) %>% k(1)",
+            "debug(., me<|>)",
+            called("mean"),
+        ),
+        // Only an exact name is certain after `...`.
+        (
+            "xs %>% lapply(..., me<|>)",
+            "lapply(., ..., me<|>)",
+            called("mean"),
+        ),
+        (
+            "xs %>% lapply(..., FUN = me<|>)",
+            "lapply(., ..., FUN = me<|>)",
+            plain("mean"),
+        ),
+        // Qualified heads and qualified candidates.
+        (
+            "xs %>% base::lapply(me<|>)",
+            "base::lapply(., me<|>)",
+            plain("mean"),
+        ),
+        (
+            "xs %>% lapply(pkg::me<|>)",
+            "lapply(., pkg::me<|>)",
+            plain("mean"),
+        ),
+        (
+            "xs %>% lapply(pkg::me<|>, FUN = .)",
+            "lapply(pkg::me<|>, FUN = .)",
+            called("mean"),
+        ),
+        (
+            "xs %>% lapply(me<|>())",
+            "lapply(., me<|>())",
+            replaced("mean(", hint()),
+        ),
+        // While typing.
+        ("xs %>% lapply(me<|>", "lapply(., me<|>", plain("mean")),
+        (
+            "xs %>% lapply(me<|>) %>%",
+            "lapply(., me<|>)",
+            plain("mean"),
+        ),
+    ] {
+        let insertion = |code| {
+            let code = format!("library(magrittr)\n{DEFINITIONS}{code}");
+            insertion_in(&mut settled_piped_fixture(), "mean", &code)
+        };
+        let actual = [insertion(piped), insertion(ordinary)];
+        if actual != [expected.clone(), expected] {
+            failures.push(format!("{piped}: {actual:?}"));
+        }
+    }
+    assert_eq!(failures, Vec::<String>::new());
+}
+
+/// The input isn't a supplied argument, or Oak can't tell whether it is one.
+#[test]
+fn test_magrittr_calls_that_are_not_ordinary_stages_take_a_call() {
+    let mut failures = Vec::new();
+    for code in [
+        ". %>% lapply(me<|>)",
+        ". %>% k(1) %>% lapply(me<|>)",
+        "x <- %>% lapply(me<|>)",
+        "xs %T>% lapply(me<|>)",
+        "xs %o% lapply(me<|>)",
+        "`%>%` <- function(l, r) l\nxs %>% lapply(me<|>)",
+        // These call `%>%<-`.
+        "xs %>% lapply(me<|>) <- 5",
+        "5 -> xs %>% lapply(me<|>)",
+    ] {
+        let code = format!("library(magrittr)\n{DEFINITIONS}{code}");
+        let actual = insertion_in(&mut settled_piped_fixture(), "mean", &code);
+        if actual != called("mean") {
+            failures.push(format!("{code}: {actual:?}"));
+        }
+    }
+    assert_eq!(failures, Vec::<String>::new());
 }
 
 #[test]
@@ -680,5 +881,182 @@ fn test_one_callee_lookup_for_a_namespace_argument() {
         reset_lookup_counts();
         fixture.candidates("test.R", code);
         assert_eq!((code, lookup_counts().step_evaluations), (code, 1));
+    }
+}
+
+/// The packages behind `%>%` can still change the formal at the cursor, and
+/// with it the insertion. The callee is qualified, so it consults none of them.
+#[test]
+fn test_unsettled_operator_package_can_change_the_insertion() {
+    let mask = "`%>%` <- function(lhs, rhs) lhs\n";
+    for (code, adjusted) in [
+        (
+            "library(dplyr)\nxs %>% base::lapply(pkg::me<|>)",
+            plain("mean"),
+        ),
+        (
+            "library(dplyr)\nxs %>% base::lapply((pkg::me<|>))",
+            plain("mean"),
+        ),
+        (
+            "library(dplyr)\nmean <- function(x) x\nxs %>% base::lapply(me<|>)",
+            plain("mean"),
+        ),
+        (
+            "library(dplyr)\nxs %>% base::lapply(FUN = pkg::me<|>)",
+            plain("mean"),
+        ),
+    ] {
+        for last in ["dplyr", "magrittr"] {
+            let mut fixture = piped_fixture();
+            fixture.settle("pkg");
+            assert_eq!(
+                (code, unsettled_insertion(&mut fixture, code)),
+                (code, (called("mean"), true))
+            );
+            let first = ["dplyr", "magrittr"].into_iter().find(|name| *name != last);
+            fixture.settle(first.unwrap());
+            assert_eq!(
+                (code, unsettled_insertion(&mut fixture, code)),
+                (code, (called("mean"), true))
+            );
+            fixture.settle(last);
+            assert_eq!(
+                (code, unsettled_insertion(&mut fixture, code)),
+                (code, (adjusted.clone(), false))
+            );
+        }
+
+        // A failed job settles its package too.
+        let mut fixture = piped_fixture();
+        fixture.settle("pkg");
+        fixture.settle("magrittr");
+        let dplyr = fixture.package("dplyr");
+        let revision = dplyr.description_revision(&fixture.db);
+        fixture.db.record_package_facts_failure(dplyr, revision);
+        assert_eq!(
+            (code, unsettled_insertion(&mut fixture, code)),
+            (code, (adjusted, false))
+        );
+
+        // The sources of `dplyr` show that it defines its own operator.
+        let mut fixture = piped_fixture();
+        for name in ["pkg", "magrittr"] {
+            fixture.settle(name);
+        }
+        assert_eq!(
+            (code, unsettled_insertion(&mut fixture, code)),
+            (code, (called("mean"), true))
+        );
+        fixture.write("dplyr/pipe.R", mask);
+        let sources = fixture.project_dir().join("dplyr");
+        let dplyr = fixture.package("dplyr");
+        fixture.db.set_package_sources(dplyr, &sources);
+        fixture.settle("dplyr");
+        assert_eq!(
+            (code, unsettled_insertion(&mut fixture, code)),
+            (code, (called("mean"), false))
+        );
+    }
+}
+
+/// `dplyr` is unsettled, but `%>%` doesn't decide how `mean` completes.
+#[test]
+fn test_unsettled_operator_package_that_recognition_does_not_consult() {
+    let mut fixture = piped_fixture();
+    fixture.settle("pkg");
+    for (code, expected) in [
+        ("library(dplyr)\nbase::lapply(., pkg::me<|>)", plain("mean")),
+        (
+            "library(dplyr)\nxs %>% { base::lapply(., pkg::me<|>) }",
+            plain("mean"),
+        ),
+        (
+            "library(dplyr)\nxs %o% base::lapply(pkg::me<|>)",
+            called("mean"),
+        ),
+        // No formal of these prefers a bare name.
+        (
+            "library(dplyr)\nxs %>% base::paste(pkg::me<|>)",
+            called("mean"),
+        ),
+        (
+            "library(dplyr)\nxs %>% pkg::mean(pkg::me<|>)",
+            called("mean"),
+        ),
+        // `dplyr` isn't attached.
+        ("xs %>% base::lapply(pkg::me<|>)", called("mean")),
+    ] {
+        assert_eq!(
+            (code, unsettled_insertion(&mut fixture, code)),
+            (code, (expected, false))
+        );
+    }
+}
+
+/// Dispatch uses the input of the pipe, even at a stage where magrittr places
+/// it later in the call.
+#[test]
+fn test_dispatch_at_a_resolved_stage() {
+    for code in [
+        "library(magrittr)\ndf %>% base::lapply(o, me<|>)",
+        "library(magrittr)\ndf %>% base::lapply(o, me<|>, X = .)",
+    ] {
+        let mut fixture = settled_piped_fixture();
+        let context = fixture.context("test.R", code).unwrap();
+        let ContextKind::General(general) = &context.kind else {
+            panic!("{code}: {context:?}");
+        };
+        assert_eq!((code, general.dispatch()), (code, Dispatch::PipeRoot("df")));
+    }
+}
+
+/// The page of the completed function doesn't come from the packages behind
+/// the operator.
+#[test]
+fn test_operator_packages_do_not_document_the_item() {
+    let mut fixture = piped_fixture();
+    for piped in [
+        "library(dplyr)\nxs %>% base::lapply(pkg::me<|>)",
+        "library(dplyr)\nbase::lapply(., pkg::me<|>)",
+    ] {
+        let answer = fixture.complete("test.R", piped);
+        let names: Vec<&str> = documenting_packages(&answer, "mean")
+            .unwrap()
+            .iter()
+            .map(|package| package.package().name(&fixture.db).as_str())
+            .collect();
+        assert_eq!((piped, names), (piped, vec!["pkg"]));
+    }
+}
+
+/// Building the items doesn't look the operator up again.
+#[test]
+fn test_one_operator_lookup_for_a_stage() {
+    // The lookup in the script and in `dplyr` takes two steps.
+    for (code, steps) in [
+        ("library(dplyr)\nbase::lapply(., pkg::me<|>)", 0),
+        ("library(dplyr)\nxs %>% { base::lapply(., pkg::me<|>) }", 0),
+        ("library(dplyr)\nxs %>% base::lapply(pkg::me<|>)", 2),
+        (
+            "library(dplyr)\nxs %>% base::lapply(pkg::me<|>) %>% k(1)",
+            2,
+        ),
+    ] {
+        let mut fixture = piped_fixture();
+        reset_lookup_counts();
+        fixture.complete("test.R", code);
+        assert_eq!((code, lookup_counts().step_evaluations), (code, steps));
+
+        let mut fixture = piped_fixture();
+        reset_lookup_counts();
+        fixture.candidates("test.R", code);
+        assert_eq!((code, lookup_counts().step_evaluations), (code, steps));
+
+        let mut fixture = piped_fixture();
+        let kind = Some(CompletionItemKind::FUNCTION);
+        reset_lookup_counts();
+        fixture.find_item("test.R", code, "mean", kind).unwrap();
+        assert_eq!((code, lookup_counts().step_evaluations), (code, steps));
     }
 }

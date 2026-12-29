@@ -50,7 +50,7 @@ pub enum Reference {
     Call,
     /// Named rather than called: the operand of `?`, or an argument whose
     /// formal prefers a bare name, as `FUN` does in `lapply(xs, foo)`
-    /// ([`oak_ide::ResolvedCall::active_argument_prefers_bare_name()`]).
+    /// ([`oak_ide::ResolvedCall::active_argument_insertion()`]).
     Value,
 }
 

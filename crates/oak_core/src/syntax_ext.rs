@@ -156,19 +156,26 @@ pub fn is_pipe_placeholder(expr: &AnyRExpression) -> bool {
 
 /// Whether R reads `expr` as the symbol `...`, in any spelling.
 pub fn is_dots_symbol(expr: &AnyRExpression) -> bool {
-    match expr {
-        AnyRExpression::RDots(_) => true,
-        AnyRExpression::RIdentifier(identifier) => {
-            let name = identifier.name_text();
-            // Backticks allow the escapes of a string except `\u` and `\U`,
-            // which R rejects there. An unescaped `"` makes the decoding fail,
-            // but `...` has none.
-            name == "..." ||
-                name.contains('\\') &&
-                    decode_string(&format!("\"{name}\"")).as_deref() == Some("...")
-        },
-        _ => false,
-    }
+    matches!(expr, AnyRExpression::RDots(_)) || is_symbol(expr, "...")
+}
+
+/// Whether R reads `expr` as the symbol `.`, in any spelling.
+pub fn is_dot_symbol(expr: &AnyRExpression) -> bool {
+    is_symbol(expr, ".")
+}
+
+/// Whether `expr` is an identifier that R reads as `symbol`, which has no `"`.
+fn is_symbol(expr: &AnyRExpression, symbol: &str) -> bool {
+    let AnyRExpression::RIdentifier(identifier) = expr else {
+        return false;
+    };
+    let name = identifier.name_text();
+    // Backticks allow the escapes of a string except `\u` and `\U`.
+    // The string decoder accepts those too, even though R rejects them
+    // in backticks. An unescaped `"` makes decoding fail, but `symbol`
+    // has none.
+    name == symbol ||
+        name.contains('\\') && decode_string(&format!("\"{name}\"")).as_deref() == Some(symbol)
 }
 
 pub trait RBinaryExpressionExt {
@@ -224,6 +231,17 @@ impl RBinaryExpressionExt for RBinaryExpression {
             _ => None,
         }
     }
+}
+
+/// Whether `node` is the whole target of an assignment. R evaluates
+/// `f(x) <- v` by calling `` `f<-`() ``, not `f()`, but `names(f(x)) <- v`
+/// also calls `f()`.
+pub fn is_assignment_target(node: &RSyntaxNode) -> bool {
+    node.parent()
+        .and_then(RBinaryExpression::cast)
+        .filter(|binary| binary.is_assignment())
+        .and_then(|assignment| assignment.assignment_target())
+        .is_some_and(|target| target.syntax() == node)
 }
 
 /// The root expression an assignment target modifies, such as `x` in `x$a`,

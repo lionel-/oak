@@ -92,7 +92,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                     kind: UseKind::Function,
                     ..
                 }) {
-                    self.record_attach_candidates(func.syntax());
+                    self.record_attach_candidates(func.syntax().text_trimmed_range());
                 } else {
                     self.scan_expression(&func);
                 }

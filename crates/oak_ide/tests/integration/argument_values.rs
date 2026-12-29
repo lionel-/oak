@@ -370,6 +370,13 @@ fn test_native_pipes_take_values_like_ordinary_calls() {
 #[test]
 fn test_pipe_inputs_and_unplaced_inputs_take_no_values() {
     let mut db = db_with_libraries();
+    install_library_package(
+        &mut db,
+        "magrittr",
+        &["%>%"],
+        "pipe.R",
+        "`%>%` <- function(lhs, rhs) NULL\n",
+    );
     for code in [
         // The placeholder isn't a value to complete
         r#""stats" |> library(package = _<|>)"#,
@@ -386,6 +393,9 @@ fn test_pipe_inputs_and_unplaced_inputs_take_no_values() {
         r#""stats" %>% library(dp<|>)"#,
         r#""stats" %>% library(package = dp<|>)"#,
         r#""stats" %>% library(package = "dp<|>")"#,
+        // Signature help uses the lookup of `%>%`, but these values don't.
+        r#"library(magrittr); "stats" %>% library(dp<|>, .)"#,
+        r#"library(magrittr); "stats" %>% library(package = dp<|>)"#,
     ] {
         assert_eq!((code, values_at(&mut db, code)), (code, None));
     }

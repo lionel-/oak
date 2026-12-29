@@ -12,3 +12,9 @@
         BindingOperator(read = TRUE)
     }))
 }
+
+`%>%` <- function(lhs, rhs) {
+    declare(oak({
+        Returns(magrittr::Pipe(.(substitute(lhs)), .(substitute(rhs))))
+    }))
+}

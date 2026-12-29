@@ -233,10 +233,10 @@ fn pipe_input(call: &RCall) -> PipeInput {
     }
 }
 
-/// Whether the expression before `|>` is complete up to the operator. When the
-/// operand there is missing, as in `x <- |> f()` and `(|> f())`, the parser
-/// takes the incomplete `x <-` or `(` as the left side of the pipe.
-fn has_right_edge(input: &AnyRExpression) -> bool {
+/// Whether the expression before a pipe is complete at its right edge.
+/// When the operand is missing, as in `x <- |> f()` and `(|> f())`, the
+/// parser takes the incomplete `x <-` or `(` as the left side of the pipe.
+pub fn has_right_edge(input: &AnyRExpression) -> bool {
     let mut node = input.syntax().clone();
     while !node.kind().is_bogus() {
         match node.slots().next_back() {

@@ -1,4 +1,5 @@
 use aether_syntax::RSyntaxKind;
+use biome_rowan::TextSize;
 use oak_index::semantic_index::DefinitionId;
 use oak_index::semantic_index::DefinitionKind;
 use oak_index::semantic_index::NamespaceAccessKind;
@@ -9,7 +10,9 @@ use oak_index::semantic_index::SemanticIndex;
 use oak_index::semantic_index::SymbolFlags;
 use oak_index::semantic_index::UseId;
 
+use crate::common::candidate_packages;
 use crate::common::index;
+use crate::common::index_with_base;
 use crate::common::index_with_base_exporting_local;
 use crate::common::index_with_errors;
 
@@ -1072,6 +1075,71 @@ fn test_pipe_operator() {
 
     let f = index.symbols(file).get("f").unwrap();
     assert_eq!(f.flags(), SymbolFlags::IS_USED);
+}
+
+/// Oak records only the last `%>%` of an uninterrupted chain, before the
+/// uses in either operand. magrittr reads the earlier links as code.
+#[test]
+fn test_magrittr_operator_is_one_use_per_chain() {
+    for (code, expected) in [
+        ("x %>% f()", vec!["%>%", "x", "f"]),
+        ("x %>% f() %>% g() %>% h()", vec!["%>%", "x", "f", "g", "h"]),
+        ("(x %>% f()) %>% g()", vec!["%>%", "%>%", "x", "f", "g"]),
+        ("x %>% f(y %>% g())", vec!["%>%", "x", "f", "%>%", "y", "g"]),
+        // Another operator ends a chain.
+        ("x %>% f() %T>% g()", vec!["%>%", "x", "f", "g"]),
+        ("x %T>% f() %>% g()", vec!["%>%", "x", "f", "g"]),
+        ("x %>% f() %T>% g() %>% h()", vec![
+            "%>%", "%>%", "x", "f", "g", "h",
+        ]),
+        ("x + y %>% f()", vec!["x", "%>%", "y", "f"]),
+        // When the whole target is a pipe, R calls `%>%<-` instead of `%>%`
+        // for its outermost operator. Oak still records `%>%` uses inside
+        // the target.
+        ("x %>% f() <- y", vec!["y", "x", "f"]),
+        ("y -> x %>% f()", vec!["y", "x", "f"]),
+        ("x %>% f() %>% g() <- y", vec!["y", "%>%", "x", "f", "g"]),
+        ("y -> x %>% f() %>% g()", vec!["y", "%>%", "x", "f", "g"]),
+        ("names(x %>% f()) <- y", vec!["y", "names", "%>%", "x", "f"]),
+        ("(x %>% f()) <- y", vec!["y", "%>%", "x", "f"]),
+        ("z[x %>% f()] <- y", vec!["y", "z", "%>%", "x", "f"]),
+        ("z <- x %>% f()", vec!["%>%", "x", "f"]),
+        ("x %>% f() -> z", vec!["%>%", "x", "f"]),
+        // Other operators aren't uses.
+        ("x %o% f() %in% y", vec!["x", "f", "y"]),
+        ("x |> f()", vec!["f", "x"]),
+        ("quote(x %>% f())", vec!["quote"]),
+    ] {
+        let index = index_with_base(code);
+        let file = ScopeId::from(0);
+        let uses: Vec<&str> = index
+            .uses(file)
+            .iter()
+            .map(|(_, use_site)| index.symbols(file).symbol(use_site.symbol()).name())
+            .collect();
+        assert_eq!((code, uses), (code, expected));
+    }
+}
+
+/// An attach in either operand can't affect the operator lookup, even when
+/// it precedes the operator in the source.
+#[test]
+fn test_attach_candidates_of_a_magrittr_operator() {
+    for (code, expected) in [
+        ("library(a); x %>% f()", vec![]),
+        ("if (flag) library(a); x %>% f()", vec!["a"]),
+        ("library(a); if (flag) library(b); x %>% f()", vec!["b"]),
+        ("if (flag) library(a); { library(b); x } %>% f()", vec!["a"]),
+        ("if (flag) library(a); x %>% f(library(b))", vec!["a"]),
+        ("{ if (flag) library(a); x } %>% f()", vec![]),
+    ] {
+        let index = index_with_base(code);
+        let start = TextSize::from(code.find("%>%").unwrap() as u32);
+        assert_eq!(
+            (code, candidate_packages(&index, start)),
+            (code, expected.into_iter().map(String::from).collect())
+        );
+    }
 }
 
 #[test]

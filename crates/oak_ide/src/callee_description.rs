@@ -104,6 +104,19 @@ pub fn callee_help<'db>(db: &'db dyn Db, file: File, callee: TextRange) -> Calle
     help_from_resolution(db, file, resolved)
 }
 
+/// How completion inserts a function for the argument at the cursor
+/// ([`ResolvedCall::active_argument_insertion()`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct InsertionPreference {
+    /// Insert the function's name alone, rather than a call.
+    pub prefers_bare_name: bool,
+    /// The call is on the right of a `%>%`, and outstanding work in a package
+    /// consulted to look it up ([`Package::is_pending()`]) can change the
+    /// preference. Kept apart from [`ResolvedCall::packages()`], which are the
+    /// callee's.
+    pub pipe_pending: bool,
+}
+
 /// One enclosing call lookup for argument values, insertion preferences,
 /// formals and their page.
 pub struct ResolvedCall<'db> {
@@ -156,23 +169,37 @@ impl<'db> ResolvedCall<'db> {
     /// [`Self::site()`] was read from.
     ///
     /// The call head must identify a single function with a declaration.
-    /// In `xs |> lapply(me|)`, `me` matches as in `lapply(xs, me|)`. There is
-    /// no preference for a call directly on the right of `%>%` or when Oak
-    /// can't place the native pipe input.
+    /// In `xs |> lapply(me|)`, `me` matches as in `lapply(xs, me|)`. In
+    /// `xs %>% lapply(me|)`, it matches as in `lapply(., me|)` only if Oak
+    /// identifies magrittr's operator and every package consulted for that
+    /// lookup has settled. Without a known pipe placement, there is no
+    /// preference, even for an exact argument name.
     ///
     /// Completion needs a match that holds for every expansion R accepts.
     /// It doesn't use the formal recovered for signature help. If the call
     /// forwards `...`, only an exact argument name establishes the formal.
-    pub fn active_argument_prefers_bare_name(&self, call: &RCall) -> bool {
+    ///
+    /// The `%>%` is looked up only if some formal of the declaration prefers a
+    /// bare name. Otherwise it can't change the answer.
+    pub fn active_argument_insertion(&self, call: &RCall) -> InsertionPreference {
         let Some(declaration) = self.declaration() else {
-            return false;
+            return InsertionPreference::default();
         };
+        let signature = declaration.signature();
+        if !(0..signature.formals().len()).any(|formal| declaration.prefers_bare_name(formal)) {
+            return InsertionPreference::default();
+        }
         let Some(written) = CallArguments::new(call) else {
-            return false;
+            return InsertionPreference::default();
         };
-        self.site
-            .formal_in_every_expansion(declaration.signature(), &written)
-            .is_some_and(|formal| declaration.prefers_bare_name(formal))
+        let stage = self.site.resolve_stage(self.db, self.file, call);
+        let site = stage.as_ref().map_or(&self.site, |stage| &stage.site);
+        InsertionPreference {
+            prefers_bare_name: site
+                .formal_in_every_expansion(signature, &written)
+                .is_some_and(|formal| declaration.prefers_bare_name(formal)),
+            pipe_pending: stage.is_some_and(|stage| stage.is_pending),
+        }
     }
 
     /// The declaration of the callee, if the head type has a single function.
@@ -188,7 +215,7 @@ impl<'db> ResolvedCall<'db> {
     /// Returns `None` for a recovered match or when `bound` omits the input
     /// of `%>%` or a native pipe that Oak can't place.
     ///
-    /// Unlike [`Self::active_argument_prefers_bare_name()`], this doesn't
+    /// Unlike [`Self::active_argument_insertion()`], this doesn't
     /// require the match to hold for every expansion of `...`. It counts
     /// each forwarded `...` as one argument, with its written name if any.
     pub(crate) fn matched_formal(&self, bound: &MatchedArguments) -> Option<usize> {

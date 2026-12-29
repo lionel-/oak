@@ -61,16 +61,22 @@ pub struct CallSite {
     pub active: usize,
     /// Which part of the active argument the cursor is in.
     pub position: ArgumentPosition,
-    /// How a native pipe supplies its input. `arguments` and `active` count
-    /// only written arguments, including one whose value is `_`.
+    /// How a pipe supplies its input. `arguments` and `active` count only
+    /// written arguments, including one whose value is `_` or `.`.
     pub pipe: PipePlacement,
 }
 
-/// Where a native pipe supplies its input, without retaining the syntax
-/// nodes from [`PipeInput`].
+/// Where a pipe supplies its input, without retaining the syntax nodes from
+/// [`PipeInput`].
+///
+/// [`call_site()`] reads only syntax, so it returns [`Self::None`] for
+/// `%>%`. [`StaticSignatureHelp::call`](crate::StaticSignatureHelp::call)
+/// can use [`Self::PrependedDot`] or [`Self::WrittenDot`] after looking
+/// up the operator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PipePlacement {
-    /// The call isn't on the right of `|>`. It may be on the right of `%>%`.
+    /// The call isn't on the right of `|>`. It may be on the right of a `%>%`
+    /// that hasn't been looked up or may not be magrittr's.
     None,
     /// The input comes before the written arguments, as in `x |> f(y)`.
     Prepended,
@@ -81,6 +87,22 @@ pub enum PipePlacement {
     /// The call is directly on the right of `|>`, but Oak can't place the
     /// input ([`PipeInput::Unplaced`]).
     Unplaced,
+    /// magrittr adds an unnamed `.` before the written arguments: `x %>% f(y)`
+    /// calls `f(., y)`.
+    PrependedDot,
+    /// A written argument has the value `.` or `!!!.`, so magrittr doesn't
+    /// prepend another argument.
+    WrittenDot,
+}
+
+impl PipePlacement {
+    /// Whether an unnamed argument comes before the written ones.
+    fn prepends(self) -> bool {
+        match self {
+            Self::Prepended | Self::PrependedDot => true,
+            Self::None | Self::Substituted | Self::Unplaced | Self::WrittenDot => false,
+        }
+    }
 }
 
 impl CallSite {
@@ -107,10 +129,11 @@ impl CallSite {
     /// after the cursor take part too: a name supplied there reserves its
     /// formal. An argument that goes to `...` matches the `...` formal.
     ///
-    /// The `y` in `x |> f(y)` matches as in `f(x, y)`. If the input is
-    /// [`PipePlacement::Unplaced`], only the written arguments take part.
-    /// A forwarded `...` counts as one argument, whether written in the call
-    /// or supplied by the pipe.
+    /// The `y` in `x |> f(y)` matches as in `f(x, y)`. With
+    /// [`PipePlacement::PrependedDot`], the `y` in `x %>% f(y)` matches as
+    /// in `f(., y)`. With [`PipePlacement::Unplaced`], only the written
+    /// arguments take part. A forwarded `...` counts as one argument,
+    /// whether written in the call or supplied by the pipe.
     ///
     /// While the user is typing, the argument may carry a name that R would
     /// reject: one that repeats a supplied formal, that no formal takes, or
@@ -119,7 +142,7 @@ impl CallSite {
     /// up the formals, and for an argument an incomplete signature can't
     /// place.
     pub fn active_formal(&self, signature: &Signature) -> Option<ActiveFormal> {
-        let input = (self.pipe == PipePlacement::Prepended).then_some(SuppliedArgument::Positional);
+        let input = self.pipe.prepends().then_some(SuppliedArgument::Positional);
         let written = self.arguments.iter().map(|argument| match &argument.name {
             Some(name) => SuppliedArgument::Named {
                 name,
@@ -157,24 +180,28 @@ impl CallSite {
     /// argument at the cursor, for every expansion R accepts.
     ///
     /// `arguments` include any native pipe input Oak can place and identify
-    /// arguments that expand. [`Self::active_formal()`]
+    /// arguments that expand. They never include the `.` that magrittr adds,
+    /// which comes from [`Self::pipe`]. [`Self::active_formal()`]
     /// treats `...` as one argument and uses its written name, if any,
     /// even though R ignores the name in `x = ...`. So in
     /// `f(x = ..., x = 1)`, it takes the last argument for a repeated name.
     ///
     /// Returns `None` if `arguments` leave out the input of a pipe
-    /// ([`CallArguments::has_unplaced_input()`]), as for every stage of `%>%`,
-    /// or if an argument is missing from the tree. In either case Oak declines
-    /// to infer a formal even for an exact argument name.
+    /// ([`CallArguments::has_unplaced_input()`]) and [`Self::pipe`] doesn't
+    /// place it, or if an argument is missing from the tree. In either case
+    /// Oak declines to infer a formal even for an exact argument name.
     pub(crate) fn formal_in_every_expansion(
         &self,
         signature: &Signature,
         arguments: &CallArguments,
     ) -> Option<usize> {
-        if arguments.has_unplaced_input() {
-            return None;
-        }
         let mut supplied = arguments.supplied();
+        match self.pipe {
+            PipePlacement::PrependedDot => supplied.insert(0, SuppliedArgument::Positional),
+            PipePlacement::WrittenDot => {},
+            _ if arguments.has_unplaced_input() => return None,
+            _ => {},
+        }
         let active = self.supply_active(&mut supplied);
         if supplied.contains(&SuppliedArgument::Malformed) {
             return None;
@@ -190,7 +217,7 @@ impl CallSite {
     /// `x |> f(|)`, nothing is written at the cursor, so supply a positional
     /// argument there.
     fn supply_active(&self, supplied: &mut Vec<SuppliedArgument>) -> usize {
-        let input = usize::from(self.pipe == PipePlacement::Prepended);
+        let input = usize::from(self.pipe.prepends());
         let active = (input + self.active).min(supplied.len());
         if active == supplied.len() {
             supplied.push(SuppliedArgument::Positional);

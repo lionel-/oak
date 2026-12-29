@@ -87,6 +87,7 @@ fn test_stub_declared_names_over_all_stubs() {
     assert_eq!(names, vec![
         "%<>%",
         "%<~%",
+        "%>%",
         ".S3method",
         ".mapply",
         ":=",

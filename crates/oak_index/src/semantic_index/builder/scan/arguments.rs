@@ -330,7 +330,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         if matches!(site, AnyRExpression::AnyRValue(AnyRValue::RStringValue(_))) &&
             sites.contains(&site.syntax().text_trimmed_range())
         {
-            self.record_attach_candidates(site.syntax());
+            self.record_attach_candidates(site.syntax().text_trimmed_range());
         }
     }
 
