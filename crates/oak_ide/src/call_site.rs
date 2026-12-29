@@ -151,7 +151,7 @@ impl CallSite {
             None => SuppliedArgument::Positional,
         });
         let mut supplied: Vec<SuppliedArgument> = input.into_iter().chain(written).collect();
-        let active = self.supply_active(&mut supplied);
+        let active = self.supply_active(&mut supplied, self.pipe);
 
         match match_supplied(signature, &supplied).arguments()[active] {
             ArgumentMatch::Formal { index, .. } => Some(ActiveFormal::Matched(index)),
@@ -180,29 +180,38 @@ impl CallSite {
     /// argument at the cursor, for every expansion R accepts.
     ///
     /// `arguments` include any native pipe input Oak can place and identify
-    /// arguments that expand. They never include the `.` that magrittr adds,
-    /// which comes from [`Self::pipe`]. [`Self::active_formal()`]
+    /// arguments that expand. They never include the `.` that magrittr adds.
+    /// Completion passes `pipe` separately because [`Self::pipe`] comes from
+    /// syntax alone and identifying magrittr's operator requires a lookup.
+    /// [`Self::active_formal()`]
     /// treats `...` as one argument and uses its written name, if any,
     /// even though R ignores the name in `x = ...`. So in
     /// `f(x = ..., x = 1)`, it takes the last argument for a repeated name.
     ///
     /// Returns `None` if `arguments` leave out the input of a pipe
-    /// ([`CallArguments::has_unplaced_input()`]) and [`Self::pipe`] doesn't
+    /// ([`CallArguments::has_unplaced_input()`]) and `pipe` doesn't
     /// place it, or if an argument is missing from the tree. In either case
     /// Oak declines to infer a formal even for an exact argument name.
     pub(crate) fn formal_in_every_expansion(
         &self,
         signature: &Signature,
         arguments: &CallArguments,
+        pipe: PipePlacement,
     ) -> Option<usize> {
         let mut supplied = arguments.supplied();
-        match self.pipe {
+        match pipe {
             PipePlacement::PrependedDot => supplied.insert(0, SuppliedArgument::Positional),
             PipePlacement::WrittenDot => {},
-            _ if arguments.has_unplaced_input() => return None,
-            _ => {},
+            PipePlacement::None |
+            PipePlacement::Prepended |
+            PipePlacement::Substituted |
+            PipePlacement::Unplaced => {
+                if arguments.has_unplaced_input() {
+                    return None;
+                }
+            },
         }
-        let active = self.supply_active(&mut supplied);
+        let active = self.supply_active(&mut supplied, pipe);
         if supplied.contains(&SuppliedArgument::Malformed) {
             return None;
         }
@@ -213,11 +222,11 @@ impl CallSite {
     }
 
     /// The index of the argument at the cursor in `supplied`, which starts with
-    /// the pipe input if that comes before the written arguments. In `f(|)` and
-    /// `x |> f(|)`, nothing is written at the cursor, so supply a positional
-    /// argument there.
-    fn supply_active(&self, supplied: &mut Vec<SuppliedArgument>) -> usize {
-        let input = usize::from(self.pipe.prepends());
+    /// the pipe input if `pipe` puts that before the written arguments. In
+    /// `f(|)` and `x |> f(|)`, nothing is written at the cursor, so supply a
+    /// positional argument there.
+    fn supply_active(&self, supplied: &mut Vec<SuppliedArgument>, pipe: PipePlacement) -> usize {
+        let input = usize::from(pipe.prepends());
         let active = (input + self.active).min(supplied.len());
         if active == supplied.len() {
             supplied.push(SuppliedArgument::Positional);
@@ -442,7 +451,7 @@ mod tests {
                 let call = root.descendants().find_map(RCall::cast).unwrap();
                 let site = call_site(&call, offset).unwrap();
                 let arguments = CallArguments::new(&call).unwrap();
-                let found = site.formal_in_every_expansion(&signature, &arguments);
+                let found = site.formal_in_every_expansion(&signature, &arguments, site.pipe);
                 assert_eq!((code, found), (code, formal));
             }
         }
@@ -466,7 +475,7 @@ mod tests {
             let call = root.descendants().find_map(RCall::cast).unwrap();
             let site = call_site(&call, offset).unwrap();
             let arguments = CallArguments::new(&call).unwrap();
-            let found = site.formal_in_every_expansion(&signature, &arguments);
+            let found = site.formal_in_every_expansion(&signature, &arguments, site.pipe);
             assert_eq!((code, found), (code, None));
         }
     }
@@ -499,7 +508,10 @@ mod tests {
                 (code, Some(ActiveFormal::Matched(formal)))
             );
             let written = CallArguments::new(&call).unwrap();
-            assert_eq!(site.formal_in_every_expansion(&signature, &written), None);
+            assert_eq!(
+                site.formal_in_every_expansion(&signature, &written, site.pipe),
+                None
+            );
         }
     }
 }

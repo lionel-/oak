@@ -446,7 +446,15 @@ fn test_magrittr_pipes_take_a_call() {
 
 /// `pkg` exports a function `mean`. `dplyr` re-exports magrittr's operator.
 fn piped_fixture() -> Fixture {
+    piped_fixture_with(LibraryPackage {
+        name: "other",
+        ..Default::default()
+    })
+}
+
+fn piped_fixture_with(package: LibraryPackage) -> Fixture {
     Fixture::with_library(&[
+        package,
         LibraryPackage {
             name: "magrittr",
             namespace: "export(\"%>%\")\n",
@@ -616,6 +624,56 @@ fn test_resolved_magrittr_pipes_complete_like_the_calls_they_make() {
     assert_eq!(failures, Vec::<String>::new());
 }
 
+/// The item replaces a `.` at the cursor, so that `.` isn't magrittr's
+/// placeholder. `.` and `.f` take the same insertion of `.foo`.
+#[test]
+fn test_replaced_dot_is_not_a_placeholder() {
+    for (template, completed, expected) in [
+        ("xs %>% lapply({})", "lapply(., {})", plain(".foo")),
+        (
+            "xs %>% lapply(FUN = {})",
+            "lapply(., FUN = {})",
+            plain(".foo"),
+        ),
+        ("xs %>% lapply(X = {})", "lapply(., X = {})", called(".foo")),
+        ("x %>% debug({})", "debug(., {})", called(".foo")),
+        ("x %>% debug(fun = {})", "debug(., fun = {})", plain(".foo")),
+        // Another `.` is still a placeholder.
+        ("xs %>% lapply(., {})", "lapply(., {})", plain(".foo")),
+        ("xs %>% lapply({}, .)", "lapply({}, .)", called(".foo")),
+        (
+            "xs %>% lapply({}, FUN = .)",
+            "lapply({}, FUN = .)",
+            called(".foo"),
+        ),
+        (
+            "xs %>% lapply({}, X = .)",
+            "lapply({}, X = .)",
+            plain(".foo"),
+        ),
+        (
+            "xs %>% lapply({}, !!!.)",
+            "lapply({}, !!!.)",
+            called(".foo"),
+        ),
+        ("x %>% debug({}, .)", "debug({}, .)", plain(".foo")),
+    ] {
+        for typed in [".<|>", ".f<|>"] {
+            for code in [template, completed] {
+                let code = code.replace("{}", typed);
+                let code = format!("library(magrittr)\n.foo <- function(x) x\n{code}");
+                assert_eq!(
+                    (
+                        &code,
+                        insertion_in(&mut settled_piped_fixture(), ".foo", &code)
+                    ),
+                    (&code, expected.clone())
+                );
+            }
+        }
+    }
+}
+
 /// The input isn't a supplied argument, or Oak can't tell whether it is one.
 #[test]
 fn test_magrittr_calls_that_are_not_ordinary_stages_take_a_call() {
@@ -624,6 +682,7 @@ fn test_magrittr_calls_that_are_not_ordinary_stages_take_a_call() {
         ". %>% lapply(me<|>)",
         ". %>% k(1) %>% lapply(me<|>)",
         "x <- %>% lapply(me<|>)",
+        "x <- %>% k(1) %>% lapply(me<|>)",
         "xs %T>% lapply(me<|>)",
         "xs %o% lapply(me<|>)",
         "`%>%` <- function(l, r) l\nxs %>% lapply(me<|>)",
@@ -956,6 +1015,83 @@ fn test_unsettled_operator_package_can_change_the_insertion() {
         assert_eq!(
             (code, unsettled_insertion(&mut fixture, code)),
             (code, (called("mean"), false))
+        );
+    }
+}
+
+/// While `wrap` can mask `c()`, Oak can't tell that the local `%>%` isn't a
+/// function. The packages consulted to infer its value aren't reported, so
+/// nothing marks the answer incomplete.
+#[test]
+#[ignore = "known gap: an answer doesn't report packages consulted to infer a local `%>%`"]
+fn test_unsettled_package_behind_a_local_operator_can_change_the_insertion() {
+    let mut fixture = fixture_with_wrap();
+    let code = local_operator("c(1)");
+    let pending = unsettled_insertion(&mut fixture, &code);
+    supply_exports(&mut fixture, &["other"]);
+    let settled = unsettled_insertion(&mut fixture, &code);
+    assert_eq!(
+        (pending, settled),
+        ((called("mean"), true), (plain("mean"), false))
+    );
+}
+
+#[test]
+fn test_unsettled_package_that_cannot_change_a_local_operator() {
+    let mut fixture = fixture_with_wrap();
+    for value in ["1", "base::c(1)"] {
+        let code = local_operator(value);
+        assert_eq!(
+            (value, unsettled_insertion(&mut fixture, &code)),
+            (value, (plain("mean"), false))
+        );
+    }
+}
+
+fn local_operator(value: &str) -> String {
+    format!("library(wrap)\nlibrary(magrittr)\n`%>%` <- {value}\nxs %>% base::lapply(pkg::me<|>)")
+}
+
+/// `wrap` can export any name until its facts list its exports.
+fn fixture_with_wrap() -> Fixture {
+    let mut fixture = piped_fixture_with(LibraryPackage {
+        name: "wrap",
+        namespace: "exportPattern(\".\")\n",
+        ..Default::default()
+    });
+    for name in ["magrittr", "pkg"] {
+        fixture.settle(name);
+    }
+    fixture
+}
+
+/// `broken` may export its own `%>%`, but its `NAMESPACE` can't be parsed. That
+/// isn't pending work, so nothing asks for a retry.
+#[test]
+fn test_package_with_unreadable_exports_can_mask_the_operator() {
+    let code = "library(magrittr)\nlibrary(broken)\nxs %>% base::lapply(pkg::me<|>)";
+    for (exports, expected) in [
+        (None, called("mean")),
+        (Some("%>%"), called("mean")),
+        (Some("other"), plain("mean")),
+    ] {
+        let mut fixture = piped_fixture_with(LibraryPackage {
+            name: "broken",
+            namespace: "export(\"%>%\"\n",
+            ..Default::default()
+        });
+        for name in ["magrittr", "pkg"] {
+            fixture.settle(name);
+        }
+        let broken = fixture.package("broken");
+        assert!(broken.read_namespace(&fixture.db).is_err());
+        fixture.db.merge_package_facts(broken, SuppliedFacts {
+            export_names: exports.map(|name| vec![name.to_string()]),
+            ..Default::default()
+        });
+        assert_eq!(
+            (exports, unsettled_insertion(&mut fixture, code)),
+            (exports, (expected, false))
         );
     }
 }

@@ -88,7 +88,7 @@ pub(crate) fn recognize_with_call(
             return false;
         };
         let call_lookup = site.resolve(db, file);
-        let insertion = call_lookup.active_argument_insertion(call);
+        let insertion = call_lookup.active_argument_insertion(call, offset);
         resolved.set(Some(call_lookup));
         pipe_pending.set(insertion.pipe_pending);
         insertion.prefers_bare_name

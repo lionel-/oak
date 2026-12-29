@@ -7,6 +7,7 @@ use oak_db::lookup_counts;
 use oak_db::reset_lookup_counts;
 use oak_db::Db;
 use oak_db::File;
+use oak_db::FileRevision;
 use oak_db::OakDatabase;
 use oak_db::Package;
 use oak_ide::find_references;
@@ -25,6 +26,7 @@ use oak_semantic::SemanticModel;
 use salsa::Setter;
 
 use crate::support::add_library_package;
+use crate::support::add_workspace_package;
 use crate::support::default_package;
 use crate::support::edited_text;
 use crate::support::offset;
@@ -115,6 +117,7 @@ fn test_stages_match_like_the_calls_magrittr_makes() {
     let failures: Vec<String> = [
         ("10 %>% h(<|>3)", "h(., <|>3)", Some("height")),
         ("10 %>%\n  h(<|>3)", "h(., <|>3)", Some("height")),
+        ("10%>%h(<|>3)", "h(., <|>3)", Some("height")),
         ("y <- 10 %>% h(<|>3)", "h(., <|>3)", Some("height")),
         (
             "10 %>% h(<|>3, height = .)",
@@ -201,7 +204,15 @@ fn test_stages_match_like_the_calls_magrittr_makes() {
         ("10 %>% d(last = <|>3)", "d(., last = <|>3)", Some("last")),
         ("10 %>% k(..., <|>3)", "k(., ..., <|>3)", Some("c")),
         ("10 %>% k(..., <|>3, .)", "k(..., <|>3, .)", Some("b")),
-        // While typing.
+        // While typing. Signature help describes the `.` as written, though it
+        // may become `.foo`.
+        ("10 %>% h(.<|>)", "h(.<|>)", Some("width")),
+        ("10 %>% h(.f<|>)", "h(., .f<|>)", Some("height")),
+        (
+            "10 %>% h(height = .<|>)",
+            "h(height = .<|>)",
+            Some("height"),
+        ),
         ("10 %>% h(<|>", "h(., <|>", Some("height")),
         ("10 %>% k(3, <|>", "k(., 3, <|>", Some("c")),
         ("10 %>% h(<|>3) %>%", "h(., <|>3)", Some("height")),
@@ -284,6 +295,13 @@ fn test_calls_that_are_not_ordinary_stages() {
         ("(%>% h(<|>3))", Some(PipePlacement::None)),
         ("x <- %>% h(<|>3)", Some(PipePlacement::None)),
         ("10 %>% %>% h(<|>3)", Some(PipePlacement::None)),
+        ("x <- %>% k(1) %>% h(<|>3)", Some(PipePlacement::None)),
+        ("10 %>% %>% k(1) %>% h(<|>3)", Some(PipePlacement::None)),
+        ("x <- %T>% k(1) %>% h(<|>3)", Some(PipePlacement::None)),
+        (
+            "10 %>% k(1) %>% h(<|>3) %>%",
+            Some(PipePlacement::PrependedDot),
+        ),
     ]
     .into_iter()
     .filter_map(|(code, expected)| {
@@ -658,6 +676,91 @@ fn test_namespace_edits_change_the_operator() {
     }
 }
 
+/// If Oak can't read `own`'s `NAMESPACE` and has no export names, lookup
+/// can miss its `%>%`. Signature help must not assume it found magrittr's.
+#[test]
+fn test_unreadable_exports_rule_the_operator_out() {
+    let code = format!("library(magrittr)\nlibrary(own)\n{FUNCTIONS}10 %>% h(<|>3)");
+    let unread = || {
+        let mut db = library();
+        let own = package(&db, "own");
+        own.set_index_revision(&mut db)
+            .to(Some(FileRevision::zero()));
+        own.set_namespace_override(&mut db).to(None);
+        assert!(own.read_namespace(&db).is_err());
+        (db, own)
+    };
+
+    for (namespace, expected) in [
+        ("export(\"%>%\")\n", "width"),
+        ("export(other)\n", "height"),
+    ] {
+        let (mut db, own) = unread();
+        assert_eq!(formal_in(&mut db, &code).as_deref(), Some("width"));
+        let parsed = Namespace::parse(namespace).unwrap();
+        own.set_namespace_override(&mut db).to(Some(parsed));
+        assert_eq!(
+            (namespace, formal_in(&mut db, &code).as_deref()),
+            (namespace, Some(expected))
+        );
+    }
+
+    for (exports, expected) in [("%>%", "width"), ("other", "height")] {
+        let (mut db, own) = unread();
+        own.set_export_names(&mut db, Some(vec![exports.to_string()]));
+        assert_eq!(
+            (exports, formal_in(&mut db, &code).as_deref()),
+            (exports, Some(expected))
+        );
+    }
+
+    // The lookup never reaches `own`.
+    let (mut db, _) = unread();
+    for attach in [
+        "library(magrittr)",
+        "library(own)\nlibrary(magrittr)",
+        "library(dplyr)",
+    ] {
+        let code = format!("{attach}\n{FUNCTIONS}10 %>% h(<|>3)");
+        assert_eq!(
+            (attach, formal_in(&mut db, &code).as_deref()),
+            (attach, Some("height"))
+        );
+    }
+}
+
+/// A file of a workspace package finds the operator through its imports.
+#[test]
+fn test_operators_in_a_workspace_package() {
+    let own = "`%>%` <- function(lhs, rhs) lhs\n";
+    for (namespace, sibling, expected) in [
+        ("importFrom(magrittr, \"%>%\")\n", "", "height"),
+        ("import(magrittr)\n", "", "height"),
+        ("import(dplyr)\n", "", "height"),
+        ("importFrom(magrittr, \"%>%\")\n", own, "width"),
+        ("importFrom(own, \"%>%\")\n", "", "width"),
+        ("", "", "width"),
+    ] {
+        let mut db = library();
+        let code = format!("{FUNCTIONS}f <- function(x) x %>% h(3)\n");
+        let cursor = offset(code.find("3)").unwrap() as u32);
+        let files = add_workspace_package(&mut db, "mine", namespace, &[
+            ("a.R", sibling),
+            ("b.R", &code),
+        ]);
+        let help = static_signature_help(&db, files[1], cursor).unwrap();
+        let signature = Signature::from_names(["width", "height"]);
+        let index = ["width", "height"]
+            .iter()
+            .position(|name| *name == expected)
+            .unwrap();
+        assert_eq!(
+            (namespace, sibling, help.call.active_formal(&signature)),
+            (namespace, sibling, Some(ActiveFormal::Matched(index)))
+        );
+    }
+}
+
 /// Each edit of one document gives the answer of a database that sees only
 /// that version.
 #[test]
@@ -829,11 +932,6 @@ fn test_renames_without_an_infix_use_of_the_binding() {
             "library(magrittr)\n`%>%<|>` <- 1\n1 %>% h()",
             Ok("library(magrittr)\n`%p%` <- 1\n1 %>% h()"),
         ),
-        // Oak doesn't record the infix uses of other operators.
-        (
-            "`%o%<|>` <- function(l, r) l\n1 %o% h()\n`%o%`(1, 2)",
-            Ok("`%p%` <- function(l, r) l\n1 %o% h()\n`%p%`(1, 2)"),
-        ),
         (
             "library(magrittr)\nif (flag) `%>%<|>` <- function(l, r) l\n1 %>% h()",
             Err(installed),
@@ -842,6 +940,67 @@ fn test_renames_without_an_infix_use_of_the_binding() {
     ] {
         let expected = expected.map(str::to_string).map_err(str::to_string);
         assert_eq!((code, renamed(code)), (code, expected));
+    }
+}
+
+/// The rename changes the definition and leaves `1 %o% h()` behind, because Oak
+/// records infix uses only for `%>%`.
+#[test]
+#[ignore = "known gap: Rename misses the infix uses of operators other than `%>%`"]
+fn test_rename_refuses_an_infix_use_of_another_operator() {
+    assert_eq!(
+        renamed("`%o%<|>` <- function(l, r) l\n1 %o% h()\n`%o%`(1, 2)"),
+        Err(String::from(
+            "Can't rename: `%o%` at test.R:2:3 is used as an infix operator, which Oak can't rewrite."
+        ))
+    );
+}
+
+/// Assignments to a whole pipe, `x %>% h(3) <- 5`, written as calls of the
+/// operator by name. `{}` is the cursor.
+const NAMED_ASSIGNMENTS: [&str; 3] = [
+    "base::`<-`(x %>% h({}3), 5)",
+    "x %>% h({}3) |> base::`<-`(5)",
+    "5 |> base::`<-`(x %>% h({}3), value = _)",
+];
+
+/// Like `x %>% h(3) <- 5`, these pass `h(3)` as written to `%>%<-`.
+#[test]
+#[ignore = "known gap: an assignment operator called by name doesn't make its first operand a target"]
+fn test_named_assignments_to_a_pipe_are_not_stages() {
+    for code in NAMED_ASSIGNMENTS {
+        let code = code.replace("{}", "<|>");
+        assert_eq!(
+            (&code, placement(&code)),
+            (&code, Some(PipePlacement::None))
+        );
+    }
+}
+
+/// A local `<-` can evaluate its first argument, which then calls `%>%`.
+#[test]
+fn test_rebound_assignment_operator_evaluates_a_stage() {
+    assert_eq!(
+        placement("`<-` = function(target, value) target\n`<-`(x %>% h(<|>3), 5)"),
+        Some(PipePlacement::PrependedDot)
+    );
+}
+
+/// Oak records a use of `%>%` in the first argument of a call to `<-`
+/// by name. That makes rename refuse even for base `<-`, which calls
+/// `%>%<-` instead. A local `<-` that evaluates the argument does use `%>%`.
+#[test]
+fn test_rename_refuses_a_pipe_in_a_named_assignment() {
+    for code in NAMED_ASSIGNMENTS
+        .into_iter()
+        .chain(["`<-`(x %>% h({}3), 5)"])
+    {
+        let code = format!("`%>%<|>` <- function(l, r) l\n{}", code.replace("{}", ""));
+        let column = code.lines().last().unwrap().find("%>%").unwrap() + 1;
+        let message = format!(
+            "Can't rename: `%>%` at test.R:2:{column} is used as an infix operator, which Oak can't rewrite."
+        );
+        assert_eq!((&code, renamed(&code)), (&code, Err(message)));
     }
 }
 

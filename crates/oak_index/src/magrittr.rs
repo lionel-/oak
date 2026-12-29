@@ -6,12 +6,14 @@
 
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRValue;
+use aether_syntax::RArgumentList;
 use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
 use aether_syntax::RSyntaxKind;
 use aether_syntax::RSyntaxToken;
 use biome_rowan::AstNode;
 use biome_rowan::AstSeparatedList;
+use biome_rowan::TextSize;
 use oak_core::call::has_right_edge;
 use oak_core::call::head_name;
 use oak_core::syntax_ext::is_assignment_target;
@@ -21,7 +23,7 @@ use oak_core::syntax_ext::RBinaryExpressionExt;
 use oak_core::syntax_ext::RCallExt;
 
 /// The name that a `%>%` looks up.
-pub const PIPE: &str = "%>%";
+const PIPE: &str = "%>%";
 
 /// The operators that magrittr recognizes by spelling in the left operand of
 /// the pipe it runs, without looking them up.
@@ -66,7 +68,7 @@ fn next_link(binary: &RBinaryExpression) -> Option<RBinaryExpression> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipeStage {
     chain: RBinaryExpression,
-    insertion: Insertion,
+    written: RArgumentList,
 }
 
 /// Where the `.` that stands for the input goes in the call magrittr makes.
@@ -91,36 +93,27 @@ impl PipeStage {
     ///   in `(f)(3)` and `obj$f(3)`. Oak also excludes a head that names
     ///   `(`, as in `` `(`(f) ``.
     /// - The chain starts with `.`, as in `. %>% h(3)`. This makes a function
-    ///   instead of calling `h()`.
-    /// - The left operand is missing or incomplete at the pipe, as in
-    ///   `x <- %>% h(3)`, or Oak can't follow the chain to its first input.
+    ///   instead of calling `h()`. Oak follows only infix pipes to the start,
+    ///   so it treats `h(3)` in `` `%>%`(., f()) %>% h(3) `` as a stage
+    ///   even though that chain also makes a function.
+    /// - A left operand is missing or incomplete at its right edge, as in
+    ///   `x <- %>% h(3)` and `x <- %>% f() %>% h(3)`.
     /// - The call has no argument list.
     pub fn of_call(call: &RCall) -> Option<Self> {
         if call.pipe() != Some(Pipe::Magrittr) || !has_supported_head(call) {
             return None;
         }
         let link = RBinaryExpression::cast(call.syntax().parent()?).filter(is_link)?;
-        let input = link.left().ok()?;
-        if !has_right_edge(&input) || is_dot_symbol(&first_input(input)?) {
+        if is_dot_symbol(&first_input(link.left().ok()?)?) {
             return None;
         }
 
         let written = call.arguments().ok()?.items();
-        let has_dot = written
-            .iter()
-            .flatten()
-            .filter_map(|argument| argument.value())
-            .any(|value| is_dot_symbol(&value) || is_spliced_dot(&value));
-        let insertion = match has_dot {
-            true => Insertion::AsWritten,
-            false => Insertion::PrependDot,
-        };
-
         let mut chain = link;
         while let Some(next) = next_link(&chain) {
             chain = next;
         }
-        Some(Self { chain, insertion })
+        Some(Self { chain, written })
     }
 
     /// The operator to look up ([`looked_up_pipe()`]) with its operands. Its
@@ -129,8 +122,24 @@ impl PipeStage {
         &self.chain
     }
 
-    pub fn insertion(&self) -> Insertion {
-        self.insertion
+    /// Where magrittr puts the input. With `edited_at`, assume the edit
+    /// replaces any `.` or `!!!.` argument value touching that offset with
+    /// a non-placeholder. For example, completing `.` to `.foo` in `f(.)`
+    /// makes magrittr call `f(., .foo)`.
+    pub fn insertion(&self, edited_at: Option<TextSize>) -> Insertion {
+        let is_edited = |value: &AnyRExpression| {
+            let range = value.syntax().text_trimmed_range();
+            edited_at.is_some_and(|offset| range.contains_inclusive(offset))
+        };
+        let has_dot = self
+            .written
+            .iter()
+            .filter_map(|argument| argument.ok()?.value())
+            .any(|value| (is_dot_symbol(&value) || is_spliced_dot(&value)) && !is_edited(&value));
+        match has_dot {
+            true => Insertion::AsWritten,
+            false => Insertion::PrependDot,
+        }
     }
 }
 
@@ -144,22 +153,27 @@ fn has_supported_head(call: &RCall) -> bool {
     is_name && head_name(call).as_deref() != Some("(")
 }
 
-/// The expression at the start of the chain that ends in `input`. `None` when
-/// an operand is missing on the way.
+/// The expression at the start of the chain that ends in `input`. Returns
+/// `None` if a left operand is missing or incomplete at its right edge, or
+/// a binary expression lacks its operator.
 fn first_input(mut input: AnyRExpression) -> Option<AnyRExpression> {
-    while let AnyRExpression::RBinaryExpression(binary) = &input {
+    while has_right_edge(&input) {
+        let AnyRExpression::RBinaryExpression(binary) = &input else {
+            return Some(input);
+        };
         let operator = binary.operator().ok()?;
         if !CHAIN_OPERATORS.contains(&operator.text_trimmed()) {
-            break;
+            return Some(input);
         }
         input = binary.left().ok()?;
     }
-    Some(input)
+    None
 }
 
 /// magrittr treats `!!!.` like `.` when deciding whether to prepend an
 /// argument. This is a syntactic check, independent of whether the callee
-/// splices its arguments.
+/// splices its arguments. Oak recognizes only the operator `!`, not a call by
+/// name such as ``!!`!`(.)``, which R parses the same way.
 fn is_spliced_dot(expr: &AnyRExpression) -> bool {
     let mut operand = expr.clone();
     for _ in 0..3 {

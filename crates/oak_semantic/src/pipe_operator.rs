@@ -22,7 +22,9 @@ pub struct PipeOperator {
     /// a value and must end the lookup.
     ///
     /// An uncertain attach or any recorded attach in the left operand rules
-    /// this out, even if every path ends at magrittr.
+    /// this out, even if every path ends at magrittr. So does an installed
+    /// package in [`Self::packages`] whose `NAMESPACE` Oak can't read and
+    /// whose export names are unknown.
     pub is_magrittr: bool,
     /// The installed packages that the lookup consulted, whatever it found.
     /// Pending sources or facts in any of them can change `is_magrittr`.
@@ -46,11 +48,21 @@ pub(crate) fn pipe_operator(db: &dyn Db, file: File, pipe: &RBinaryExpression) -
     let is_magrittr = !attaches_in_input &&
         !report.uncertain_attach &&
         !report.paths.is_empty() &&
-        report.paths.iter().all(|path| ends_at_magrittr(db, path));
+        report.paths.iter().all(|path| ends_at_magrittr(db, path)) &&
+        !report
+            .packages
+            .iter()
+            .any(|package| has_unreadable_exports(db, *package));
     PipeOperator {
         is_magrittr,
         packages: report.packages,
     }
+}
+
+/// Without a readable `NAMESPACE` or known export names, lookup can skip a
+/// package that exports its own `%>%` and reach magrittr instead.
+fn has_unreadable_exports(db: &dyn Db, package: Package) -> bool {
+    package.export_names(db).is_none() && package.read_namespace(db).is_err()
 }
 
 /// Whether the declaration of magrittr's pipe is the only supplier on `path`

@@ -11,6 +11,7 @@ use oak_db::Formal;
 use crate::call_site;
 use crate::callee_help;
 use crate::enclosing_call;
+use crate::pipe_stage::resolve_stage;
 use crate::CallSite;
 use crate::CalleeHelp;
 use crate::CalleeLookup;
@@ -76,8 +77,8 @@ pub fn static_signature_help(
     let last = last_token_before(&root, offset)?;
     let call_node = enclosing_call(&last, offset)?;
     let mut call = call_site(&call_node, offset)?;
-    if let Some(stage) = call.resolve_stage(db, file, &call_node) {
-        call = stage.site;
+    if let Some(stage) = resolve_stage(db, file, &call_node, None) {
+        call.pipe = stage.pipe;
     }
 
     let CalleeHelp {

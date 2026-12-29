@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use aether_syntax::RCall;
 use biome_rowan::TextRange;
+use biome_rowan::TextSize;
 use oak_db::Db;
 use oak_db::Definition;
 use oak_db::File;
@@ -15,6 +16,7 @@ use oak_index::signature::MatchedArguments;
 use crate::documentation_target::lookup_resolution;
 use crate::name_resolution::resolve_name;
 use crate::name_resolution::NameResolution;
+use crate::pipe_stage::resolve_stage;
 use crate::ActiveFormal;
 use crate::CallSite;
 use crate::DocumentationLookup;
@@ -165,8 +167,8 @@ impl<'db> ResolvedCall<'db> {
 
     /// Whether completing a function for the argument at the cursor should
     /// insert its name alone, as `mean` in `lapply(xs, me|)`, rather than a
-    /// call ([`Declaration::prefers_bare_name()`]). `call` is the call
-    /// [`Self::site()`] was read from.
+    /// call ([`Declaration::prefers_bare_name()`]). `call` and `offset` are the
+    /// call and the cursor that [`Self::site()`] was read from.
     ///
     /// The call head must identify a single function with a declaration.
     /// In `xs |> lapply(me|)`, `me` matches as in `lapply(xs, me|)`. In
@@ -179,9 +181,13 @@ impl<'db> ResolvedCall<'db> {
     /// It doesn't use the formal recovered for signature help. If the call
     /// forwards `...`, only an exact argument name establishes the formal.
     ///
+    /// In `xs %>% lapply(.|)`, completing `.` to `.foo` removes the
+    /// placeholder, so magrittr calls `lapply(., .foo)`. Signature help
+    /// matches the call as written, `lapply(.)`.
+    ///
     /// The `%>%` is looked up only if some formal of the declaration prefers a
     /// bare name. Otherwise it can't change the answer.
-    pub fn active_argument_insertion(&self, call: &RCall) -> InsertionPreference {
+    pub fn active_argument_insertion(&self, call: &RCall, offset: TextSize) -> InsertionPreference {
         let Some(declaration) = self.declaration() else {
             return InsertionPreference::default();
         };
@@ -192,11 +198,12 @@ impl<'db> ResolvedCall<'db> {
         let Some(written) = CallArguments::new(call) else {
             return InsertionPreference::default();
         };
-        let stage = self.site.resolve_stage(self.db, self.file, call);
-        let site = stage.as_ref().map_or(&self.site, |stage| &stage.site);
+        let stage = resolve_stage(self.db, self.file, call, Some(offset));
+        let pipe = stage.as_ref().map_or(self.site.pipe, |stage| stage.pipe);
         InsertionPreference {
-            prefers_bare_name: site
-                .formal_in_every_expansion(signature, &written)
+            prefers_bare_name: self
+                .site
+                .formal_in_every_expansion(signature, &written, pipe)
                 .is_some_and(|formal| declaration.prefers_bare_name(formal)),
             pipe_pending: stage.is_some_and(|stage| stage.is_pending),
         }
