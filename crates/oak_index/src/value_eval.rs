@@ -643,18 +643,15 @@ impl CallContext<'_> {
 /// Run `read` on the call that `expr` stands for ([`evaluated_call()`]), or
 /// return `None` if it isn't one.
 ///
-/// Check the stack at each pipe stage. Even a chain with no nested
-/// parentheses adds one nested call to `read` per stage. Pipes inside
-/// arguments add to the same recursion.
+/// Check the stack at each call, because `read` can come back here for a call
+/// that supplies an argument. The recursion is as deep as the nesting in
+/// `f(f(x))` or the number of stages in `x |> f() |> f()`.
 pub(crate) fn with_evaluated_call<T>(
     expr: &AnyRExpression,
     read: impl FnOnce(&RCall) -> T,
 ) -> Option<T> {
     let call = evaluated_call(expr)?;
-    Some(match expr {
-        AnyRExpression::RCall(_) => read(&call),
-        _ => ensure_stack(|| read(&call)),
-    })
+    Some(ensure_stack(|| read(&call)))
 }
 
 const MAX_VALUE_ELEMENTS: usize = 1024;

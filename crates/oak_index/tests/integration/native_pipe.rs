@@ -702,7 +702,7 @@ fn test_replacement_of_a_placeholder_binds_nothing() {
     clippy::disallowed_methods,
     reason = "`join()` carries a panic to the test"
 )]
-fn test_deep_pipes_fit_a_small_stack() {
+fn test_deep_calls_fit_a_small_stack() {
     let nested = |stage: &str, inner: &str, levels: usize| {
         (0..levels).fold(inner.to_string(), |code, _| format!("{stage}{code})"))
     };
@@ -721,6 +721,11 @@ fn test_deep_pipes_fit_a_small_stack() {
         ),
         (format!("source({path})"), 401, vec!["a.R"]),
         (format!("evalq(1, {env})"), 302, vec![]),
+        // Deep enough to overflow in a debug build if the scan doesn't check
+        // the stack at an ordinary call. The walk has a lower limit than for
+        // pipes, because it checks the stack only at a pipe stage.
+        (nested("f(", "x", 230), 231, vec![]),
+        (nested("f(x, ", "x", 230), 461, vec![]),
     ] {
         let worker = thread::Builder::new().stack_size(2 << 20).spawn(move || {
             let index = build(&code);
