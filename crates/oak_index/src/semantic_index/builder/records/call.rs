@@ -16,6 +16,7 @@ use url::Url;
 
 use crate::effects::AssignBinding;
 use crate::effects::FrameReads;
+use crate::effects::QuoteHole;
 use crate::effects::ResolvedArgumentEffect;
 use crate::resolver::ExportFact;
 use crate::semantic_index::builder::attaches::OperationInput;
@@ -287,50 +288,82 @@ impl Actual {
     }
 }
 
-/// Return the identifier bound by a replacement write, or `None` if the
-/// index records no binding. For `x$a <- v` and `names(x)[2] <- v`, the root
-/// is `x`. The scan and walk share this rule so their bindings agree. Callers
-/// exclude `<<-` forms, which record no binding.
+/// The variable that a replacement write modifies: `x` in `x$a <- v` and
+/// `names(x)[2] <- v`. R reads it before it runs any call of the target.
+pub(in crate::semantic_index::builder) struct ReplacementRoot {
+    pub(in crate::semantic_index::builder) identifier: RIdentifier,
+    /// Whether a call captures the root, as in `names(quote(x)) <- v`.
+    /// If so, walking the target skips the root, so the assignment must
+    /// record its own read.
+    pub(in crate::semantic_index::builder) is_captured: bool,
+}
+
+/// Return the root identifier for which Oak records a replacement
+/// definition. The scan and walk share this rule so their bindings agree.
+/// Callers exclude `<<-` forms, which record no replacement definition.
 ///
-/// Consumers resolve preceding bindings through the root's use, so the
-/// walk must record that use while evaluating the target and store it, with
-/// its scope, in the definition. String roots such as `"x"[1] <- v` are
-/// errors in R. Each call on the path to the root must evaluate its first
-/// argument in the current frame, either as an ordinary argument or through
-/// eager `evalq()`. `quote(x)[1] <- v` hides the root, while `local(x)[1] <- v`
-/// evaluates it in a child scope. The `_` in `_[1] <- v`, which R rejects,
-/// isn't a use.
+/// Consumers find preceding bindings through the root's use, so the walk
+/// must store that use, with its scope, in the definition.
+///
+/// Return `None` for targets such as:
+///
+/// - `"x"[1] <- v`, an error in R, and `_[1] <- v`, which R rejects.
+/// - `local(x)[1] <- v`, where the position of `x` belongs to a child
+///   scope. A use in the current scope couldn't be found from there.
+/// - `bquote(.(x))[1] <- v`, where Oak records the use of `x` in the
+///   hole but no replacement definition.
 ///
 /// Inspect `target` after the scan records its argument effects and before
 /// the walk consumes them in `take_call_record()`.
 pub(in crate::semantic_index::builder) fn replacement_root(
     target: &AnyRExpression,
     call_records: &FxHashMap<TextRange, CallRecord>,
-) -> Option<RIdentifier> {
+) -> Option<ReplacementRoot> {
     let mut modified = target.clone();
+    let mut captured_holes = None;
     loop {
-        if evaluated_call(&modified)
-            .is_some_and(|call| !evaluates_first_argument_here(&call, call_records))
-        {
-            return None;
+        let effect =
+            evaluated_call(&modified).and_then(|call| first_argument_effect(&call, call_records));
+        match effect {
+            None |
+            Some(ResolvedArgumentEffect::EvalQ {
+                env: EvalEnv::Current,
+                timing: EvalTiming::Eager,
+            }) => {},
+            Some(ResolvedArgumentEffect::EvalQ { .. }) => return None,
+            // The scan visits only the holes of a captured argument, so
+            // a nested capture with a record must be inside a hole.
+            Some(ResolvedArgumentEffect::Quote { holes }) => captured_holes = Some(holes),
         }
         match modified_expression(&modified) {
             Some(operand) => modified = operand?,
             None => break,
         }
     }
-    match modified {
-        placeholder if is_pipe_placeholder(&placeholder) => None,
-        AnyRExpression::RIdentifier(root) => Some(root),
-        _ => None,
+    let identifier = match modified {
+        placeholder if is_pipe_placeholder(&placeholder) => return None,
+        AnyRExpression::RIdentifier(root) => root,
+        _ => return None,
+    };
+    let range = identifier.syntax().text_trimmed_range();
+    let in_hole = captured_holes.into_iter().flatten().any(|hole| {
+        let (QuoteHole::Eager(code) | QuoteHole::Possible(code)) = hole;
+        code.syntax().text_trimmed_range().contains_range(range)
+    });
+    if in_hole {
+        return None;
     }
+    Some(ReplacementRoot {
+        identifier,
+        is_captured: captured_holes.is_some(),
+    })
 }
 
-fn evaluates_first_argument_here(
+fn first_argument_effect<'a>(
     call: &RCall,
-    call_records: &FxHashMap<TextRange, CallRecord>,
-) -> bool {
-    let effect = call_records
+    call_records: &'a FxHashMap<TextRange, CallRecord>,
+) -> Option<&'a ResolvedArgumentEffect> {
+    call_records
         .get(&call.syntax().text_trimmed_range())
         .and_then(|record| match &record.arguments {
             ArgumentEffects::Ordinary => None,
@@ -340,12 +373,5 @@ fn evaluates_first_argument_here(
                 None
             },
         })
-        .and_then(|actual| actual.effect.as_ref());
-    matches!(
-        effect,
-        None | Some(ResolvedArgumentEffect::EvalQ {
-            env: EvalEnv::Current,
-            timing: EvalTiming::Eager,
-        })
-    )
+        .and_then(|actual| actual.effect.as_ref())
 }

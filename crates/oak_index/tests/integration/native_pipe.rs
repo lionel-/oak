@@ -408,10 +408,13 @@ fn test_direct_replacement_skips_the_effects_of_the_getter() {
         ("x <- 1; quote(x) <- 2", true),
         ("x <- 1; x |> quote() <- 2", true),
         ("x <- 1; source(x) <- 2", true),
-        // R reads `x` in `quote(x)`, which returns the symbol.
-        ("x <- 1; names(quote(x)) <- 2", false),
-        ("x <- 1; quote(x)[1] <- 2", false),
-        ("x <- 1; x |> quote() |> names() <- 2", false),
+        // The assignment reads and rebinds `x`, even if a getter captures it.
+        ("x <- 1; names(quote(x)) <- 2", true),
+        ("x <- 1; quote(x)[1] <- 2", true),
+        ("x <- 1; x |> quote() |> names() <- 2", true),
+        ("x <- 1; names(local(x)) <- 2", false),
+        ("x <- 1; names(bquote(.(x))) <- 2", false),
+        ("x <- 1; names(quote(x)) <<- 2", false),
     ] {
         let index = build(code);
         let replaced = index
@@ -419,6 +422,92 @@ fn test_direct_replacement_skips_the_effects_of_the_getter() {
             .iter()
             .any(|(_, definition)| matches!(definition.kind(), DefinitionKind::Replacement { .. }));
         assert_eq!((code, replaced), (code, linked));
+    }
+}
+
+/// R reads `x` before the target's other effects. In each example Oak
+/// records one use that reaches the initial binding. The replacement
+/// definition links to that use except when the walk records it in a
+/// `bquote()` hole or in the child scope of `local()`.
+#[test]
+fn test_captured_root_is_read_once_before_the_target() {
+    for (target, linked) in [
+        ("names(quote({x}))", true),
+        ("quote({x})[1]", true),
+        ("{x} |> quote() |> names()", true),
+        ("names(quote({x}), (x <- 2))", true),
+        ("{x} |> quote() |> names((x <- 2))", true),
+        ("quote({x})[(x <- 2)]", true),
+        ("quote({x})[[(x <- 2)]]", true),
+        ("names(quote(quote({x})))", true),
+        ("{x} |> quote() |> quote() |> names()", true),
+        ("names(quote(local({x})))", true),
+        ("names(evalq(quote({x})))", true),
+        // The hole has a capture of its own.
+        ("names(bquote(.(quote({x}))))", true),
+        // The walk of the hole records the use.
+        ("names(bquote(.({x})))", false),
+        (".({x}) |> bquote() |> names()", false),
+        // The use is in the scope of `local()`.
+        ("names(local({x}))", false),
+        ("{x} |> local() |> names()", false),
+    ] {
+        let code = format!("x <- 1; {target} <- 3");
+        let start = TextSize::from(code.find('{').unwrap() as u32);
+        let index = build(&code.replace(['{', '}'], ""));
+        let sites: Vec<_> = index
+            .scope_ids()
+            .flat_map(|scope| {
+                index
+                    .uses(scope)
+                    .iter()
+                    .map(move |(id, site)| (scope, id, site))
+            })
+            .filter(|(_, _, site)| site.range().start() == start)
+            .collect();
+        assert_eq!((&code, sites.len()), (&code, 1));
+
+        for &(scope, id, _) in &sites {
+            assert_eq!(index.occurrence_at(start).unwrap().scope(), scope);
+            let values: Vec<_> = index
+                .reaching_bindings(scope, id)
+                .flat_map(|(scope, bindings)| {
+                    let definitions = index.definitions(scope);
+                    bindings
+                        .definitions()
+                        .iter()
+                        .map(|&id| definitions[id].range().start())
+                })
+                .collect();
+            assert_eq!((&code, values), (&code, vec![TextSize::from(0)]));
+        }
+        let roots: Vec<_> = index
+            .scope_ids()
+            .flat_map(|scope| index.definitions(scope).iter())
+            .filter_map(|(_, definition)| match definition.kind() {
+                DefinitionKind::Replacement { root_use, .. } => {
+                    Some((definition.range().start(), root_use.scope, root_use.use_id))
+                },
+                _ => None,
+            })
+            .collect();
+        let expected: Vec<_> = sites
+            .iter()
+            .filter(|_| linked)
+            .map(|&(scope, id, _)| (start, scope, id))
+            .collect();
+        assert_eq!((&code, roots), (&code, expected));
+    }
+
+    // A captured `x` isn't a use unless it's the root being modified.
+    for code in [
+        "x <- 1; quote(x)",
+        "x <- 1; x |> quote()",
+        "x <- 1; y[quote(x)] <- 2",
+    ] {
+        let index = build(code);
+        let names: Vec<_> = index.uses(ScopeId::from(0)).iter().collect();
+        assert!(names.iter().all(|(_, site)| &code[site.range()] != "x"));
     }
 }
 

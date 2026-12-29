@@ -427,7 +427,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let Some((name, range)) = assignment_name(&target) else {
             // The root of a `<<-` replacement such as `x$a <<- v` stays a plain
             // use. R reads and rebinds `x` in an enclosing frame, and the
-            // index records no definition there.
+            // index records no definition there. A captured root, as in
+            // `names(quote(x)) <<- v`, gets no use: lookup would start in the
+            // current frame and could link it to a local `x` that R skips.
             if super_assign {
                 self.walk_expression(&target);
             } else {
@@ -462,12 +464,23 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         let first_target_use = self.walk.uses[scope].len();
         // Walking the target consumes its argument effects.
         let root = replacement_root(target, &self.records.call_records);
+
+        // In `names(quote(x)) <- v`, R reads `x` into a temporary and calls
+        // `quote()` with the temporary's name. Record that read before walking
+        // the target, because its other arguments can write `x`.
+        if let Some(root) = root.as_ref().filter(|root| root.is_captured) {
+            self.add_use(
+                &root.identifier.name_text(),
+                root.identifier.syntax().text_trimmed_range(),
+                UseKind::Value,
+            );
+        }
         self.walk_expression(target);
 
         let Some(root) = root else {
             return;
         };
-        let range = root.syntax().text_trimmed_range();
+        let range = root.identifier.syntax().text_trimmed_range();
         let root_use = self.walk.uses[scope]
             .iter()
             .skip(first_target_use)
@@ -487,7 +500,12 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 use_id: root_use,
             },
         };
-        self.add_definition(&root.name_text(), SymbolFlags::IS_BOUND, kind, range);
+        self.add_definition(
+            &root.identifier.name_text(),
+            SymbolFlags::IS_BOUND,
+            kind,
+            range,
+        );
     }
 
     fn walk_namespace_access(&mut self, expr: &RNamespaceExpression) {

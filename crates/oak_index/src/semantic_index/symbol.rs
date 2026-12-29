@@ -227,15 +227,15 @@ pub enum DefinitionKind {
     /// A replacement write such as `x$a <- v`, `x[i] <- v` or `names(x)[2] <- v`.
     /// R rebinds the root name using its previous value. For example,
     /// `x$a <- v` becomes `` x <- `$<-`(x, "a", v) ``. `node` covers the whole
-    /// assignment. A `<<-` form records no definition: its root stays a plain
-    /// use.
+    /// assignment. A `<<-` form records no replacement definition. Its
+    /// root stays a plain use unless captured, as in `names(quote(x)) <<- v`,
+    /// where Oak records no use.
     ///
-    /// The definition's range is the root identifier. `root_use` is the root's
-    /// use, recorded while the walk evaluates the target, before the write.
-    /// Its reaching definitions are the bindings the write modifies, so
-    /// consumers follow it to find them. The use carries its own scope,
-    /// which differs from the definition's scope when the write is routed to
-    /// an owner scope, as in `on.exit(x$a <- v)`.
+    /// The definition's range is the root identifier. `root_use` is the
+    /// read before the write. Consumers follow it to find the bindings
+    /// that supply the previous value. The use carries its own scope,
+    /// which differs from the definition's scope when the write is routed
+    /// to an owner scope, as in `on.exit(x$a <- v)`.
     Replacement {
         node: AstPtr<RBinaryExpression>,
         root_use: ScopedUseId,

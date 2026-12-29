@@ -702,9 +702,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// Only asked for calls without handlers. A handler describes all the
     /// effects of its call, including what happens to its arguments.
     ///
-    /// `uses` joins the lookups of the callee's candidates. The index
-    /// records the function lookups among them, so every published lookup
-    /// is probed here.
+    /// `uses` joins the lookups of the callee's candidates. Probe even
+    /// lookups the index doesn't record, including those of a getter
+    /// skipped by a replacement assignment.
     fn passes_writer(&mut self, call: &RCall, uses: &JoinedUses) -> bool {
         writer_argument(call, uses.probed(), |head| {
             let resolution = self.resolve_head(&head, None);

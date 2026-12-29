@@ -383,10 +383,18 @@ fn test_replacement_shadows_a_source_callee() {
     assert_eq!(semantic_call_kinds(&index), Vec::<&SemanticCallKind>::new());
 }
 
+/// The assignment reads `x`, not `quote()`. Oak records the replacement
+/// definition even when no binding reaches that read.
 #[test]
-fn test_quoted_root_is_not_a_definition() {
-    let index = index_with_base("quote(x)[1] <- 1\n");
-    assert_eq!(index.definitions(ScopeId::from(0)).len(), 0);
+fn test_quoted_root_is_a_definition() {
+    let source = "quote(x)[1] <- 1\n";
+    let index = index_with_base(source);
+    let definitions: Vec<_> = index
+        .definitions(ScopeId::from(0))
+        .iter()
+        .map(|(_, def)| (kind_name(def.kind()), def.range()))
+        .collect();
+    assert_eq!(definitions, vec![("Replacement", range_of(source, "x", 0))]);
 }
 
 #[test]

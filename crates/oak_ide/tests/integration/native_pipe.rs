@@ -57,14 +57,173 @@ fn test_replacement_through_a_captured_argument_links_its_root() {
             assert_linked(&format!("{setter}{{x}} <- 1; {target} <- 2; {{x}}"));
         }
     }
-    // The nested getter does run: `quote()` captures its `x`, which is not a
-    // use, and `source()` reads it.
-    for nested in ["names(quote(x))", "quote(x)[1]", "x |> quote() |> names()"] {
+    // R reads `x` before it calls the nested getter, so even `quote()`, which
+    // captures its argument, needs `x` to exist.
+    for nested in [
+        "names(quote({x}))",
+        "quote({x})[1]",
+        "{x} |> quote() |> names()",
+        "take(quote({x}))",
+        "{x} |> quote() |> take()",
+        "names(source({x}))",
+        "{x} |> source() |> names()",
+        "take(identity({x}))",
+        "{x} |> identity() |> take()",
+        // Oak records the use of `x` in the child scope of `local()`.
+        "local({x})[1]",
+        "{x} |> local() |> names()",
+        // Oak records the use of `x` when it visits the hole.
+        "names(bquote(.({x})))",
+        ".({x}) |> bquote() |> names()",
+    ] {
         assert_linked(&format!("{{x}} <- 1; {nested} <- 2; {{x}}"));
+        assert_linked(&format!("f <- function({{x}}) {{x}} + ({nested} <- 2)"));
     }
-    for nested in ["names(source({x}))", "{x} |> source() |> names()"] {
-        assert_linked(&format!("{{x}} <- 1; {nested} <- 2; {{x}}"));
+    assert_linked("{x} <- 1; names(quote({x})) <- {x}; {x}");
+    // Inside the capture, Oak records only the root as a use.
+    assert_linked("{x} <- 1; names(quote(y, x)) <- 2; quote(x); x |> quote(); {x}");
+    assert_linked("{x} <- 1; names(quote(c({x}, x))) <- 2; {x}");
+}
+
+/// Oak records the replacement after the target's other writes, so the
+/// final `x` links to the original binding through the replacement, not
+/// to the assignment in another argument.
+#[test]
+fn test_read_after_a_captured_root_follows_the_replacement() {
+    for [linked, inner] in [
+        [
+            "{x} <- 1; take(quote({x}), (x <- 2)) <- 3; {x}",
+            "x <- 1; take(quote(x), ({x} <- 2)) <- 3; x",
+        ],
+        [
+            "{x} <- 1; {x} |> quote() |> take((x <- 2)) <- 3; {x}",
+            "x <- 1; x |> quote() |> take(({x} <- 2)) <- 3; x",
+        ],
+        [
+            "x <- 0; f <- function({x}) (take(quote({x}), (x <- 2)) <- 3) + {x}; x",
+            "x <- 0; f <- function(x) (take(quote(x), ({x} <- 2)) <- 3) + x; x",
+        ],
+        [
+            "x <- 0; f <- function({x}) ({x} |> quote() |> take((x <- 2)) <- 3) + {x}; x",
+            "x <- 0; f <- function(x) (x |> quote() |> take(({x} <- 2)) <- 3) + x; x",
+        ],
+        [
+            "{x} <- 1; quote({x})[(x <- 2)] <- 3; {x}",
+            "x <- 1; quote(x)[({x} <- 2)] <- 3; x",
+        ],
+        // The same links when the getter evaluates its argument.
+        [
+            "{x} <- 1; take(identity({x}), (x <- 2)) <- 3; {x}",
+            "x <- 1; take(identity(x), ({x} <- 2)) <- 3; x",
+        ],
+    ] {
+        assert_linked(linked);
+        assert_linked(inner);
     }
+}
+
+/// `<<-` skips the local `p`, so renaming it must leave the target alone.
+#[test]
+fn test_captured_super_root_is_not_the_local_variable() {
+    for target in ["take(quote(p))", "p |> quote() |> take()"] {
+        assert_linked(&format!(
+            "p <- 1; f <- function({{p}}) ({target} <<- 3) + {{p}}"
+        ));
+    }
+}
+
+#[test]
+#[ignore = "D6 owns the enclosing-scope lookup for `<<-` replacement forms"]
+fn test_captured_super_root_links_the_outer_variable() {
+    for target in ["take(quote({p}))", "{p} |> quote() |> take()"] {
+        assert_linked(&format!(
+            "{{p}} <- 1; f <- function() {target} <<- 3; {{p}}"
+        ));
+        assert_linked(&format!(
+            "{{p}} <- 1; f <- function(p) ({target} <<- 3) + p; {{p}}"
+        ));
+    }
+}
+
+/// R reads `x` in the current frame before calling `local()`. Oak puts
+/// its position in the child scope, where `quote()` captures it.
+#[test]
+#[ignore = "a root captured in a child scope has no use"]
+fn test_root_captured_in_a_child_scope_links_its_variable() {
+    for target in [
+        "take(local(quote({x})))",
+        "{x} |> quote() |> local() |> take()",
+    ] {
+        assert_linked(&format!("{{x}} <- 1; {target} <- 2; {{x}}"));
+    }
+}
+
+/// A replacement needs an existing binding. An unbound `p` has no binding
+/// to rename, and the string literal `'p'` isn't a reference to `p`.
+#[test]
+fn test_captured_root_without_a_binding() {
+    let missing = "Can't rename: symbol has no binding in the workspace.";
+    let no_name = "Can't rename identifier at cursor.";
+    for (code, message) in [
+        ("print({p})", missing),
+        ("take(quote({p})) <- 1", missing),
+        ("{p} |> quote() |> take() <- 1", missing),
+        ("take(quote({'p'})) <- 1", no_name),
+        ("{'p'} |> quote() |> take() <- 1", no_name),
+    ] {
+        let (source, names) = marked(code);
+        let mut db = OakDatabase::new();
+        let file = upsert(&mut db, "test.R", &source);
+        let error = rename(&db, file, names[0], "zq").unwrap_err();
+        assert_eq!((code, error.to_string().as_str()), (code, message));
+    }
+    // The string is not a reference to the variable.
+    for target in ["take(quote('p'))", "'p' |> quote() |> take()"] {
+        assert_linked(&format!("{{p}} <- 1; {target} <- 2; {{p}}"));
+    }
+}
+
+/// `lapply(x, "f") <- 1` calls only `lapply<-`, which can use the string for
+/// anything. A call to `lapply()` itself looks up `f`.
+#[test]
+fn test_only_a_getter_that_runs_looks_up_its_function_argument() {
+    let functions = "`lapply<-` <- function(x, FUN, value) FUN; x <- list(1); ";
+    for target in ["lapply(x, FUN = 'f')", "'f' |> lapply(x, FUN = _)"] {
+        assert_linked(&format!(
+            "{functions}{{f}} <- function(v) v; {target} <- 1; {{f}}(1)"
+        ));
+    }
+    for code in [
+        "lapply(x, FUN = {'f'})",
+        "{'f'} |> lapply(x, FUN = _)",
+        "names(lapply(x, FUN = {'f'})) <- 1",
+        "{'f'} |> lapply(x, FUN = _) |> names() <- 1",
+        // The setter receives the value of `f`.
+        "lapply(x, FUN = {f}) <- 1",
+        "{f} |> lapply(x, FUN = _) <- 1",
+    ] {
+        assert_linked(&format!("{functions}{{f}} <- function(v) v; {code}"));
+    }
+}
+
+/// In `names(h(x)) <- v`, R calls `h()`, then `` `names<-`() `` and
+/// finally `` `h<-`() ``. Renaming `h` alone leaves the call without its
+/// setter, so rename must refuse.
+#[test]
+#[ignore = "rename doesn't link a nested getter to its replacement function"]
+fn test_rename_refuses_a_getter_with_a_replacement_function() {
+    let mut refused = Vec::new();
+    for target in ["x |> {h}() |> names()", "names({h}(x))"] {
+        let (source, names) = marked(&format!(
+            "`h<-` <- function(x, value) x; {{h}} <- function(x) x; x <- 1; {target} <- 'test'"
+        ));
+        let mut db = OakDatabase::new();
+        let file = upsert(&mut db, "test.R", &source);
+        for name in names {
+            refused.push(rename(&db, file, name, "zq").is_err());
+        }
+    }
+    assert_eq!(refused, [true; 4]);
 }
 
 /// The index visits `h`, `a`, the second function and then the input. The editor
@@ -208,6 +367,26 @@ fn setup(code: &str, context: Context) -> (OakDatabase, File, usize) {
 }
 
 const CONTEXTS: [Context; 3] = [Context::File, Context::Function, Context::Sourced];
+
+/// R reads the root before the target attaches a package.
+#[test]
+fn test_captured_root_sees_the_packages_attached_before_the_target() {
+    for (code, found) in [
+        ("library(pkg); names(quote({exported})) <- 1", true),
+        ("library(pkg); {exported} |> quote() |> names() <- 1", true),
+        ("quote({exported})[library(pkg)] <- 1", false),
+        ("names(quote({exported}), library(pkg)) <- 1", false),
+        ("{exported} |> quote() |> names(library(pkg)) <- 1", false),
+    ] {
+        let (source, names) = marked(code);
+        for context in [Context::File, Context::Sourced] {
+            let (db, file, before) = setup(&source, context);
+            let at = names[0] + offset(before as u32);
+            let targets = goto_definition(&db, file, at);
+            assert_eq!((code, context, !targets.is_empty()), (code, context, found));
+        }
+    }
+}
 
 /// R evaluates `library(pkg) |> f(use, later = _)` as
 /// `f(use, later = library(pkg))`, so the use comes before the attach although

@@ -34,6 +34,7 @@ use crate::effects::ScopeContext;
 use crate::effects::StaticValue;
 use crate::name_set::NameSet;
 use crate::resolver::ImportsResolver;
+use crate::semantic_index::builder::attaches::PossibleAttaches;
 use crate::semantic_index::builder::effects_resolve::AssignOutcome;
 use crate::semantic_index::builder::effects_resolve::EffectSelection;
 use crate::semantic_index::builder::head::assignment_name;
@@ -122,9 +123,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 }
                 assigned
             },
-            // Target calls such as `quote()` can hide the root from lookup.
-            // Scan them first so `replacement_root()` has their argument effects.
+            // `replacement_root()` needs the target's argument effects to
+            // tell whether walking the target will visit the root.
             None => {
+                let attached = self.attaches_at_use();
                 self.visiting(Visit::operand, |this| {
                     if this
                         .scan_evaluated_call(&target, ResultUse::Replaced)
@@ -133,7 +135,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                         this.scan_expression(&target);
                     }
                 });
-                self.scan_replacement(bin, &target);
+                self.scan_replacement(bin, &target, attached);
                 FlowValue::unknown()
             },
         }
@@ -249,7 +251,16 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// A `<<-` replacement records no definition, and neither does a target
     /// for which [`replacement_root()`] returns `None`. For these, invalidate
     /// any root the scan can still name.
-    fn scan_replacement(&mut self, bin: &RBinaryExpression, target: &AnyRExpression) {
+    ///
+    /// `attached` holds the possible attach sites before the target. A
+    /// captured root needs those candidates because the target's argument
+    /// scan skips it and later arguments can attach packages.
+    fn scan_replacement(
+        &mut self,
+        bin: &RBinaryExpression,
+        target: &AnyRExpression,
+        attached: Option<PossibleAttaches>,
+    ) {
         let root = if is_super_assignment(bin) {
             None
         } else {
@@ -259,8 +270,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             self.invalidate_target(Some(target));
             return;
         };
-        let range = root.syntax().text_trimmed_range();
-        self.record_binding(root.name_text(), range, |_| FlowValue::unknown());
+        let range = root.identifier.syntax().text_trimmed_range();
+        if let Some(attached) = attached.filter(|_| root.is_captured) {
+            self.records
+                .attach_candidates
+                .insert(range.start(), attached);
+        }
+        self.record_binding(root.identifier.name_text(), range, |_| FlowValue::unknown());
     }
 
     /// End the value of the binding an assignment target modifies. A target

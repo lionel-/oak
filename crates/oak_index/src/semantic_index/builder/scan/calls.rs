@@ -199,9 +199,11 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// `scan_observed_imports()` reads them and a loop can scan the call
     /// again.
     ///
-    /// In `source(p) <- v`, R calls `` `source<-`() ``. The call then only keeps
-    /// what doesn't depend on the declaration of `source()`: its arguments are
-    /// ordinary and may pass a function that writes unknown names.
+    /// In `source(p) <- v`, R calls `` `source<-`() ``, not `source()`.
+    /// Oak treats the arguments as ordinary and still checks for possible
+    /// writes to unknown names. It doesn't record the getter's argument
+    /// lookups. For example, `lapply(x, "f") <- v` doesn't call `lapply()`,
+    /// so its declaration doesn't establish a lookup of `f`.
     fn match_with_observations(
         &mut self,
         call: &RCall,
@@ -221,7 +223,6 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
         }
 
         let (uses, frame_reads) = self.join_argument_uses(call, resolution, observed.as_ref());
-        *lookup_sites = self.record_argument_lookups(call, resolution, &uses, frame_reads);
         let effects = if matches!(target, ResultUse::Replaced) {
             CallEffects {
                 continuation: resolution.continuation,
@@ -229,6 +230,7 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
                 ..CallEffects::default()
             }
         } else {
+            *lookup_sites = self.record_argument_lookups(call, resolution, &uses, frame_reads);
             self.resolve_effects(call, head, resolution, &uses, observed.as_ref())
         };
 

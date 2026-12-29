@@ -5,12 +5,10 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use biome_rowan::TextRange;
-use biome_rowan::TextSize;
 use rustc_hash::FxHashSet;
 
 use super::scan::FlowState;
 use crate::name_set::NameSet;
-use crate::semantic_index::AttachCandidates;
 use crate::semantic_index::AttachOccurrence;
 use crate::semantic_index::AttachSite;
 use crate::semantic_index::UseKind;
@@ -333,12 +331,6 @@ impl FlowAttaches {
                     single_insertion,
                 )
             })
-    }
-
-    pub(super) fn record_candidates(&self, offset: TextSize, uses: &mut AttachCandidates) {
-        if let Some(possible) = self.possible() {
-            uses.insert(offset, possible);
-        }
     }
 
     pub(super) fn include(&mut self, site: AttachSite) {

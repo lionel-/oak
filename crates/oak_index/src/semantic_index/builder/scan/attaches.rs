@@ -10,6 +10,7 @@ use rustc_hash::FxHashSet;
 use super::flow::ScanPredecessor;
 use crate::effects::EffectSite;
 use crate::resolver::ImportsResolver;
+use crate::semantic_index::builder::attaches::PossibleAttaches;
 use crate::semantic_index::builder::control::LoopVisitor;
 use crate::semantic_index::builder::control::Scan;
 use crate::semantic_index::builder::SemanticIndexBuilder;
@@ -20,12 +21,21 @@ use crate::semantic_index::SemanticDiagnostic;
 
 impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     pub(super) fn record_attach_candidates(&mut self, node: &RSyntaxNode) {
-        if !self.scan.cursor.dead && self.in_eager_attach_flow() {
-            self.scan.attached_so_far.record_candidates(
-                node.text_trimmed_range().start(),
-                &mut self.records.attach_candidates,
-            );
+        if let Some(attached) = self.attaches_at_use() {
+            self.records
+                .attach_candidates
+                .insert(node.text_trimmed_range().start(), attached);
         }
+    }
+
+    /// The possible attach sites reaching a live use in eager file flow.
+    /// `None` outside that flow or when there are no candidates. The scan
+    /// tracks the chosen package order separately.
+    pub(super) fn attaches_at_use(&self) -> Option<PossibleAttaches> {
+        if self.scan.cursor.dead || !self.in_eager_attach_flow() {
+            return None;
+        }
+        self.scan.attached_so_far.possible()
     }
 
     /// Rejoin the two `if` arms' attaches. An attach in only one of the arms
