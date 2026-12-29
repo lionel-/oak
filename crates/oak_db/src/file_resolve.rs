@@ -335,8 +335,8 @@ impl<'db> File {
     /// definition, like a package export whose sources aren't available.
     ///
     /// Definitions come in lookup order, inner scopes and earlier layers
-    /// first. Within one scope they come as the use-def map holds them, in
-    /// source order, without singling out the one R would pick at runtime.
+    /// first. Within a scope the use-def map keeps them in the order of the
+    /// index walk, without singling out the one R would pick at runtime.
     /// [`File::visible_names_at()`] instead puts a scope's latest binding
     /// first.
     ///

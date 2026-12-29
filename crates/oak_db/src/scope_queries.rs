@@ -33,7 +33,9 @@ impl<'db> Scope<'db> {
         Arc::clone(index.use_def_map(self.scope_id(db)))
     }
 
-    /// The uses of this scope, with their symbols and ranges, in source order.
+    /// The uses of this scope, with their symbols and ranges, in the order of the
+    /// index walk. This can differ from source order: in `a |> f(b, x = _)`, the
+    /// walk visits `f`, `b` and then `a`. Sort by range for source order.
     #[salsa::tracked(returns(deref))]
     pub fn use_sites(self, db: &'db dyn Db) -> Arc<IndexVec<UseId, Use>> {
         let index = self.file(db).semantic_index(db);

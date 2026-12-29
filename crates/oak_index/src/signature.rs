@@ -701,7 +701,7 @@ pub struct MatchedArguments<'s> {
 
 /// An argument that R supplies to a call, with its name as the match reads it.
 #[derive(Debug, Clone)]
-pub struct ArgumentEntry {
+pub(crate) struct ArgumentEntry {
     view: ArgumentView,
     /// The expression of `view`, stored so that a match can lend it.
     value: Option<AnyRExpression>,
@@ -735,14 +735,14 @@ impl ArgumentEntry {
 
     /// The expression R supplies, or `None` for an empty argument and one that
     /// didn't parse. In `x |> f(data = _)`, this is `x`.
-    pub fn value(&self) -> Option<&AnyRExpression> {
+    pub(crate) fn value(&self) -> Option<&AnyRExpression> {
         self.value.as_ref()
     }
 
     /// The argument in the parentheses of the call, with its name: `data = _`
     /// in `x |> f(data = _)`. `None` for a pipe input that no `_` stands for,
     /// and for an argument that didn't parse.
-    pub fn written(&self) -> Option<&RArgument> {
+    pub(crate) fn written(&self) -> Option<&RArgument> {
         self.view.written()
     }
 
@@ -1032,7 +1032,7 @@ impl<'s> MatchedArguments<'s> {
 
     /// The argument matched to `formal`, even if empty. `None` for `...`,
     /// an unlisted formal or a formal that no argument matched.
-    pub fn entry(&self, formal: &str) -> Option<&ArgumentEntry> {
+    fn entry(&self, formal: &str) -> Option<&ArgumentEntry> {
         self.entry_at(self.signature.position(formal)?)
     }
 
@@ -1104,6 +1104,11 @@ impl<'s> MatchedArguments<'s> {
     /// The formals of a complete signature that receive no argument, or an
     /// empty one (`f(x = )`), and have no default. Empty for an incomplete
     /// signature.
+    ///
+    /// This answers from the arguments that Oak placed. A pipe input that it left
+    /// out ([`Self::has_unplaced_input()`]) or the contents of a forwarded `...`
+    /// ([`Self::forwards_dots()`]) may supply a formal listed here. Check both
+    /// before treating one as proof that R finds the argument missing.
     pub fn missing(&self) -> impl Iterator<Item = &Formal> + '_ {
         self.signature
             .formals
@@ -1126,6 +1131,10 @@ impl<'s> MatchedArguments<'s> {
     /// and `...` is supplied when some argument goes to it. Unlike
     /// [`Self::missing()`], this answers for every formal, whether or not it
     /// has a default.
+    ///
+    /// Like [`Self::missing()`], this answers from the arguments that Oak placed.
+    /// `false` doesn't prove that the formal is missing if
+    /// [`Self::has_unplaced_input()`] or [`Self::forwards_dots()`].
     ///
     /// A wrapper that passes along its own missing argument (`g <- function(e)
     /// f(e)` called as `g()`) supplies the formal here, though R reads it as

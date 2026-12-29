@@ -162,17 +162,21 @@ impl CallSite {
     /// even though R ignores the name in `x = ...`. So in
     /// `f(x = ..., x = 1)`, it takes the last argument for a repeated name.
     ///
-    /// Returns `None` if the pipe input is [`PipePlacement::Unplaced`] or an
-    /// argument is missing from the tree. In either case Oak declines to
-    /// infer a formal even for an exact argument name.
+    /// Returns `None` if `arguments` leave out the input of a pipe
+    /// ([`CallArguments::has_unplaced_input()`]), as for every stage of `%>%`,
+    /// or if an argument is missing from the tree. In either case Oak declines
+    /// to infer a formal even for an exact argument name.
     pub(crate) fn formal_in_every_expansion(
         &self,
         signature: &Signature,
         arguments: &CallArguments,
     ) -> Option<usize> {
+        if arguments.has_unplaced_input() {
+            return None;
+        }
         let mut supplied = arguments.supplied();
         let active = self.supply_active(&mut supplied);
-        if self.pipe == PipePlacement::Unplaced || supplied.contains(&SuppliedArgument::Malformed) {
+        if supplied.contains(&SuppliedArgument::Malformed) {
             return None;
         }
         match match_every_expansion(signature, &supplied).arguments()[active] {
@@ -414,6 +418,29 @@ mod tests {
                 let found = site.formal_in_every_expansion(&signature, &arguments);
                 assert_eq!((code, found), (code, formal));
             }
+        }
+    }
+
+    /// When Oak can't place the pipe input, `formal_in_every_expansion()`
+    /// returns `None` even for an exact argument name.
+    #[test]
+    fn test_no_formal_without_the_pipe_input() {
+        let signature = Signature::from_names(["a", "b", "c"]);
+        for code in [
+            "x %>% f(|1)",
+            "x %>% f(|)",
+            "x %>% f(|b = 1)",
+            "x |> f(|1, _)",
+            "x |> f(|b = 1, _)",
+        ] {
+            let offset = TextSize::try_from(code.rfind('|').unwrap()).unwrap();
+            let source = [&code[..offset.into()], &code[usize::from(offset) + 1..]].concat();
+            let root = aether_parser::parse(&source, RParserOptions::default()).syntax();
+            let call = root.descendants().find_map(RCall::cast).unwrap();
+            let site = call_site(&call, offset).unwrap();
+            let arguments = CallArguments::new(&call).unwrap();
+            let found = site.formal_in_every_expansion(&signature, &arguments);
+            assert_eq!((code, found), (code, None));
         }
     }
 

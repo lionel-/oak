@@ -451,8 +451,8 @@ fn selected(selection: &SourceSelection) -> Vec<Occurrence> {
 
 impl InheritedLayers {
     /// A lifted caller contributes one band, not one alternative per call.
-    /// Like `PinnedCalls::attaches`, take the union in source order. A
-    /// whole-file contribution includes even calls in lazy bodies.
+    /// Like [`PinnedCalls::attaches()`], take the union in slot order.
+    /// A whole-file contribution includes even calls in lazy bodies.
     fn lifted_calls<'db>(&self, db: &'db dyn Db) -> CallerCalls<'db> {
         if self.caller_view == CallerView::Whole {
             let whole = self.file.caller_attach_view(db, self.caller_view);

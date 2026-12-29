@@ -934,7 +934,10 @@ impl SemanticIndex {
         }
     }
 
-    /// Iterate over every scope in the file (source order, file scope first).
+    /// Iterate over every scope in the file, in the order of the index walk. The
+    /// file scope comes first and each scope before its descendants. Siblings
+    /// can differ from source order: in `(\(x) x) |> f(\(y) y, g = _)`, the
+    /// scope of `\(y) y` comes first.
     pub fn scope_ids(&self) -> impl Iterator<Item = ScopeId> + '_ {
         self.scopes.iter().map(|(id, _)| id)
     }
@@ -959,8 +962,8 @@ impl SemanticIndex {
 
     /// Resolve a name starting from `scope`, walking up the scope chain.
     /// Returns the scope that owns the binding, the `DefinitionId` of the
-    /// first matching [`Definition`] in that scope (source-order first),
-    /// and a borrow of the definition itself.
+    /// first matching [`Definition`] in that scope (in the order of the index
+    /// walk), and a borrow of the definition itself.
     pub fn resolve(
         &self,
         name: &str,

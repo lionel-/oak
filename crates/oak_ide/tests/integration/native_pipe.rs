@@ -67,6 +67,16 @@ fn test_replacement_through_a_captured_argument_links_its_root() {
     }
 }
 
+/// The index visits `h`, `a`, the second function and then the input. The editor
+/// still finds each name at its position and lists sites in source order.
+#[test]
+fn test_sites_are_in_source_order_when_the_input_runs_last() {
+    assert_linked("{a} <- 1; (\\(x) {a} + x) |> h({a}, \\(x) {a}, later = _); {a}");
+    assert_linked("(\\({x}) a + {x}) |> h(a, \\(x) x, later = _)");
+    assert_linked("(\\(x) x) |> h(a, \\({x}) a + {x}, later = _)");
+    assert_linked("({a} <- 1) |> h(b, later = _); {a}");
+}
+
 /// The `_` of a pipe stands for its input. A variable can have the same name
 /// when it is written with backticks.
 #[test]

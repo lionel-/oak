@@ -31,7 +31,7 @@ use crate::VisibleBinding;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Observation {
     /// Preserve order and duplicates: `File::resolve_at()` returns definitions
-    /// in lookup order, then source order within a scope.
+    /// in lookup order, then in the order of the index walk within a scope.
     Definitions(Vec<Resolved>),
     VisibleNames {
         entries: Vec<ObservedName>,

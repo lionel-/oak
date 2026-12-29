@@ -3,6 +3,8 @@
 
 use std::thread;
 
+use biome_rowan::TextRange;
+use biome_rowan::TextSize;
 use oak_index::semantic_index::AttachRegion;
 use oak_index::semantic_index::DefinitionKind;
 use oak_index::semantic_index::ScopeId;
@@ -417,6 +419,45 @@ fn test_direct_replacement_skips_the_effects_of_the_getter() {
             .iter()
             .any(|(_, definition)| matches!(definition.kind(), DefinitionKind::Replacement { .. }));
         assert_eq!((code, replaced), (code, linked));
+    }
+}
+
+/// The walk visits the arguments in supplied order, so the input of a
+/// substituted `_` comes after the arguments before it, which are later in the
+/// source. Lookups by position don't depend on that.
+#[test]
+fn test_positions_find_names_out_of_source_order() {
+    let code = "a <- 1; (\\(x) a) |> h(a, \\(y) a, later = _)";
+    let index = build(code);
+    let file = ScopeId::from(0);
+
+    let text = |range: TextRange| &code[range];
+    let uses: Vec<_> = index
+        .uses(file)
+        .iter()
+        .map(|(_, site)| text(site.range()))
+        .collect();
+    assert_eq!(uses, ["h", "a"]);
+    let scopes: Vec<_> = index
+        .scope_ids()
+        .skip(1)
+        .map(|id| text(index.scope(id).range()))
+        .collect();
+    assert_eq!(scopes, ["\\(y) a", "\\(x) a"]);
+
+    let offsets: Vec<_> = code
+        .match_indices('a')
+        .map(|(start, _)| TextSize::from(start as u32))
+        .collect();
+    // The first and last matches are the assignment and the `a` in `later`.
+    let [_, in_x, argument, in_y, _] = offsets[..] else {
+        panic!("Unexpected {offsets:?}");
+    };
+    for (offset, scope) in [(in_x, 2), (argument, 0), (in_y, 1)] {
+        let occurrence = index.occurrence_at(offset).unwrap();
+        assert_eq!(occurrence.range().start(), offset);
+        assert_eq!(occurrence.scope(), ScopeId::from(scope));
+        assert_eq!(index.scope_at(offset).0, ScopeId::from(scope));
     }
 }
 

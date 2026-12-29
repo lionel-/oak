@@ -70,7 +70,9 @@ pub enum ArgumentView {
 }
 
 /// The call that Oak analyzes for `expr`: `expr` itself, or the right side of a
-/// native pipe if Oak places its input ([`piped_call()`]).
+/// native pipe if Oak places its input ([`piped_call()`]). `None` for any other
+/// expression, including `x |> f(y)[1]`, which R rejects, and a call in
+/// parentheses.
 ///
 /// Visit its head and [`CallView::arguments()`], not the operands of the pipe:
 /// the input is one of the arguments. The input can be outside the range of the
@@ -118,23 +120,6 @@ impl CallView {
         Self {
             call: call.clone(),
             input: pipe_input(call),
-        }
-    }
-
-    /// The call that `expr` stands for: `expr` itself, or the right side of a
-    /// native pipe. This gives the same view as [`Self::from_call()`] with that
-    /// call. `None` for any other expression, including `x |> f(y)[1]`, which
-    /// R rejects, and a call in parentheses.
-    pub fn from_expr(expr: &AnyRExpression) -> Option<Self> {
-        match expr {
-            AnyRExpression::RCall(call) => Some(Self::from_call(call)),
-            AnyRExpression::RBinaryExpression(binary) if binary.pipe() == Some(Pipe::Native) => {
-                match binary.right().ok()? {
-                    AnyRExpression::RCall(call) => Some(Self::from_call(&call)),
-                    _ => None,
-                }
-            },
-            _ => None,
         }
     }
 
@@ -228,7 +213,14 @@ fn pipe_input(call: &RCall) -> PipeInput {
     if head.as_deref() == Some(PIPE_BIND) || call.arguments().is_err() {
         return PipeInput::Unplaced;
     }
-    match placeholders(call).as_slice() {
+    // When there's no `_` token, a scan of borrowed tokens saves the
+    // allocation of a cursor for each node visited by `placeholders()`.
+    let placeholders = if has_placeholder_token(call) {
+        placeholders(call)
+    } else {
+        Vec::new()
+    };
+    match placeholders.as_slice() {
         [] if head.is_some_and(|head| REJECTED_HEADS.contains(&head.as_str())) => {
             PipeInput::Unplaced
         },
@@ -254,6 +246,15 @@ fn has_right_edge(input: &AnyRExpression) -> bool {
         }
     }
     false
+}
+
+/// Whether some token of `call` is a bare `_`. It may belong to a nested native
+/// pipe.
+fn has_placeholder_token(call: &RCall) -> bool {
+    call.syntax().borrowed_tokens().any(|token| {
+        let trimmed = token.text_trimmed_range() - token.text_range().start();
+        &token.text()[trimmed] == "_"
+    })
 }
 
 /// Every `_` in `call`, except in the right side of a nested native pipe.
@@ -349,6 +350,35 @@ mod tests {
             .filter_map(RCall::cast)
             .find(|call| call.syntax().text_trimmed().to_string().starts_with("h("))
             .unwrap()
+    }
+
+    /// The view of the call that `expr` is or pipes into, as written.
+    ///
+    /// `evaluated_call()` and `piped_call()` must give that call, or refuse it if
+    /// the view can't place the input.
+    fn view_of(expr: &AnyRExpression) -> Option<CallView> {
+        let pipe = match expr {
+            AnyRExpression::RBinaryExpression(binary) => Some(binary),
+            _ => None,
+        };
+        let written = match pipe {
+            Some(pipe) if pipe.pipe() == Some(Pipe::Native) => pipe.right().ok(),
+            Some(_) => None,
+            None => Some(expr.clone()),
+        };
+        let view = match written {
+            Some(AnyRExpression::RCall(call)) => Some(CallView::from_call(&call)),
+            _ => None,
+        };
+        let evaluated = view
+            .as_ref()
+            .filter(|view| view.input() != &PipeInput::Unplaced)
+            .map(|view| view.call().clone());
+        assert_eq!(evaluated_call(expr), evaluated);
+        if let Some(pipe) = pipe {
+            assert_eq!(piped_call(pipe), evaluated);
+        }
+        view
     }
 
     /// The source text of `node` at its range in `code`.
@@ -447,6 +477,9 @@ mod tests {
                 "\\(z) z |> g(c = _)",
             ]),
             ("x |> h(z |> _$c)", "prepended", vec!["^x", "z |> _$c"]),
+            // Only a bare `_` counts, not one in a name or comment.
+            ("x |> h(a_b, _ # _\n)", "unplaced", vec!["a_b", "_"]),
+            ("x |> h(a_b # _\n)", "prepended", vec!["^x", "a_b"]),
             // Rejected
             ("x |> h(_)", "unplaced", vec!["_"]),
             ("x |> h(_ = 1)", "unplaced", vec!["_=1"]),
@@ -477,16 +510,19 @@ mod tests {
 
     /// The view of a pipe is the view of the call on its right.
     #[test]
-    fn test_view_from_expression() {
+    fn test_view_of_the_evaluated_call() {
         for (code, expected) in [
-            ("h(1)", Some(vec!["1"])),
-            ("x |> h(1)", Some(vec!["^x", "1"])),
-            ("x |> f(2) |> h(a = _)", Some(vec!["a=^x |> f(2)"])),
-            ("x |> h(_)", Some(vec!["_"])),
+            ("h(1)", Some(("none", vec!["1"]))),
+            ("x |> h(1)", Some(("prepended", vec!["^x", "1"]))),
+            (
+                "x |> f(2) |> h(a = _)",
+                Some(("substituted", vec!["a=^x |> f(2)"])),
+            ),
+            ("x |> h(_)", Some(("unplaced", vec!["_"]))),
             // Only the outer call is on the right of the pipe
-            ("x |> h()()", Some(vec!["^x"])),
-            ("x |> h(y = _)()", Some(vec![])),
-            ("x |> h(z |> g(y = _))()", Some(vec!["^x"])),
+            ("x |> h()()", Some(("prepended", vec!["^x"]))),
+            ("x |> h(y = _)()", Some(("unplaced", vec![]))),
+            ("x |> h(z |> g(y = _))()", Some(("prepended", vec!["^x"]))),
             ("x %>% h(1)", None),
             ("x + h(1)", None),
             ("x |> h", None),
@@ -495,15 +531,13 @@ mod tests {
             ("(x |> h(1))", None),
             ("_$h", None),
         ] {
-            let expr = parse(code);
-            let view = CallView::from_expr(&expr);
-            if let Some(view) = &view {
-                assert_eq!(&CallView::from_call(view.call()), view);
-            }
-            let arguments = view.map(|view| describe(code, &view));
-            let expected: Option<Vec<String>> =
-                expected.map(|arguments| arguments.into_iter().map(String::from).collect());
-            assert_eq!((code, arguments), (code, expected));
+            let view = view_of(&parse(code));
+            let found = view.map(|view| (placement(&view), describe(code, &view)));
+            let expected = expected.map(|(placement, arguments)| {
+                let arguments: Vec<String> = arguments.into_iter().map(String::from).collect();
+                (placement, arguments)
+            });
+            assert_eq!((code, found), (code, expected));
         }
     }
 
@@ -580,7 +614,7 @@ mod tests {
             ("x |> _$f()", "unplaced"),
             ("x |> _()", "unplaced"),
         ] {
-            let view = CallView::from_expr(&parse(code)).unwrap();
+            let view = view_of(&parse(code)).unwrap();
             assert_eq!((code, placement(&view)), (code, expected));
         }
     }
@@ -591,7 +625,7 @@ mod tests {
             for head in [format!("`{name}`"), format!("'{name}'")] {
                 for (arguments, expected) in [("(1)", "unplaced"), ("(a = _)", "substituted")] {
                     let code = format!("x |> {head}{arguments}");
-                    let view = CallView::from_expr(&parse(&code)).unwrap();
+                    let view = view_of(&parse(&code)).unwrap();
                     assert_eq!((&code, placement(&view)), (&code, expected));
                 }
             }
@@ -618,7 +652,7 @@ mod tests {
             ("x |> `@<-`(1)", "prepended"),
             ("x |> 'f'(1)", "prepended"),
         ] {
-            let view = CallView::from_expr(&parse(code)).unwrap();
+            let view = view_of(&parse(code)).unwrap();
             assert_eq!((code, placement(&view)), (code, expected));
         }
     }
@@ -648,7 +682,7 @@ mod tests {
             }
             let expr = AnyRExpression::unwrap_cast(node);
             let code = expr.syntax().to_string();
-            let view = CallView::from_expr(&expr).unwrap();
+            let view = view_of(&expr).unwrap();
             assert_eq!(describe(&code, &view), expected);
         }
     }

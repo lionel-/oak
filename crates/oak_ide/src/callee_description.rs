@@ -2,8 +2,6 @@ use std::sync::Arc;
 
 use aether_syntax::RCall;
 use biome_rowan::TextRange;
-use oak_core::syntax_ext::Pipe;
-use oak_core::syntax_ext::RCallExt;
 use oak_db::Db;
 use oak_db::Definition;
 use oak_db::File;
@@ -166,9 +164,6 @@ impl<'db> ResolvedCall<'db> {
     /// It doesn't use the formal recovered for signature help. If the call
     /// forwards `...`, only an exact argument name establishes the formal.
     pub fn active_argument_prefers_bare_name(&self, call: &RCall) -> bool {
-        if call.pipe() == Some(Pipe::Magrittr) {
-            return false;
-        }
         let Some(declaration) = self.declaration() else {
             return false;
         };
