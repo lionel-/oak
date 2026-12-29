@@ -339,6 +339,8 @@ fn test_callee_lookups_for_a_function_argument() {
         ("mean <- function(x) x; mea<|>", (0, 0)),
         ("my_fun <- function(x) x; my_fun(my<|>)", (1, 2)),
         ("my_fun <- function(x) x; my_fun(<|>)", (1, 2)),
+        ("my_fun <- function(x, y) x; 1 |> my_fun(my<|>)", (1, 2)),
+        ("my_fun <- function(x, y) x; 1 |> my_fun(<|>)", (1, 2)),
         ("my_fun <- function(x) x; my_fun(1 + my<|>)", (1, 1)),
         ("my_fun <- function(x) x; my_fun(foo$my<|>)", (1, 2)),
         ("my_fun <- function(x) x; my_fun(pkg::my<|>)", (1, 1)),

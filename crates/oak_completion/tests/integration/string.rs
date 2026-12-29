@@ -5,6 +5,7 @@ use oak_completion::StringSite;
 use oak_completion::StringToken;
 use oak_ide::ArgumentPosition;
 use oak_ide::CallSite;
+use oak_ide::PipePlacement;
 
 use crate::support::argument;
 use crate::support::bare_topic;
@@ -154,6 +155,7 @@ fn test_string_in_call_records_the_call() {
                     arguments: vec![argument(None, Some("\"\""), 11, 13)],
                     active: 0,
                     position: ArgumentPosition::Value,
+                    pipe: PipePlacement::None,
                 }),
             }),
             12,
@@ -173,6 +175,7 @@ fn test_string_in_call_records_the_call() {
                     arguments: vec![argument(None, Some("\""), 11, 12)],
                     active: 0,
                     position: ArgumentPosition::Value,
+                    pipe: PipePlacement::None,
                 }),
             }),
             12,
@@ -261,6 +264,7 @@ fn test_string_in_other_call_inside_subset_is_not_a_name() {
                     ],
                     active: 1,
                     position: ArgumentPosition::Value,
+                    pipe: PipePlacement::None,
                 }),
             }),
             12,

@@ -27,7 +27,7 @@ fetch <- function() list(id = 1L)
 ";
 
 /// What accepting an item does.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Insertion {
     text: Option<String>,
     format: Option<InsertTextFormat>,
@@ -297,6 +297,8 @@ fn test_spliced_dots_leave_only_exact_names_certain() {
             "h <- function(...) lapply(xs, FUN = me<|>, FUN = ...)",
             "h <- function(...) debug(fun = ..., fun = me<|>)",
             "h <- function(...) debug(fun = me<|>, fun = ...)",
+            "h <- function(...) xs |> lapply(FUN = ..., FUN = me<|>)",
+            "h <- function(...) xs |> lapply(FUN = me<|>, FUN = ...)",
         ],
         "mean",
         plain("mean"),
@@ -306,32 +308,135 @@ fn test_spliced_dots_leave_only_exact_names_certain() {
             "h <- function(...) lapply(FUN = ..., FUN = f, FUN = me<|>)",
             "h <- function(...) lapply(xs, FUN = ..., me<|>)",
             "h <- function(...) debug(fun = ..., unknown = me<|>)",
-            "h <- function(...) xs |> lapply(FUN = ..., FUN = me<|>)",
+            "h <- function(...) xs |> lapply(FUN = ..., me<|>)",
         ],
         "mean",
         called("mean"),
     );
 }
 
-/// In `xs |> lapply(me|)`, the pipe supplies `X`, so `me` matches `FUN`.
-/// The call site contains only the written arguments. Completion therefore
-/// ignores bare-name preferences for piped calls, even for an explicit
-/// `FUN = me`.
+/// R parses `x |> f(y)` as `f(x, y)`, so each piped call must complete like the
+/// ordinary call beside it.
 #[test]
-fn test_piped_calls_take_a_call() {
+fn test_native_pipes_complete_like_ordinary_calls() {
+    let name = [
+        ("xs |> lapply(me<|>)", "lapply(xs, me<|>)"),
+        ("xs |> lapply(FUN = me<|>)", "lapply(xs, FUN = me<|>)"),
+        ("xs |> lapply(FU = me<|>)", "lapply(xs, FU = me<|>)"),
+        ("xs |> lapply(me<|>, X = _)", "lapply(me<|>, X = xs)"),
+        ("xs |> g() |> lapply(me<|>)", "lapply(g(xs), me<|>)"),
+        ("xs |> base::lapply(me<|>)", "base::lapply(xs, me<|>)"),
+        (
+            "f <- base::lapply; xs |> f(me<|>)",
+            "f <- base::lapply; f(xs, me<|>)",
+        ),
+        ("x |> debug(fun = me<|>)", "debug(x, fun = me<|>)"),
+        ("xs |> lapply(me<|>", "lapply(xs, me<|>"),
+        // Only an exact name is certain beside a splice
+        (
+            "h <- function(...) xs |> lapply(..., FUN = me<|>)",
+            "h <- function(...) lapply(xs, ..., FUN = me<|>)",
+        ),
+        (
+            "h <- function(...) ... |> lapply(FUN = me<|>)",
+            "h <- function(...) lapply(..., FUN = me<|>)",
+        ),
+        (
+            "h <- function(...) ... |> lapply(xs, FUN = _, FUN = me<|>)",
+            "h <- function(...) lapply(xs, FUN = ..., FUN = me<|>)",
+        ),
+    ];
+    let call = [
+        ("f |> lapply(me<|>, FUN = _)", "lapply(me<|>, FUN = f)"),
+        ("xs |> lapply(f, me<|>)", "lapply(xs, f, me<|>)"),
+        ("xs |> lapply(, me<|>)", "lapply(xs, , me<|>)"),
+        ("xs |> lapply(*, me<|>)", "lapply(xs, *, me<|>)"),
+        ("x |> debug(me<|>)", "debug(x, me<|>)"),
+        (
+            "xs |> lapply(FUN = f, FUN = me<|>)",
+            "lapply(xs, FUN = f, FUN = me<|>)",
+        ),
+        (
+            "lapply <- function(X, FUN, ...) X; xs |> lapply(me<|>)",
+            "lapply <- function(X, FUN, ...) X; lapply(xs, me<|>)",
+        ),
+        (
+            "h <- function(...) xs |> lapply(..., me<|>)",
+            "h <- function(...) lapply(xs, ..., me<|>)",
+        ),
+        (
+            "h <- function(...) ... |> lapply(me<|>)",
+            "h <- function(...) lapply(..., me<|>)",
+        ),
+        (
+            "h <- function(...) ... |> lapply(me<|>, X = _)",
+            "h <- function(...) lapply(me<|>, X = ...)",
+        ),
+        ("debug(x |> f(me<|>))", "debug(f(x, me<|>))"),
+    ];
+    for (rows, expected) in [
+        (name.as_slice(), plain("mean")),
+        (call.as_slice(), called("mean")),
+    ] {
+        let mut failures = Vec::new();
+        for (piped, ordinary) in rows {
+            let actual = (insertion_at("mean", piped), insertion_at("mean", ordinary));
+            if actual != (expected.clone(), expected.clone()) {
+                failures.push(format!("{piped}: {actual:?}"));
+            }
+        }
+        assert_eq!(failures, Vec::<String>::new());
+    }
+
+    check(
+        &["lapply(xs, me<|>())", "xs |> lapply(me<|>())"],
+        "mean",
+        replaced("mean(", hint()),
+    );
     check(
         &[
-            "x |> debug(me<|>)",
-            "x %>% debug(me<|>)",
-            "xs |> lapply(me<|>)",
-            "xs |> lapply(FUN = me<|>)",
-            "xs %>% lapply(me<|>)",
+            "str(x, fet<|>)",
+            "x |> str(fet<|>)",
+            "x |> str(fet<|>, object = _)",
+        ],
+        "fetch",
+        called("fetch"),
+    );
+}
+
+/// When Oak can't place the pipe input, completion inserts a call even if
+/// the argument at the cursor names a formal exactly.
+#[test]
+fn test_unplaced_pipe_inputs_take_a_call() {
+    check(
+        &[
+            "xs |> lapply(_, me<|>)",
+            "xs |> lapply(FUN = me<|>, _)",
+            "xs |> lapply(FUN = me<|>, X = _, b = _)",
+            "xs |> lapply(FUN = me<|>, g(_))",
+            "xs |> lapply(FUN = me<|>, X = (_))",
+            "(|> lapply(xs, me<|>))",
+            "(|> lapply(xs, FUN = me<|>))",
         ],
         "mean",
         called("mean"),
     );
-    // The argument of `debug()` is the whole pipe, not `me`.
-    check(&["debug(x |> f(me<|>))"], "mean", called("mean"));
+}
+
+/// R parses `%>%` as an ordinary infix operator. Its definition determines
+/// how the right side receives the input.
+#[test]
+fn test_magrittr_pipes_take_a_call() {
+    check(
+        &[
+            "x %>% debug(me<|>)",
+            "x %>% debug(fun = me<|>)",
+            "xs %>% lapply(me<|>)",
+            "xs %>% lapply(FUN = me<|>)",
+        ],
+        "mean",
+        called("mean"),
+    );
 }
 
 #[test]
@@ -561,14 +666,19 @@ fn test_unsettled_callee_package_of_an_extraction() {
 /// Building the items of a namespace doesn't look the callee up again.
 #[test]
 fn test_one_callee_lookup_for_a_namespace_argument() {
-    let code = "my_fun <- function(x) x; my_fun(ready::me<|>)";
-    let mut fixture = maskable_fixture();
-    reset_lookup_counts();
-    fixture.complete("test.R", code);
-    assert_eq!(lookup_counts().step_evaluations, 1);
+    for code in [
+        "my_fun <- function(x) x; my_fun(ready::me<|>)",
+        "my_fun <- function(x, y) x; 1 |> my_fun(ready::me<|>)",
+        "my_fun <- function(x, y) x; 1 |> my_fun(ready::me<|>, y = _)",
+    ] {
+        let mut fixture = maskable_fixture();
+        reset_lookup_counts();
+        fixture.complete("test.R", code);
+        assert_eq!((code, lookup_counts().step_evaluations), (code, 1));
 
-    let mut fixture = maskable_fixture();
-    reset_lookup_counts();
-    fixture.candidates("test.R", code);
-    assert_eq!(lookup_counts().step_evaluations, 1);
+        let mut fixture = maskable_fixture();
+        reset_lookup_counts();
+        fixture.candidates("test.R", code);
+        assert_eq!((code, lookup_counts().step_evaluations), (code, 1));
+    }
 }

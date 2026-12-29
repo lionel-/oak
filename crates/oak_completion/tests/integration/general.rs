@@ -7,6 +7,7 @@ use oak_completion::SubsetOperator;
 use oak_completion::SubsetSite;
 use oak_ide::ArgumentPosition;
 use oak_ide::CallSite;
+use oak_ide::PipePlacement;
 
 use crate::support::argument;
 use crate::support::bare_topic;
@@ -34,6 +35,7 @@ fn call(
         arguments,
         active,
         position,
+        pipe: PipePlacement::None,
     })
 }
 

@@ -1423,6 +1423,51 @@ mod tests {
         assert_eq!(help, None);
     }
 
+    /// A native pipe highlights the parameter that the ordinary call does, for
+    /// static formals and for the host's.
+    #[test]
+    fn test_signature_help_of_native_pipes() {
+        for (call, parameter) in [
+            ("h(10, 3)", "height"),
+            ("10 |> h(3)", "height"),
+            ("h(3, height = 10)", "width"),
+            ("10 |> h(3, height = _)", "width"),
+            ("h(3, width = 10)", "height"),
+            ("10 |> h(3, width = _)", "height"),
+        ] {
+            let cursor = call.find('3').unwrap() as u32;
+            let answers = ["h <- function(width, height) NULL", "NULL"].map(|definition| {
+                let (state, uri) = open(&format!("{definition}\n{call}\n"));
+                handle_signature_help(
+                    signature_help_params(&uri, 1, cursor),
+                    &state,
+                    |_| Ok(SignatureHelpReply::Decline),
+                    |_| {
+                        let formals = ["width", "height"].map(|name| DocumentedParameter {
+                            name: name.to_string(),
+                            label: name.to_string(),
+                            documentation: None,
+                        });
+                        Ok(Some(formals.to_vec()))
+                    },
+                )
+                .unwrap()
+                .unwrap()
+            });
+            for help in answers {
+                let active = help.active_parameter.unwrap();
+                assert_eq!(help.signatures[0].active_parameter, Some(active));
+                let [start, end] = label_offsets(&help)[active as usize];
+                let label = signature_label(&help);
+                assert_eq!(label, "h(width, height)");
+                assert_eq!(
+                    (call, &label[start as usize..end as usize]),
+                    (call, parameter)
+                );
+            }
+        }
+    }
+
     /// A targeted callee uses only the page's parameter descriptions, even
     /// when the session supplies its formals. Missing descriptions stay empty.
     #[test]

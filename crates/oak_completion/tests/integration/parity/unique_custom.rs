@@ -8,6 +8,7 @@
 
 use oak_ide::ArgumentPosition;
 use oak_ide::CallSite;
+use oak_ide::PipePlacement;
 
 use super::general_at;
 use crate::support::argument;
@@ -26,6 +27,7 @@ fn test_custom_request() {
             arguments: vec![argument(Some("AAA"), None, 11, 16)],
             active: 0,
             position: ArgumentPosition::Value,
+            pipe: PipePlacement::None,
         })
     );
 }

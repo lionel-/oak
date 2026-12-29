@@ -5,6 +5,7 @@ use oak_completion::NameUsage;
 use oak_completion::Reference;
 use oak_ide::ArgumentPosition;
 use oak_ide::CallSite;
+use oak_ide::PipePlacement;
 
 use crate::support::argument;
 use crate::support::bare_topic;
@@ -214,6 +215,7 @@ fn test_backquoted_member_in_call() {
                         ],
                         active: 0,
                         position: ArgumentPosition::Value,
+                        pipe: PipePlacement::None,
                     }),
                 },
                 9,
@@ -238,6 +240,7 @@ fn test_backquoted_member_in_call() {
                     arguments: vec![argument(None, Some("foo$`ba`"), 2, 10)],
                     active: 0,
                     position: ArgumentPosition::Value,
+                    pipe: PipePlacement::None,
                 }),
             },
             9,
@@ -290,6 +293,7 @@ fn test_extract_in_call_records_the_call() {
                     arguments: vec![argument(None, Some("foo$"), 11, 15)],
                     active: 0,
                     position: ArgumentPosition::Value,
+                    pipe: PipePlacement::None,
                 }),
             },
             15,

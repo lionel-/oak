@@ -169,7 +169,7 @@ impl RArgumentExt for RArgument {
 }
 
 /// `x` in `x |> f()`.
-fn native_pipe_input(call: &RCall) -> Option<AnyRExpression> {
+pub(crate) fn native_pipe_input(call: &RCall) -> Option<AnyRExpression> {
     match call.pipe()? {
         Pipe::Native => RBinaryExpression::cast(call.syntax().parent()?)?
             .left()

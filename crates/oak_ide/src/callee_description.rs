@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use aether_syntax::RCall;
 use biome_rowan::TextRange;
+use oak_core::syntax_ext::Pipe;
 use oak_core::syntax_ext::RCallExt;
 use oak_db::Db;
 use oak_db::Definition;
@@ -157,10 +158,15 @@ impl<'db> ResolvedCall<'db> {
     /// [`Self::site()`] was read from.
     ///
     /// The call head must identify a single function with a declaration.
-    /// Piped calls and recovered matches get no preference. If the call
+    /// In `xs |> lapply(me|)`, `me` matches as in `lapply(xs, me|)`. There is
+    /// no preference for a call directly on the right of `%>%` or when Oak
+    /// can't place the native pipe input.
+    ///
+    /// Completion needs a match that holds for every expansion R accepts.
+    /// It doesn't use the formal recovered for signature help. If the call
     /// forwards `...`, only an exact argument name establishes the formal.
     pub fn active_argument_prefers_bare_name(&self, call: &RCall) -> bool {
-        if call.is_piped() {
+        if call.pipe() == Some(Pipe::Magrittr) {
             return false;
         }
         let Some(declaration) = self.declaration() else {
@@ -183,11 +189,13 @@ impl<'db> ResolvedCall<'db> {
     }
 
     /// The formal matched by [`CallSite::active_formal()`], excluding
-    /// recovered matches. This matches the arguments as written, without
-    /// expanding `...`.
+    /// recovered matches. This doesn't expand `...`.
     ///
-    /// Returns `None` for a call directly on the right of `|>` or `%>%`
-    /// because the call site doesn't account for the piped input.
+    /// Returns `None` for a call directly on the right of `|>` or `%>%`.
+    /// Argument-value completion can also depend on a flag such as
+    /// `character.only`. It reads that flag with
+    /// [`match_arguments()`](oak_index::signature::match_arguments()), which
+    /// doesn't insert a prepended pipe input or substitute its value for `_`.
     pub(crate) fn matched_formal(&self, call: &RCall, signature: &Signature) -> Option<usize> {
         if call.is_piped() {
             return None;

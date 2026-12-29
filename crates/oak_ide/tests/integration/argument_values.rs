@@ -185,6 +185,10 @@ fn test_other_positions_take_nothing() {
         // The pipe supplies the first argument, so the string binds `help`.
         "\"stats\" |> library(\"l<|>m\")",
         "\"stats\" %>% library(\"l<|>m\")",
+        // Values aren't offered in a piped call, whichever formal the input
+        // takes.
+        "\"stats\" |> library(package = dp<|>)",
+        "\"stats\" |> library(dp<|>, help = _)",
         // Past a lone name, in the argument's name, or in another expression.
         "library(dplyr <|>)",
         "library(pack<|> = dplyr)",

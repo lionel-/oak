@@ -26,6 +26,7 @@ pub use call_site::ActiveFormal;
 pub use call_site::ArgumentPosition;
 pub use call_site::CallArgument;
 pub use call_site::CallSite;
+pub use call_site::PipePlacement;
 pub use callee_description::callee_description;
 pub use callee_description::callee_help;
 pub use callee_description::CalleeDescription;

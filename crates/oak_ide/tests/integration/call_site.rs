@@ -4,6 +4,7 @@ use oak_ide::ActiveFormal::Recovered;
 use oak_ide::ArgumentPosition;
 use oak_ide::CallSite;
 use oak_ide::CalleeTopic;
+use oak_ide::PipePlacement;
 use oak_index::signature::Formal;
 use oak_index::signature::Signature;
 
@@ -27,6 +28,7 @@ fn test_arguments_before_and_after_cursor() {
             ],
             active: 2,
             position: ArgumentPosition::Name,
+            pipe: PipePlacement::None,
         })
     );
 }
@@ -42,6 +44,7 @@ fn test_namespaced_callee_and_named_argument() {
             arguments: vec![argument(Some("x"), None, 7, 10)],
             active: 0,
             position: ArgumentPosition::Value,
+            pipe: PipePlacement::None,
         })
     );
 }
@@ -60,6 +63,7 @@ fn test_quoted_argument_names() {
             ],
             active: 1,
             position: ArgumentPosition::Name,
+            pipe: PipePlacement::None,
         })
     );
 
@@ -76,6 +80,7 @@ fn test_quoted_argument_names() {
             ],
             active: 2,
             position: ArgumentPosition::Name,
+            pipe: PipePlacement::None,
         })
     );
 
@@ -92,6 +97,7 @@ fn test_quoted_argument_names() {
             ],
             active: 1,
             position: ArgumentPosition::Name,
+            pipe: PipePlacement::None,
         })
     );
 }
@@ -110,6 +116,7 @@ fn test_cursor_before_a_comma_is_in_the_argument_before_it() {
             ],
             active: 0,
             position: ArgumentPosition::Value,
+            pipe: PipePlacement::None,
         })
     );
 }
@@ -129,6 +136,7 @@ fn test_value_after_cursor_leaves_a_name_position() {
             ],
             active: 1,
             position: ArgumentPosition::Name,
+            pipe: PipePlacement::None,
         })
     );
 }
@@ -216,4 +224,163 @@ fn topic(name: &str, written_package: Option<&str>) -> Option<CalleeTopic> {
         name: name.to_string(),
         written_package: written_package.map(String::from),
     })
+}
+
+/// Compare the active formal in a piped call with the ordinary call that
+/// models the same argument positions. For an unplaced input, compare
+/// against the written arguments alone.
+#[test]
+fn test_native_pipe_matches_like_the_ordinary_call() {
+    let failures: Vec<String> = [
+        // `h(width, height)`
+        ("10 |> h(<|>3)", "h(10, <|>3)", Some(Matched(1))),
+        (
+            "10 |> h(<|>3, height = _)",
+            "h(<|>3, height = 10)",
+            Some(Matched(0)),
+        ),
+        (
+            "10 |> h(<|>3, width = _)",
+            "h(<|>3, width = 10)",
+            Some(Matched(1)),
+        ),
+        (
+            "10 |> h(<|>3, 'width' = _)",
+            "h(<|>3, 'width' = 10)",
+            Some(Matched(1)),
+        ),
+        (
+            "10 |> h(3, height = <|>_)",
+            "h(3, height = <|>10)",
+            Some(Matched(1)),
+        ),
+        ("10 |> h(<|>)", "h(10, <|>)", Some(Matched(1))),
+        ("10 |> h(<|>", "h(10, <|>", Some(Matched(1))),
+        ("10 |> h(3, <|>)", "h(10, 3, <|>)", None),
+        ("10 |> h(3, <|>, width = _)", "h(3, <|>, width = 10)", None),
+        ("10 |> h(3, 4, <|>5)", "h(10, 3, 4, <|>5)", None),
+        // A name after the cursor reserves its formal.
+        ("10 |> h(<|>, width = 3)", "h(10, <|>, width = 3)", None),
+        ("10 |> h(<|>, height = 3)", "h(10, <|>, height = 3)", None),
+        ("10 |> h(he = <|>)", "h(10, he = <|>)", Some(Matched(1))),
+        ("10 |> h(wi = <|>)", "h(10, wi = <|>)", Some(Matched(0))),
+        (
+            "10 |> h(<|>3, wi = _)",
+            "h(<|>3, wi = 10)",
+            Some(Matched(1)),
+        ),
+        // A value that doesn't parse still takes a position.
+        ("10 |> h(*<|>)", "h(10, *<|>)", Some(Matched(1))),
+        ("10 |> h(*, <|>3)", "h(10, *, <|>3)", None),
+        // R rejects a repeated name and a name that no formal takes.
+        (
+            "10 |> h(height = 1, height = <|>)",
+            "h(10, height = 1, height = <|>)",
+            Some(Recovered(1)),
+        ),
+        (
+            "10 |> h(height = _, height = <|>)",
+            "h(height = 10, height = <|>)",
+            Some(Recovered(1)),
+        ),
+        ("10 |> h(zzz = <|>)", "h(10, zzz = <|>)", Some(Recovered(1))),
+        // Only the stage directly on the right gets the input.
+        ("10 |> g(h(<|>3))", "g(10, h(<|>3))", Some(Matched(0))),
+        ("10 |> g() |> h(<|>3)", "h(g(10), <|>3)", Some(Matched(1))),
+        ("10 |> h()(<|>3)", "h()(10, <|>3)", Some(Matched(1))),
+        ("10 |> h(<|>)()", "h(<|>)(10)", Some(Matched(0))),
+        (
+            "10 |> h(<|>3, height = 1 |> g(a = _))",
+            "h(10, <|>3, height = g(a = 1))",
+            None,
+        ),
+        // `_` in backticks or quotes is an ordinary value.
+        (
+            "10 |> h(<|>3, height = `_`)",
+            "h(10, <|>3, height = `_`)",
+            None,
+        ),
+        // This match counts a forwarded `...` as one argument.
+        ("... |> h(<|>3)", "h(..., <|>3)", Some(Matched(1))),
+        (
+            "... |> h(<|>3, width = _)",
+            "h(<|>3, width = ...)",
+            Some(Matched(1)),
+        ),
+        // R rejects these pipes, so the arguments match as written.
+        ("10 |> h(3, <|>4, _)", "h(3, <|>4, _)", Some(Matched(1))),
+        ("10 |> h(<|>3, g(_))", "h(<|>3, g(_))", Some(Matched(0))),
+        (
+            "10 |> h(<|>3, width = _, height = _)",
+            "h(<|>3, width = 1, height = 1)",
+            None,
+        ),
+        ("(|> h(<|>3))", "(h(<|>3))", Some(Matched(0))),
+        ("10 |> return(<|>3)", "return(<|>3)", Some(Matched(0))),
+        // `%>%` isn't part of the syntax of the call.
+        ("10 %>% h(<|>3)", "h(<|>3)", Some(Matched(0))),
+    ]
+    .into_iter()
+    .filter_map(|(piped, ordinary, expected)| {
+        let signature = Signature::from_names(["width", "height"]);
+        let formal = |code| call_site_at_cursor(code).unwrap().active_formal(&signature);
+        let actual = (formal(piped), formal(ordinary));
+        (actual != (expected, expected)).then(|| format!("{piped}: {actual:?}"))
+    })
+    .collect();
+    assert_eq!(failures, Vec::<String>::new());
+}
+
+#[test]
+fn test_call_site_describes_a_native_pipe() {
+    for (code, expected) in [
+        ("h(<|>)", PipePlacement::None),
+        ("x %>% h(<|>)", PipePlacement::None),
+        ("x |> h(<|>)", PipePlacement::Prepended { is_dots: false }),
+        ("... |> h(<|>)", PipePlacement::Prepended { is_dots: true }),
+        ("`...` |> h(<|>)", PipePlacement::Prepended {
+            is_dots: true,
+        }),
+        ("'...' |> h(<|>)", PipePlacement::Prepended {
+            is_dots: false,
+        }),
+        ("... |> h(<|>, a = _)", PipePlacement::Substituted),
+        ("x |> h(<|>, _)", PipePlacement::Unplaced),
+    ] {
+        let pipe = call_site_at_cursor(code).unwrap().pipe;
+        assert_eq!((code, pipe), (code, expected));
+    }
+}
+
+/// The arguments, the cursor and the ranges stay those of the document.
+#[test]
+fn test_call_site_does_not_list_the_pipe_input() {
+    let site = call_site_at_cursor("object |> h(<|>3, width = _)").unwrap();
+    assert_eq!(site, CallSite {
+        callee: String::from("h"),
+        callee_range: range(10, 11),
+        topic: topic("h", None),
+        arguments: vec![
+            argument(None, Some("3"), 12, 13),
+            argument(Some("width"), Some("_"), 15, 24),
+        ],
+        active: 0,
+        position: ArgumentPosition::Name,
+        pipe: PipePlacement::Substituted,
+    });
+    assert_eq!(site.dispatch_argument(), Some("3"));
+
+    // The last call site doesn't copy the source text of the preceding stages.
+    let chain = "object".to_string() + &" |> g(1)".repeat(400);
+    let start = chain.len() as u32 + 4;
+    let site = call_site_at_cursor(&format!("{chain} |> h(<|>3)")).unwrap();
+    assert_eq!(site, CallSite {
+        callee: String::from("h"),
+        callee_range: range(start, start + 1),
+        topic: topic("h", None),
+        arguments: vec![argument(None, Some("3"), start + 2, start + 3)],
+        active: 0,
+        position: ArgumentPosition::Name,
+        pipe: PipePlacement::Prepended { is_dots: false },
+    });
 }
