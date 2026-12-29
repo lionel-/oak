@@ -586,6 +586,68 @@ fn test_bquote_splice_order() {
     }
 }
 
+/// `bquote()` compares the symbol that the parser gives a call, so a string or
+/// an escaped name unquotes too. A value in parentheses and a qualified name
+/// don't.
+#[test]
+fn test_bquote_reads_every_spelling_of_its_operators() {
+    check(&[
+        (
+            "",
+            "bquote(.(p <- 'a.R') |> list('..'('c.R'), ..(p <- 'b.R')), splice = TRUE)",
+            "bquote(list(.(p <- 'a.R'), '..'('c.R'), ..(p <- 'b.R')), splice = TRUE)",
+            &["b.R"],
+        ),
+        (
+            "",
+            "bquote({ p <- 'b.R' } |> '.'())",
+            "bquote('.'({ p <- 'b.R' }))",
+            &["b.R"],
+        ),
+        (
+            "",
+            r"bquote({ p <- 'b.R' } |> `\x2e`())",
+            r"bquote(`\x2e`({ p <- 'b.R' }))",
+            &["b.R"],
+        ),
+        (
+            "",
+            "bquote({ p <- 'b.R' } |> (.)())",
+            "bquote((.)({ p <- 'b.R' }))",
+            &["a.R"],
+        ),
+        (
+            "",
+            "bquote({ p <- 'b.R' } |> ('.')())",
+            "bquote(('.')({ p <- 'b.R' }))",
+            &["a.R"],
+        ),
+        (
+            "",
+            "bquote({ p <- 'b.R' } |> pkg::.())",
+            "bquote(pkg::.({ p <- 'b.R' }))",
+            &["a.R"],
+        ),
+    ]);
+
+    for splice in ["..", "'..'", r"`\x2e.`", r"'\x2e.'", "r'(..)'"] {
+        for (body, order) in [
+            (format!("f(.(a), {splice}(b), .(c), ..(d))"), "badc"),
+            (format!("f('.'(a), .(b), {splice}(c))"), "cab"),
+            (format!(".(a) |> f({splice}(b), .(c))"), "bac"),
+            (format!("f(.(a), b |> {splice}(), .(c))"), "bac"),
+        ] {
+            let found = hole_order(&body, "TRUE");
+            assert_eq!((&body, found), (&body, order.to_string()));
+        }
+    }
+    for other in ["(..)", "('..')", "pkg::..", r"`\\x2e.`"] {
+        let body = format!("f(.(a), {other}(b), ..(c))");
+        let found = hole_order(&body, "TRUE");
+        assert_eq!((&body, found), (&body, "ca".to_string()));
+    }
+}
+
 /// The names from `a` to `e` that `bquote()` evaluates, in order.
 fn hole_order(body: &str, splice: &str) -> String {
     let index = build(&format!("bquote({body}, splice = {splice})"));
@@ -703,6 +765,80 @@ fn test_placeholder_is_not_a_use() {
     ] {
         assert_eq!((code, used(code)), (code, names(expected)));
     }
+}
+
+/// No bare `_` reads the variable named `_`, whether R rejects it or takes it
+/// for the input of an extraction call that Oak doesn't place. Each control
+/// supplies the same number of arguments with the name in backticks.
+#[test]
+fn test_placeholder_has_no_value() {
+    let path = "`_` <- 'a.R'";
+    let helper = "`_` <- 'a.R'; h <- function(x) source(x)";
+    let extract = "`_` <- 'a.R'; `[` <- function(x, i) source(x)";
+    let call = "`_` <- function(p) source(p); g <- function(f) f('a.R')";
+    let frame = "`_` <- environment()";
+
+    let mut failures = Vec::new();
+    for (setup, bare, control) in [
+        (path, "source(_)", "source(`_`)"),
+        (path, "source(c(_))", "source(c(`_`))"),
+        (path, "x |> list(source(_))", "x |> list(source(`_`))"),
+        (path, "p <- _; source(p)", "p <- `_`; source(p)"),
+        (helper, "h(_)", "h(`_`)"),
+        (helper, "h((_))", "h((`_`))"),
+        (helper, "x |> list(h(_))", "x |> list(h(`_`))"),
+        (extract, "'b.R' |> `[`(_, 1)", "`[`(`_`, 1)"),
+        (
+            extract,
+            "'b.R' |> `[`(_, 1) |> list()",
+            "`[`(`_`, 1) |> list()",
+        ),
+        (extract, "list('b.R' |> `[`(_, 1))", "list(`[`(`_`, 1))"),
+        (call, "g(_)", "g(`_`)"),
+        (
+            frame,
+            "source('a.R', local = _)",
+            "source('a.R', local = `_`)",
+        ),
+    ] {
+        for (code, expected) in [(bare, &[][..]), (control, &["a.R"])] {
+            for code in [
+                format!("{setup}; {code}"),
+                format!("f <- function() {{ {setup}; {code} }}"),
+            ] {
+                let found = followed(&code);
+                if found != expected {
+                    failures.push(format!("{code}\nfollows {found:?}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    // Known limit: Oak can't place the native pipe input, so it skips the
+    // helper body and misses the `b.R` that R sources, although `source(i)`
+    // doesn't depend on that input.
+    let code = "`[` <- function(x, i) source(i); list(x |> `[`(_, 'b.R'))";
+    assert_eq!((code, followed(code)), (code, names(&[])));
+
+    // The other arguments keep their effects.
+    for code in [
+        "`_` <- 'a.R'; h <- function(x, y) x; h(_, source('b.R'))",
+        "`_` <- 'a.R'; x |> list(source(_), source('b.R'))",
+        "`_` <- 'a.R'; `[` <- function(x, i) source(x); x |> `[`(_, source('b.R'))",
+    ] {
+        assert_eq!((code, followed(code)), (code, names(&["b.R"])));
+    }
+}
+
+/// The source paths Oak records for the script, including helper calls.
+fn followed(code: &str) -> Vec<String> {
+    let resolver = ["a.R", "b.R"].into_iter().fold(
+        TestImportsResolver::with_base().with_global_file_frame(),
+        |resolver, path| resolver.with_source(path, &[]),
+    );
+    let index = build_with(code, resolver);
+    sourced(&index).into_iter().map(String::from).collect()
 }
 
 /// Outside a valid pipe, R rejects a bare `_` at the root of an assignment

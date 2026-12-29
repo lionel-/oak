@@ -293,11 +293,14 @@ fn named_argument(call: &RCall, value: &AnyRExpression) -> Option<usize> {
     })
 }
 
-/// The name of the function that `call` calls, if it is a symbol or a string.
-/// R's parser gives some of these names a special meaning on the right of a
-/// pipe. It compares the symbol, so `"return"` is special too, and
-/// `base::return` and `(return)` aren't.
-fn head_name(call: &RCall) -> Option<String> {
+/// The name of the call head if it is an identifier or string that Oak can
+/// decode, otherwise `None`. R's parser turns a string into a symbol, so
+/// `"f"()` and `` `\x66`() `` both have the symbol `f` as their head.
+/// The heads of `pkg::f()` and `(f)()` are expressions, not symbols.
+///
+/// Use this to compare a head as R does when it reads unevaluated code. Which
+/// function the call finds is a separate question.
+pub fn head_name(call: &RCall) -> Option<String> {
     match call.function().ok()? {
         AnyRExpression::RIdentifier(identifier) => {
             let name = identifier.name_text();

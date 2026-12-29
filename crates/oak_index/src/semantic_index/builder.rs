@@ -43,6 +43,7 @@ use biome_rowan::AstNode;
 use biome_rowan::TextRange;
 pub(crate) use callee::resolve_qualified_effects;
 pub(crate) use head::call_head;
+pub(crate) use head::variable_name;
 pub(crate) use head::CallHead;
 use invocation::initial_expansion_allowance;
 #[cfg(feature = "testing")]

@@ -12,11 +12,11 @@ use biome_rowan::TextRange;
 use oak_core::call::evaluated_call;
 use oak_core::string::decode_string;
 use oak_core::syntax_ext::strip_parentheses;
-use oak_core::syntax_ext::RIdentifierExt;
 use rustc_hash::FxHashSet;
 use stdext::ensure_stack;
 
 use crate::builder::call_head;
+use crate::builder::variable_name;
 use crate::builder::CallHead;
 use crate::declaration::Declaration;
 use crate::effects::CallEnv;
@@ -424,12 +424,12 @@ impl CallContext<'_> {
     /// as its exact value.
     pub fn resolve_static_value(&mut self, value: &AnyRExpression) -> Option<Value> {
         let value = match value {
-            AnyRExpression::RIdentifier(ident) => {
-                let value = self.read_binding(&ident.name_text())?;
+            AnyRExpression::RIdentifier(_) => {
+                let bound = self.read_binding(&variable_name(value)?)?;
                 #[cfg(feature = "testing")]
                 self.scope
-                    .record_static_read(ident.syntax().text_trimmed_range(), &value);
-                value
+                    .record_static_read(value.syntax().text_trimmed_range(), &bound);
+                bound
             },
             _ => {
                 return match with_evaluated_call(value, |call| {

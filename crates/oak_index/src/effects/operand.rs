@@ -4,10 +4,10 @@
 
 use aether_syntax::AnyRExpression;
 use aether_syntax::RCall;
-use oak_core::syntax_ext::RIdentifierExt;
 
 use crate::builder::call_head;
 use crate::builder::resolve_qualified_effects;
+use crate::builder::variable_name;
 use crate::builder::CallHead;
 use crate::declaration::Condition;
 use crate::declaration::Declaration;
@@ -371,8 +371,9 @@ impl ArgumentReader for CallContext<'_> {
 
     fn environment(&mut self, value: &AnyRExpression) -> CallEnv {
         match value {
-            AnyRExpression::RIdentifier(identifier) => {
-                self.environment_binding(&identifier.name_text())
+            AnyRExpression::RIdentifier(_) => match variable_name(value) {
+                Some(name) => self.environment_binding(&name),
+                None => CallEnv::Unknown,
             },
             _ => with_evaluated_call(value, |call| self.resolve_producer(call))
                 .unwrap_or(CallEnv::Unknown),

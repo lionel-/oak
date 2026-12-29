@@ -18,6 +18,8 @@ use aether_syntax::RCall;
 use aether_syntax::RFunctionDefinition;
 use biome_rowan::AstNode;
 use biome_rowan::TextRange;
+use oak_core::syntax_ext::Pipe;
+use oak_core::syntax_ext::RCallExt;
 pub(super) use observe::CallObservations;
 pub(super) use observe::ObservedFrame;
 pub(super) use observe::ObservedImport;
@@ -1016,7 +1018,8 @@ fn function_definition(call: &RCall, range: TextRange) -> Option<RFunctionDefini
 /// Each formal of `definition` with the site of its parameter and the
 /// actual `call` supplies for it, in the formals' order. `None` unless
 /// the parameter list is complete, has no default and no `...`, and the
-/// call supplies one value for each formal and nothing else.
+/// call supplies one value for each formal and nothing else. Also returns
+/// `None` if Oak can't place the input of a native pipe.
 fn supplied_formals(
     definition: &RFunctionDefinition,
     call: &RCall,
@@ -1031,10 +1034,14 @@ fn supplied_formals(
     }
     let signature = Signature::from_function(definition);
     let matched = match_arguments(&signature, call);
+    // Without the input of a native pipe, the match can look complete, as for
+    // `function(x, i)` and ``x |> `[`(_, 1)``.
+    let misses_native_input = matched.has_unplaced_input() && call.pipe() == Some(Pipe::Native);
     let all_placed = matched
         .arguments()
         .all(|argument| argument.formal.is_some() && argument.value.is_some());
-    if matched.is_rejected() ||
+    if misses_native_input ||
+        matched.is_rejected() ||
         matched.forwards_dots() ||
         matched.missing().next().is_some() ||
         !all_placed

@@ -4,9 +4,9 @@ use aether_syntax::RSyntaxNode;
 use biome_rowan::AstNode;
 use biome_rowan::WalkEvent;
 use oak_core::call::evaluated_call;
+use oak_core::call::head_name;
 use oak_core::call::CallView;
 use oak_core::syntax_ext::RCallExt;
-use oak_core::syntax_ext::RIdentifierExt;
 
 use crate::effects::QuoteHole;
 
@@ -69,8 +69,7 @@ fn evaluation_order(operands: Vec<AnyRExpression>, splice: Option<bool>) -> Vec<
     let mut ordered = Vec::with_capacity(operands.len());
     let mut rest = 0;
     for operand in operands {
-        if evaluated_call(&operand).is_some_and(|call| unquote_name(&call).as_deref() == Some(".."))
-        {
+        if evaluated_call(&operand).is_some_and(|call| head_name(&call).as_deref() == Some("..")) {
             ordered.insert(rest, operand);
             rest = ordered.len();
         } else {
@@ -80,22 +79,14 @@ fn evaluation_order(operands: Vec<AnyRExpression>, splice: Option<bool>) -> Vec<
     ordered
 }
 
-/// The escaped expression of a `.(foo)` unquote call, or a `..(foo)` splice
-/// unquote when `splice` is on, or `None` when `call` isn't one. bquote's
-/// unquote operator is the function `.`, and its splice unquote is `..`.
+/// The first argument of a call headed by the symbol `.`, or by `..` when
+/// `splice` is on. If `splice` is unknown, the `..()` hole is possible.
+/// Returns `None` without a matching head or a first argument value.
 fn unquote_hole(call: &RCall, splice: Option<bool>) -> Option<QuoteHole> {
-    let wrap = match (unquote_name(call)?.as_str(), splice) {
+    let wrap = match (head_name(call)?.as_str(), splice) {
         (".", _) | ("..", Some(true)) => QuoteHole::Eager,
         ("..", None) => QuoteHole::Possible,
         _ => return None,
     };
     call.argument_value(0).map(wrap)
-}
-
-/// The function that `call` calls, if it is a symbol.
-fn unquote_name(call: &RCall) -> Option<String> {
-    match call.function().ok()? {
-        AnyRExpression::RIdentifier(function) => Some(function.name_text()),
-        _ => None,
-    }
 }

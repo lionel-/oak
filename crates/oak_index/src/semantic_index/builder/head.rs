@@ -50,6 +50,17 @@ pub(super) fn assignment_name(target: &AnyRExpression) -> Option<(String, TextRa
     }
 }
 
+/// The variable that `expr` reads if it is an identifier. A bare `_` never reads
+/// the variable named `_`, whether Oak can place the input of its pipe or not.
+pub(crate) fn variable_name(expr: &AnyRExpression) -> Option<String> {
+    let AnyRExpression::RIdentifier(identifier) = expr else {
+        return None;
+    };
+    let name = identifier.name_text();
+    // Compare the name first, because `is_pipe_placeholder()` reads the tree.
+    (name != "_" || !is_pipe_placeholder(expr)).then_some(name)
+}
+
 /// Decode the binding name from [`assignment_target_root()`], including
 /// string targets. Returns `None` if the root is missing, is not a name, or
 /// cannot be decoded. Backtick names with escapes are undecodable here

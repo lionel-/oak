@@ -4,13 +4,11 @@
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRValue;
 use aether_syntax::RCall;
-use aether_syntax::RIdentifier;
 use biome_rowan::AstNode;
 use biome_rowan::TextRange;
 use oak_core::call::evaluated_call;
 use oak_core::call::CallView;
 use oak_core::syntax_ext::strip_parentheses;
-use oak_core::syntax_ext::RIdentifierExt;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
@@ -40,6 +38,7 @@ use crate::semantic_index::builder::control::LoopVisitor;
 use crate::semantic_index::builder::control::Scan;
 use crate::semantic_index::builder::control::Transfer;
 use crate::semantic_index::builder::effects_resolve::EffectSelection;
+use crate::semantic_index::builder::head::variable_name;
 use crate::semantic_index::builder::records::Actual;
 use crate::semantic_index::builder::records::ArgumentEffects;
 use crate::semantic_index::builder::written_names::frame_writes;
@@ -369,8 +368,8 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
             }
             this.scan_expression(value);
             match operand {
-                AnyRExpression::RIdentifier(identifier) if matches!(target, ResultUse::Operand) => {
-                    Some(this.operand_value(&identifier))
+                AnyRExpression::RIdentifier(_) if matches!(target, ResultUse::Operand) => {
+                    Some(this.operand_value(&operand))
                 },
                 _ => None,
             }
@@ -383,8 +382,10 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// value. The reader that consumes the value records the read (see
     /// `take_actual()` and `ScopeContext::visited_operand()`), so a visit
     /// whose value is discarded reads nothing.
-    fn operand_value(&self, identifier: &RIdentifier) -> FlowValue {
-        let name = identifier.name_text();
+    fn operand_value(&self, identifier: &AnyRExpression) -> FlowValue {
+        let Some(name) = variable_name(identifier) else {
+            return FlowValue::unknown();
+        };
         let value = within_value_budget(self.scan.bound_so_far.alias(&name, self.scan.visit.order));
         if self.can_store_result(ResultUse::Operand) {
             return value;

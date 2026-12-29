@@ -39,6 +39,7 @@ use crate::semantic_index::builder::effects_resolve::EffectSelection;
 use crate::semantic_index::builder::head::assignment_name;
 use crate::semantic_index::builder::head::assignment_root;
 use crate::semantic_index::builder::head::is_super_assignment;
+use crate::semantic_index::builder::head::variable_name;
 use crate::semantic_index::builder::records::replacement_root;
 use crate::semantic_index::builder::written_names::frame_writes;
 use crate::semantic_index::builder::SemanticIndexBuilder;
@@ -215,15 +216,17 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     /// An alias shares the binding's value and lookups.
     pub(super) fn assignment_value(&mut self, value: &AnyRExpression) -> FlowValue {
         match value {
-            AnyRExpression::RIdentifier(identifier) => {
-                let name = identifier.name_text();
-                let value = self.scan.bound_so_far.alias(&name, self.scan.visit.order);
+            AnyRExpression::RIdentifier(_) => {
+                let Some(name) = variable_name(value) else {
+                    return FlowValue::unknown();
+                };
+                let bound = self.scan.bound_so_far.alias(&name, self.scan.visit.order);
                 #[cfg(feature = "testing")]
-                if let FlowValue::Static(data) = &value {
+                if let FlowValue::Static(data) = &bound {
                     ScanBindings::new(self)
-                        .record_static_read(identifier.syntax().text_trimmed_range(), data.value());
+                        .record_static_read(value.syntax().text_trimmed_range(), data.value());
                 }
-                within_value_budget(value)
+                within_value_budget(bound)
             },
             AnyRExpression::RFunctionDefinition(function) if self.in_ordered_frame() => {
                 FlowValue::Function(KnownFunction {

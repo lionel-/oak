@@ -26,7 +26,6 @@ use biome_rowan::WalkEvent;
 use definitions::CallerExit;
 pub(super) use effects_apply::EmittedExports;
 pub(super) use effects_apply::EmittedFile;
-use oak_core::syntax_ext::is_pipe_placeholder;
 use oak_core::syntax_ext::AnyRSelectorExt;
 use oak_core::syntax_ext::AnyRStatementExt;
 use oak_core::syntax_ext::RBinaryExpressionExt;
@@ -44,6 +43,7 @@ use super::head::for_variable_name;
 use super::head::function_head;
 use super::head::is_super_assignment;
 use super::head::namespace_access_kind;
+use super::head::variable_name;
 use super::records::replacement_root;
 use super::records::ArgumentEffects;
 use super::records::CallRecord;
@@ -87,12 +87,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
     fn walk_expression_inner(&mut self, expr: &AnyRExpression) {
         match expr {
             AnyRExpression::RIdentifier(ident) => {
-                let name = ident.name_text();
-                // A bare `_` never reads the variable named `_`. Compare the
-                // name first, because `is_pipe_placeholder()` reads the tree.
-                if name == "_" && is_pipe_placeholder(expr) {
+                let Some(name) = variable_name(expr) else {
                     return;
-                }
+                };
                 let range = ident.syntax().text_trimmed_range();
                 self.add_use(&name, range, UseKind::Value);
             },
