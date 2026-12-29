@@ -200,13 +200,15 @@ impl From<ArgumentUse> for CallHead {
 
 pub(super) fn bare_head(expr: &AnyRExpression, kind: UseKind) -> CallHead {
     let spelling = match expr {
-        // The `_` of a pipe isn't a name.
-        expr if is_pipe_placeholder(expr) => None,
         AnyRExpression::RIdentifier(ident) => identifier_spelling(ident),
         AnyRExpression::AnyRValue(AnyRValue::RStringValue(string)) => string_spelling(string),
         _ => None,
     };
     match spelling {
+        // The `_` of a pipe isn't a name.
+        Some(Spelling::Name(name)) if &*name == "_" && is_pipe_placeholder(expr) => {
+            CallHead::Dynamic
+        },
         Some(Spelling::Name(name)) => CallHead::Bare {
             name,
             range: expr.syntax().text_trimmed_range(),

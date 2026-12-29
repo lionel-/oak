@@ -86,11 +86,13 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
     fn walk_expression_inner(&mut self, expr: &AnyRExpression) {
         match expr {
-            // A bare `_` never reads the variable named `_`.
-            expr if is_pipe_placeholder(expr) => {},
-
             AnyRExpression::RIdentifier(ident) => {
                 let name = ident.name_text();
+                // A bare `_` never reads the variable named `_`. Compare the
+                // name first, because `is_pipe_placeholder()` reads the tree.
+                if name == "_" && is_pipe_placeholder(expr) {
+                    return;
+                }
                 let range = ident.syntax().text_trimmed_range();
                 self.add_use(&name, range, UseKind::Value);
             },
