@@ -33,7 +33,6 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use aether_syntax::RCall;
-use oak_core::syntax_ext::RCallExt;
 use oak_db::Db;
 use oak_db::DotsSite;
 use oak_db::FunctionId;
@@ -93,11 +92,13 @@ pub enum Unresolved {
     /// `h(x) <- v` calls `h<-` and not `h()`. `h(x)[1] <- v` calls both, and
     /// only `h()` is followed.
     Callee,
-    /// Oak doesn't match the written arguments of a pipe stage, which can get
-    /// an argument that isn't written, or of a call that an assignment modifies
-    /// without calling the getter. In `h(x) <- v`, only `h<-` runs. In
-    /// `h(...)[1] <- v`, the interpreter fails before either function runs,
-    /// although compiled code can run both (see [`Replacement::Fails`]).
+    /// Oak matches no arguments when it can't place a pipe input, as in any
+    /// stage of `%>%` (see [`CallArguments::has_unplaced_input()`]).
+    ///
+    /// It also matches none when an assignment doesn't call the getter.
+    /// In `h(x) <- v`, only `h<-` runs. In `h(...)[1] <- v`, the interpreter
+    /// fails before either function runs, although compiled code can run both
+    /// (see [`Replacement::Fails`]).
     ImplicitInput,
     /// An assignment may modify the call, as in `` `<-`(h(x), v) `` (see
     /// [`Replacement::Possible`]). Oak can't tell whether `h()` or `h<-` gets
@@ -206,7 +207,8 @@ pub struct ForwardedCall<'db> {
 #[derive(Clone)]
 pub struct WrapperMatch<'a, 'db> {
     pub wrapper: FunctionId<'db>,
-    /// Indexed as the outer call is written.
+    /// Indexed in the order R supplies the arguments of the outer call. In
+    /// `x |> relay(y)`, `x` is at index 0 and `y` at index 1.
     pub arguments: ArgumentMap,
     /// In source order of the sites. Empty if the wrapper rejects the outer
     /// call, because no site then runs. A receiver that rejects its arguments
@@ -220,9 +222,9 @@ pub struct ReceiverMatch<'a, 'db> {
     pub site: &'a ForwardingSite<'db>,
     pub receiver: FunctionId<'db>,
     /// Indexed by position in the expanded list, which isn't a position in
-    /// either written call. See [`Self::sources`].
+    /// the arguments of either call. See [`Self::sources`].
     pub arguments: ArgumentMap,
-    /// Where each expanded argument is written. The receivers of one site share
+    /// Where each expanded argument comes from. The receivers of one site share
     /// this list.
     pub sources: Rc<[ArgumentSource]>,
 }
@@ -231,8 +233,9 @@ pub struct ReceiverMatch<'a, 'db> {
 /// signature, or to both, for [`ForwardedCall::matches_with()`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Substitution<'a, 'db> {
-    /// The new names of named arguments, by index in the outer call. An index
-    /// of any other argument has no effect.
+    /// The new names of named arguments, by index in the arguments that R
+    /// supplies to the outer call ([`ForwardedCall::arguments()`]). An index of
+    /// any other argument has no effect.
     ///
     /// These names, and those in `signature`, are as R reads them. A backslash
     /// in one is a character of the name, not an escape.
@@ -362,8 +365,8 @@ impl<'db> ForwardingSite<'db> {
         }
     }
 
-    /// This call's part of [`Wrapper::match_size()`]. Count every written
-    /// argument, including each `...`, and assume that each splice also
+    /// This call's part of [`Wrapper::match_size()`]. Count every argument
+    /// of the call, including each `...`, and assume that each splice also
     /// supplies all the `outer` arguments.
     fn match_size(&self, db: &'db dyn Db, outer: ArgumentCount) -> MatchSize {
         let Some(written) = &self.arguments else {
@@ -447,8 +450,8 @@ impl<'db> ForwardedCall<'db> {
         self.wrappers.iter().flat_map(|wrapper| &wrapper.sites)
     }
 
-    /// How the arguments as written match each function that the outer call may
-    /// run, and its receivers.
+    /// How the arguments of the outer call match each function that it may run,
+    /// and the receivers of that function.
     ///
     /// If the calls run these functions, R matches the arguments this way. A
     /// match that R rejects is included (see [`ArgumentMap::is_rejected()`]).
@@ -494,8 +497,9 @@ impl<'db> ForwardedCall<'db> {
     /// The route of the arguments when Oak can show there is no other one.
     ///
     /// The type of each head must be exactly one source function, and the
-    /// wrapper's whole body must be the call to the receiver (see
-    /// [`DotsSite::is_whole_function`]). Oak must have resolved everything at
+    /// wrapper's body must consist of the call to the receiver, possibly
+    /// written as a native pipe (see [`DotsSite::is_whole_function`]).
+    /// Oak must have resolved everything at
     /// both calls, the receiver can't be the wrapper itself, and R must accept
     /// both matches.
     pub fn complete_route(&self) -> Option<CompleteRoute<'_, 'db>> {
@@ -615,8 +619,12 @@ impl<'db> CallFacts<'db> {
             unresolved.push(Unresolved::Signature);
         }
 
-        let has_implicit_input = call.is_piped() || !calls_head;
-        let mut arguments = CallArguments::new(call).filter(CallArguments::is_readable);
+        let arguments = CallArguments::new(call);
+        let has_unplaced_input = arguments
+            .as_ref()
+            .is_some_and(CallArguments::has_unplaced_input);
+        let has_implicit_input = has_unplaced_input || !calls_head;
+        let mut arguments = arguments.filter(CallArguments::is_readable);
         // R ignores the first argument's name when it matches the getter, even
         // though `sys.call()` and `match.call()` show it in compiled code.
         if replacement == Some(Replacement::GetterAndSetter) {

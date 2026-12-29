@@ -5,6 +5,7 @@ use aether_syntax::RSyntaxNode;
 use biome_rowan::AstNode;
 use biome_rowan::AstNodeList;
 use biome_rowan::AstSeparatedList;
+use oak_core::call::evaluated_call;
 use oak_core::call::ArgumentView;
 use oak_core::call::CallView;
 use oak_core::identifier::is_dot_dot_n;
@@ -74,8 +75,10 @@ pub struct DotsSite<'db> {
     /// `h()` in `function(x = h(...), ...)`, because it binds the parameters
     /// in order.
     pub is_bound: bool,
-    /// Whether the call is the whole body of the function, optionally in
-    /// braces, and nothing else in the function can read `...`:
+    /// Whether the function body consists of this call, optionally in braces,
+    /// and nothing else in the function can read `...`. A native pipe whose
+    /// input Oak can place counts as the corresponding call, so `... |> h()`
+    /// counts as `h(...)`.
     ///
     /// - The head of the call is a plain or qualified name.
     /// - Exactly one of the arguments is a `...`.
@@ -200,9 +203,7 @@ fn whole_function_call(function: &RFunctionDefinition) -> Option<RCall> {
         },
         body => body,
     };
-    let AnyRExpression::RCall(call) = body else {
-        return None;
-    };
+    let call = evaluated_call(&body)?;
     if !matches!(
         call.function().ok()?,
         AnyRExpression::RIdentifier(_) | AnyRExpression::RNamespaceExpression(_)

@@ -605,39 +605,95 @@ fn test_unplaced_inputs_stay_uncertain() {
 }
 
 /// R takes the input of these calls for the `_`, but Oak doesn't place it. The
-/// operands are visited like those of another operator, and `_` is a use.
+/// operands are visited like those of another operator.
 #[test]
 fn test_extraction_calls_visit_the_operands_of_the_pipe() {
     for head in ["[", "[[", "$", "@"] {
         let code = format!("x |> `{head}`(_, i)");
-        let index = build(&code);
-        let file = ScopeId::from(0);
-        let symbols = index.symbols(file);
-        let found: Vec<_> = index
-            .uses(file)
-            .iter()
-            .map(|(_, site)| symbols.symbol(site.symbol()).name())
-            .collect();
-        assert_eq!((&code, found), (&code, vec!["x", head, "_", "i"]));
+        assert_eq!((&code, used(&code)), (&code, names(&["x", head, "i"])));
     }
 }
 
+/// The names of the uses at file scope, in the order of the walk.
+fn used(code: &str) -> Vec<String> {
+    let index = build(code);
+    let file = ScopeId::from(0);
+    let symbols = index.symbols(file);
+    index
+        .uses(file)
+        .iter()
+        .map(|(_, site)| symbols.symbol(site.symbol()).name().to_string())
+        .collect()
+}
+
+fn names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| name.to_string()).collect()
+}
+
+/// A bare `_` isn't a name. Backticks make it an identifier, and the string
+/// `"_"` can name a function in a call head or a lookup by name.
 #[test]
 fn test_placeholder_is_not_a_use() {
-    for (code, names) in [
+    for (code, expected) in [
         ("x |> f(a, b = _)", &["f", "a", "x"][..]),
         ("x |> f(a)", &["f", "x", "a"]),
         ("f(a, b = x)", &["f", "a", "x"]),
+        ("x |> _$a", &["x"]),
+        ("x |> _@a", &["x"]),
+        ("x |> _[i]", &["x", "i"]),
+        ("x |> _[[i]]", &["x", "i"]),
+        ("x |> _[`_`]", &["x", "_"]),
+        ("x |> _$a[i]", &["x", "i"]),
+        // R rejects a bare `_` in these places.
+        ("x |> g(_)", &["x", "g"]),
+        ("x |> g(`_`)", &["g", "x", "_"]),
+        ("g(_)", &["g"]),
+        ("_()", &[]),
+        ("(_)()", &[]),
+        ("`_`()", &["_"]),
+        ("'_'()", &["_"]),
+        ("(`_`)()", &["_"]),
+        // For `lapply()`'s `FUN`, Oak records a possible function lookup
+        // alongside an identifier's value read. A string has only the lookup.
+        ("lapply(x, _)", &["lapply", "x"]),
+        ("lapply(x, `_`)", &["lapply", "x", "_", "_"]),
+        ("lapply(x, '_')", &["lapply", "x", "_"]),
+        ("_ + 1", &[]),
     ] {
+        assert_eq!((code, used(code)), (code, names(expected)));
+    }
+}
+
+/// Outside a valid pipe, R rejects a bare `_` at the root of an assignment
+/// target. Air parses it as an identifier, but Oak records no definition there.
+#[test]
+fn test_replacement_of_a_placeholder_binds_nothing() {
+    let definitions = |code: &str| -> Vec<String> {
         let index = build(code);
         let file = ScopeId::from(0);
         let symbols = index.symbols(file);
-        let found: Vec<_> = index
-            .uses(file)
+        index
+            .definitions(file)
             .iter()
-            .map(|(_, site)| symbols.symbol(site.symbol()).name())
-            .collect();
-        assert_eq!((code, found.as_slice()), (code, names));
+            .map(|(_, definition)| symbols.symbol(definition.symbol()).name().to_string())
+            .collect()
+    };
+    for (code, uses, bound) in [
+        ("_[1] <- 7", &[][..], &[][..]),
+        ("7 -> _$a", &[], &[]),
+        ("names(_)[2] <- 7", &["names"], &[]),
+        ("_ |> names() <- 7", &["names"], &[]),
+        ("_[1] <<- 7", &[], &[]),
+        ("`_`[1] <- 7", &["_"], &["_"]),
+        ("names(`_`)[2] <- 7", &["names", "_"], &["_"]),
+        // Known gap. R modifies `x` in both assignments. Oak doesn't place
+        // the input of an extraction, so it records the read but not the
+        // replacement definition of `x`.
+        ("x |> _[1] <- 7", &["x"], &[]),
+        ("x |> _[`_`] <- 7", &["x", "_"], &[]),
+    ] {
+        assert_eq!((code, used(code)), (code, names(uses)));
+        assert_eq!((code, definitions(code)), (code, names(bound)));
     }
 }
 

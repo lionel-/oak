@@ -9,6 +9,7 @@ use biome_rowan::AstNode;
 use biome_rowan::TextRange;
 use oak_core::call::evaluated_call;
 use oak_core::call::CallView;
+use oak_core::syntax_ext::is_pipe_placeholder;
 use oak_core::syntax_ext::modified_expression;
 use rustc_hash::FxHashMap;
 use url::Url;
@@ -294,10 +295,11 @@ impl Actual {
 /// Consumers resolve preceding bindings through the root's use, so the
 /// walk must record that use while evaluating the target and store it, with
 /// its scope, in the definition. String roots such as `"x"[1] <- v` are
-/// errors in R. Each call on the path to the root must
-/// evaluate its first argument in the current frame, either as an ordinary
-/// argument or through eager `evalq()`. `quote(x)[1] <- v` hides the root,
-/// while `local(x)[1] <- v` evaluates it in a child scope.
+/// errors in R. Each call on the path to the root must evaluate its first
+/// argument in the current frame, either as an ordinary argument or through
+/// eager `evalq()`. `quote(x)[1] <- v` hides the root, while `local(x)[1] <- v`
+/// evaluates it in a child scope. The `_` in `_[1] <- v`, which R rejects,
+/// isn't a use.
 ///
 /// Inspect `target` after the scan records its argument effects and before
 /// the walk consumes them in `take_call_record()`.
@@ -318,6 +320,7 @@ pub(in crate::semantic_index::builder) fn replacement_root(
         }
     }
     match modified {
+        placeholder if is_pipe_placeholder(&placeholder) => None,
         AnyRExpression::RIdentifier(root) => Some(root),
         _ => None,
     }

@@ -19,6 +19,7 @@ use biome_rowan::TextSize;
 use biome_rowan::TokenText;
 use oak_core::string::decode_string;
 use oak_core::syntax_ext::assignment_target_root;
+use oak_core::syntax_ext::is_pipe_placeholder;
 use oak_core::syntax_ext::strip_parentheses;
 use oak_core::syntax_ext::RIdentifierExt;
 use smallvec::SmallVec;
@@ -199,6 +200,8 @@ impl From<ArgumentUse> for CallHead {
 
 pub(super) fn bare_head(expr: &AnyRExpression, kind: UseKind) -> CallHead {
     let spelling = match expr {
+        // The `_` of a pipe isn't a name.
+        expr if is_pipe_placeholder(expr) => None,
         AnyRExpression::RIdentifier(ident) => identifier_spelling(ident),
         AnyRExpression::AnyRValue(AnyRValue::RStringValue(string)) => string_spelling(string),
         _ => None,

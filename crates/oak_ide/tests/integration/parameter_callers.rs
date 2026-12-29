@@ -17,6 +17,7 @@ use salsa::Setter;
 use crate::support::add_library_package;
 use crate::support::add_workspace_package;
 use crate::support::edit_pairs;
+use crate::support::edit_ranges;
 use crate::support::edited_text;
 use crate::support::install_workspace_package_files;
 use crate::support::offset_of;
@@ -569,7 +570,6 @@ fn test_rename_checks_the_arguments_beside_dots() {
     let set = "could abbreviate a different set of parameters.";
     let gains = "could supply the renamed parameter instead of `...`.";
     let loses = "could supply `...` instead of the renamed parameter.";
-    let piped = "is in a pipe stage, which can receive arguments that aren't written in the call.";
     let rows: &[(&str, &str, &str, Option<String>)] = &[
         // R ignores the name given to `...`, however `...` is spelled.
         (EXAMPLE, "h(...)", "size", None),
@@ -591,8 +591,8 @@ fn test_rename_checks_the_arguments_beside_dots() {
         (EXAMPLE, "... %>% h()", "size", None),
         // A string isn't `...`, and a backticked `_` isn't the placeholder.
         (EXAMPLE, "h('...'); h(junk = '...'); '...' |> h()", "size", None),
-        (EXAMPLE, "'...' |> h(width = _)", "size", Some(format!("`width =` at test.R:2:31 {piped}"))),
-        (EXAMPLE, "... |> h(width = `_`)", "size", Some(format!("`width =` at test.R:2:29 {piped}"))),
+        (EXAMPLE, "'...' |> h(size = _)", "size", Some("`size =` at test.R:2:31 would supply the renamed parameter instead of `...`.".to_string())),
+        (EXAMPLE, "... |> h(width = `_`)", "size", Some(format!("`width =` at test.R:2:29 {loses}"))),
         // R rejects the empty name, but Oak ignores any name on forwarded
         // `...`, so it doesn't block the rename.
         (EXAMPLE, "h('' = ...)", "size", None),
@@ -605,9 +605,9 @@ fn test_rename_checks_the_arguments_beside_dots() {
         (EXAMPLE, "h(..., size = 10)", "size", Some(format!("`size =` at test.R:2:27 {gains}"))),
         (EXAMPLE, "h(width = `...`, size = 3)", "size", Some(format!("`size =` at test.R:2:37 {gains}"))),
         (EXAMPLE, "h(junk = ..., w = 3)", "size", Some(format!("`w =` at test.R:2:34 {loses}"))),
-        (EXAMPLE, "... |> h(width = 3)", "size", Some(format!("`width =` at test.R:2:29 {piped}"))),
-        (EXAMPLE, "... |> h(w = 2)", "wide", Some(format!("`w =` at test.R:2:29 {piped}"))),
-        (EXAMPLE, "... |> h(width = _, size = 3)", "size", Some(format!("`size =` at test.R:2:40 {piped}"))),
+        (EXAMPLE, "... |> h(width = 3)", "size", Some(format!("`width =` at test.R:2:29 {loses}"))),
+        (EXAMPLE, "... |> h(w = 2)", "wide", None),
+        (EXAMPLE, "... |> h(width = _, size = 3)", "size", Some(format!("`size =` at test.R:2:40 {gains}"))),
         (
             EXAMPLE,
             "h(obj, width = 2, ...)[1] <- 3",
@@ -723,13 +723,6 @@ fn test_rename_of_a_repeated_parameter() {
     );
 }
 
-/// `h(obj, w = 2)` supplies `width` by a partial name before and after.
-#[test]
-#[ignore = "rename refuses every pipe stage with a relevant name, without matching the piped argument"]
-fn test_rename_keeps_a_pipe_stage_that_matches_alike() {
-    assert_eq!(blocker(EXAMPLE, "obj |> h(w = 2)", "wide"), None);
-}
-
 /// Oak checks calls that may run `h()` but edits argument names only when
 /// the call head has exactly the type of `h()`.
 #[test]
@@ -816,13 +809,18 @@ fn test_rename_finds_the_calls_of_the_function() {
         ("h(= 2)", Calls::Refused("test.R:2:1")),
         ("h(width = 1, 2 3)", Calls::Refused("test.R:2:1")),
         ("unknown(1", Calls::Same),
-        // A pipe stage and a replacement target can receive arguments that
-        // aren't written in the call.
+        // When Oak can place the input, it checks the stage like an
+        // ordinary call.
         ("obj |> h(height = 2)", Calls::Same),
         ("1 |> h(junk = _)", Calls::Same),
-        ("1 |> h(width = 2)", Calls::Refused("test.R:2:8")),
-        ("1 |> h(width = _)", Calls::Refused("test.R:2:8")),
+        ("1 |> h(width = 2)", Calls::Edited("1 |> h(size = 2)")),
+        ("1 |> h(width = _)", Calls::Edited("1 |> h(size = _)")),
+        // Oak doesn't know where these inputs go, and doesn't check the calls
+        // that an assignment modifies.
+        ("1 |> h(_, width = 2)", Calls::Refused("test.R:2:11")),
+        ("1 %>% h(width = 2)", Calls::Refused("test.R:2:9")),
         ("1 %>% h(size = 2)", Calls::Refused("test.R:2:9")),
+        ("1 %>% h(height = 2)", Calls::Same),
         (
             "h(width = 1) |> print()",
             Calls::Edited("h(size = 1) |> print()"),
@@ -885,8 +883,8 @@ fn test_rename_finds_the_calls_of_the_function() {
     }
 
     assert_eq!(
-        blocker(EXAMPLE, "1 |> h(width = 2)", "size").as_deref(),
-        Some("`width` to `size`: `width =` at test.R:2:8 is in a pipe stage, which can receive arguments that aren't written in the call.")
+        blocker(EXAMPLE, "1 %>% h(width = 2)", "size").as_deref(),
+        Some("`width` to `size`: `width =` at test.R:2:9 is in a pipe stage, which can receive arguments that aren't written in the call.")
     );
     assert_eq!(
         blocker(EXAMPLE, "h(obj, width = 2)[1] <- 3", "size").as_deref(),
@@ -2585,26 +2583,844 @@ fn test_rename_edits_callers_of_a_wrapper_in_another_file() {
     );
 }
 
-/// Known gap. Oak should refuse both renames. It doesn't follow the arguments
-/// when either the call to `relay()` or the call to `h()` takes piped input. In
-/// both cases, R gives `width` the value 10 and `height` the value 0 before the
-/// rename. Afterwards, `size` gets 0 and `height` keeps its default of 2.
+/// Known gap. Oak should refuse these renames. It doesn't follow the arguments
+/// when the call to `relay()` or the call to `h()` takes an input from
+/// magrittr's `%>%`. In the first two rows, R gives `width` the value 10 and
+/// `height` the value 0 before the rename. Afterwards, `size` gets 0 and
+/// `height` keeps its default of 2.
+///
+/// Oak also can't place the input of `` 0 |> `[`(_, ...) ``. Here `` `[` ``
+/// is an alias for `h()`. After the rename, `width = 10` goes to `...` and
+/// `0` supplies `size` by position, so the call returns 0 instead of 10.
 #[test]
-fn test_rename_ignores_a_pipe_and_a_wrapper_is_a_known_gap() {
+fn test_rename_ignores_an_unplaced_input_and_a_wrapper_is_a_known_gap() {
     check_forwarding(&[
         (
             EXAMPLE,
-            "relay <- function(...) h(...)\n0 |> relay(width = 10)",
+            "relay <- function(...) h(...)\n0 %>% relay(width = 10)",
             "size",
             Calls::Same,
         ),
         (
             EXAMPLE,
-            "relay <- function(...) 0 |> h(...)\nrelay(width = 10)",
+            "relay <- function(...) 0 %>% h(...)\nrelay(width = 10)",
+            "size",
+            Calls::Same,
+        ),
+        (
+            EXAMPLE,
+            "`[` <- h\nrelay <- function(...) 0 |> `[`(_, ...)\nrelay(width = 10)",
             "size",
             Calls::Same,
         ),
     ]);
+}
+
+/// R parses ``3 |> `[`(_, width = 1)`` as `` `[`(3, width = 1) ``. Oak can't
+/// place the input, so it refuses to rename `width` even when `` `[` `` is
+/// an alias for `h()`.
+#[test]
+fn test_rename_refuses_an_extraction_call_with_a_placeholder() {
+    for head in ["[", "[[", "$", "@"] {
+        let calls = format!("`{head}` <- h\n3 |> `{head}`(_, width = 1)");
+        let column = 12 + head.len();
+        let reason = format!("`width =` at test.R:3:{column} is in a pipe stage, which can receive arguments that aren't written in the call.");
+        check_forwarding(&[(EXAMPLE, &calls, "size", Calls::Refused(&reason))]);
+    }
+}
+
+/// Check that renaming `width` from its declaration or its use in `h()` gives
+/// the same result. On success, the edits outside `h()` must be exactly the
+/// names marked with `^`. On refusal, return the reason with each location
+/// replaced by the argument name or call head there.
+fn check_marked(formals: &str, marked: &str, new_name: &str) -> Result<(), String> {
+    let calls = marked.replace('^', "");
+    let header = format!("h <- function({formals}) width\n");
+    let mut db = OakDatabase::new();
+    let source = format!("{header}{calls}\n");
+    let file = upsert(&mut db, "test.R", &source);
+    let start = |site: Option<usize>| TextSize::from(site.unwrap() as u32);
+    let sites = [header.find("width"), header.rfind("width")]
+        .map(|site| TextRange::at(start(site), TextSize::from(5)));
+    let [formal, body] = sites.map(|site| {
+        // The full search can give more reasons for a name written in the
+        // wrapper, so compare the edits and whether it refuses.
+        let [filtered, full] = [true, false].map(|filter| {
+            let calls = parameter_rename_calls(&db, file, site.start(), new_name, filter).unwrap();
+            let refuses = calls.iter().any(Result::is_err);
+            let names: Vec<_> = calls.into_iter().filter_map(Result::ok).collect();
+            (names, refuses)
+        });
+        assert_eq!((marked, filtered), (marked, full));
+
+        let mut edits = rename(&db, file, site.start(), new_name)
+            .map(|edits| edit_ranges(&edits))
+            .map_err(|err| err.to_string())?;
+        edits.sort_by_key(|range| range.start());
+        Ok::<_, String>(edits)
+    });
+    assert_eq!((marked, &formal), (marked, &body));
+
+    let token = |at: usize| -> &str {
+        let rest = &source[at..];
+        let end = rest.find([' ', '(']).unwrap();
+        &rest[..end]
+    };
+    let edits = formal.map_err(|message| {
+        let words = message.split(' ').map(|word| {
+            let Some(location) = word.strip_prefix("test.R:") else {
+                return word.to_string();
+            };
+            let number = location.trim_end_matches([',', '.']);
+            let (line, column) = number.split_once(':').unwrap();
+            let line: usize = line.parse().unwrap();
+            let column: usize = column.parse().unwrap();
+            let before = source.split_inclusive('\n').take(line - 1);
+            let start: usize = before.map(str::len).sum();
+            let name = token(start + column - 1);
+            format!("<{name}>{}", &location[number.len()..])
+        });
+        words.collect::<Vec<_>>().join(" ")
+    })?;
+
+    let marks = marked.match_indices('^').enumerate();
+    let mut expected: Vec<TextRange> = marks
+        .map(|(count, (at, _))| {
+            let at = header.len() + at - count;
+            TextRange::at(TextSize::from(at as u32), TextSize::of(token(at)))
+        })
+        .collect();
+    expected.splice(0..0, sites);
+    assert_eq!((marked, edits), (marked, expected));
+    Ok(())
+}
+
+/// Each row gives the formals of `h()`, a program with pipes, its counterpart
+/// with ordinary calls, the new name of `width` and the reason to refuse, if
+/// any. The `^` marks the names to edit. Both programs must give the same
+/// answer.
+fn check_pairs(rows: &[(&str, &str, &str, &str, Option<&str>)]) {
+    for (formals, piped, ordinary, new_name, reason) in rows {
+        let expected = match reason {
+            Some(reason) => Err(format!("Can't rename `width` to `{new_name}`: {reason}")),
+            None => Ok(()),
+        };
+        for program in [piped, ordinary] {
+            assert_eq!(
+                (program, check_marked(formals, program, new_name)),
+                (program, expected.clone())
+            );
+        }
+    }
+}
+
+/// Prefix each program of `rows` with `setup`.
+fn check_pairs_after(setup: &str, rows: &[(&str, &str, &str, &str, Option<&str>)]) {
+    for (formals, piped, ordinary, new_name, reason) in rows {
+        let [piped, ordinary] = [piped, ordinary].map(|program| format!("{setup}{program}"));
+        check_pairs(&[(formals, &piped, &ordinary, new_name, *reason)]);
+    }
+}
+
+/// The tag to edit stays beside the `_`, wherever the input is written.
+#[test]
+fn test_rename_checks_a_pipe_into_the_function() {
+    let loses = "`width =` at <width> would supply `...` instead of the renamed parameter.";
+    check_pairs(&[
+        (
+            EXAMPLE,
+            "0 |> h(^width = 10)",
+            "h(0, ^width = 10)",
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "10 |> h(0, ^width = _)",
+            "h(0, ^width = 10)",
+            "size",
+            None,
+        ),
+        (EXAMPLE, "10 |> h(^wid = _)", "h(^wid = 10)", "size", None),
+        (
+            EXAMPLE,
+            "10 |> h(^'width' = _)",
+            "h(^'width' = 10)",
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "10 |> h(^`width` = _)",
+            "h(^`width` = 10)",
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "width |> h(^width = _)",
+            "h(^width = width)",
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "f <- function(width) width |> h(^width = _)",
+            "f <- function(width) h(^width = width)",
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "0 |> h(^width = 1) |> h(^w = 2)",
+            "h(h(0, ^width = 1), ^w = 2)",
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "0 |> # zero\n  print() |> # shown\n  h(\n    3, # height\n    ^width = _ # input\n  )",
+            "h(\n    3, # height\n    ^width = print(0) # input\n  )",
+            "size",
+            None,
+        ),
+        (EXAMPLE, "0 |> h(^w = 10)", "h(0, ^w = 10)", "wide", None),
+        (
+            EXAMPLE,
+            "10 |> h(size = _)",
+            "h(size = 10)",
+            "size",
+            Some("`size =` at <size> would supply the renamed parameter instead of `...`."),
+        ),
+        (
+            EXAMPLE,
+            "0 |> h(width = 1, width = _)",
+            "h(width = 1, width = 0)",
+            "size",
+            Some(loses),
+        ),
+        (
+            EXAMPLE,
+            "h(width = 1); 0 |> h(size = 3)",
+            "h(width = 1); h(0, size = 3)",
+            "size",
+            Some("`size =` at <size> would supply the renamed parameter instead of `...`."),
+        ),
+        (
+            EXAMPLE,
+            "other <- function(width) 1; f <- if (k) h else other; 0 |> f(width = 10)",
+            "other <- function(width) 1; f <- if (k) h else other; f(0, width = 10)",
+            "size",
+            Some(loses),
+        ),
+        // `width = 10` takes the only parameter, so R rejects `0` as unused.
+        (
+            "width = 1",
+            "0 |> h(width = 10)",
+            "h(0, width = 10)",
+            "size",
+            Some("`width =` at <width> would not match any parameter."),
+        ),
+        (
+            EXAMPLE,
+            r"0 |> h(`\x77idth` = _)",
+            r"h(`\x77idth` = 0)",
+            "size",
+            Some(r"Oak can't tell how R reads the argument name `\x77idth` at <`\x77idth`>."),
+        ),
+        (
+            EXAMPLE,
+            "quote(0 |> h(width = 10))",
+            "quote(h(0, width = 10))",
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "bquote(.(0 |> h(^width = 10)))",
+            "bquote(.(h(0, ^width = 10)))",
+            "size",
+            None,
+        ),
+    ]);
+}
+
+#[test]
+fn test_rename_checks_a_pipe_into_a_wrapper() {
+    let loses = "`width =` at <width> would supply `...` instead of the renamed parameter when the call at <h> passes it on.";
+    let gains = "`size =` at <size> would supply the renamed parameter instead of `...` when the call at <h> passes it on.";
+    check_pairs_after(RELAY, &[
+        (EXAMPLE, "0 |> relay(^width = 10)", "relay(0, ^width = 10)", "size", None),
+        (EXAMPLE, "10 |> relay(0, ^width = _)", "relay(0, ^width = 10)", "size", None),
+        (EXAMPLE, "10 |> relay(^w = _)", "relay(^w = 10)", "size", None),
+        (EXAMPLE, "0 |> relay(^w = 10)", "relay(0, ^w = 10)", "wide", None),
+        (EXAMPLE, "10 |> relay(^'wid' = _, 0)", "relay(^'wid' = 10, 0)", "size", None),
+        (EXAMPLE, "width |> relay(^width = _)", "relay(^width = width)", "size", None),
+        (EXAMPLE, "10 |> relay(0)", "relay(10, 0)", "size", None),
+        (
+            EXAMPLE,
+            "0 |> relay(^width = 1) |> print() |> relay(3, ^w = _)",
+            "relay(3, ^w = print(relay(0, ^width = 1)))",
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "10 |> # input\n  relay( # call\n    0,\n    ^width = _\n  )",
+            "relay( # call\n    0,\n    ^width = 10\n  )",
+            "size",
+            None,
+        ),
+        (EXAMPLE, "a <- relay; 0 |> a(^width = 10)", "a <- relay; a(0, ^width = 10)", "size", None),
+        (EXAMPLE, "0 |> relay(size = 10)", "relay(0, size = 10)", "size", Some(gains)),
+        (EXAMPLE, "10 |> relay(size = _)", "relay(size = 10)", "size", Some(gains)),
+        (
+            EXAMPLE,
+            "relay(width = 1); 0 |> relay(size = 10)",
+            "relay(width = 1); relay(0, size = 10)",
+            "size",
+            Some(gains),
+        ),
+        (
+            EXAMPLE,
+            "0 |> relay(width = 1, width = _)",
+            "relay(width = 1, width = 0)",
+            "size",
+            Some("R rejects the arguments of the call at <h> when it passes on `width =` at <width>, so Oak can't check it."),
+        ),
+        (
+            WEIGHT,
+            "0 |> relay(w = 10)",
+            "relay(0, w = 10)",
+            "size",
+            Some("R rejects the arguments of the call at <h> when it passes on `w =` at <w>, so Oak can't check it."),
+        ),
+        (
+            EXAMPLE,
+            r"0 |> relay(`\x77idth` = 10)",
+            r"relay(0, `\x77idth` = 10)",
+            "size",
+            Some(r"Oak can't tell how R reads the argument name `\x77idth` at <`\x77idth`>."),
+        ),
+        (
+            EXAMPLE,
+            "f <- if (k) relay else unknown(); 0 |> f(width = 10)",
+            "f <- if (k) relay else unknown(); f(0, width = 10)",
+            "size",
+            Some(loses),
+        ),
+        // The caller passes on a `...` of its own.
+        (
+            EXAMPLE,
+            "user <- function(...) ... |> relay(width = 10)",
+            "user <- function(...) relay(..., width = 10)",
+            "size",
+            Some(loses),
+        ),
+        (
+            EXAMPLE,
+            "user <- function(...) ... |> relay(w = 10)",
+            "user <- function(...) relay(..., w = 10)",
+            "wide",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "user <- function(...) ... |> relay(3, width = _)",
+            "user <- function(...) relay(3, width = ...)",
+            "size",
+            None,
+        ),
+    ]);
+
+    // The body of `user()` calls `relay()` before its definition in the file.
+    check_pairs(&[
+        (
+            EXAMPLE,
+            "user <- function() 10 |> relay(0, ^width = _)\nrelay <- function(...) h(...)",
+            "user <- function() relay(0, ^width = 10)\nrelay <- function(...) h(...)",
+            "size",
+            None,
+        ),
+        // The wrapper can keep `width` or take the proposed `size` instead,
+        // either exactly or as an abbreviation of `sizes`.
+        (
+            EXAMPLE,
+            "relay <- function(width = 0, ...) h(...)\n10 |> relay(0, width = _)",
+            "relay <- function(width = 0, ...) h(...)\nrelay(0, width = 10)",
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "relay <- function(size = 0, ...) h(...)\n0 |> relay(width = 10)",
+            "relay <- function(size = 0, ...) h(...)\nrelay(0, width = 10)",
+            "size",
+            Some(loses),
+        ),
+        (
+            EXAMPLE,
+            "relay <- function(sizes = 0, ...) h(...)\n10 |> relay(width = _)",
+            "relay <- function(sizes = 0, ...) h(...)\nrelay(width = 10)",
+            "size",
+            Some(loses),
+        ),
+        // The input supplies a parameter of the wrapper.
+        (
+            EXAMPLE,
+            "relay <- function(x, ...) h(x, ...)\n0 |> relay(^width = 10)",
+            "relay <- function(x, ...) h(x, ...)\nrelay(0, ^width = 10)",
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "relay <- function(...) { h(...); unknown(...) }\n0 |> relay(width = 10)",
+            "relay <- function(...) { h(...); unknown(...) }\nrelay(0, width = 10)",
+            "size",
+            Some(loses),
+        ),
+    ]);
+}
+
+/// Formals of `h()`, formals of the wrapper, its piped and ordinary bodies,
+/// arguments of the wrapper's caller, new name, and the refusal if any.
+type WrapperRow = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+);
+
+/// Inside the wrapper, a pipe supplies `h()` with the wrapper's `...` or
+/// another argument.
+#[test]
+fn test_rename_checks_a_pipe_inside_a_wrapper() {
+    let loses = "`width =` at <width> would supply `...` instead of the renamed parameter when the call at <h> passes it on.";
+    let rejected = "R rejects the arguments of the call at <h> when it passes on `width =` at <width>, so Oak can't check it.";
+    let rows: &[WrapperRow] = &[
+        (
+            EXAMPLE,
+            "...",
+            "0 |> h(...)",
+            "h(0, ...)",
+            "^width = 10",
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "...",
+            "{ 0 |> h(...) }",
+            "{ h(0, ...) }",
+            "^w = 10",
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "...",
+            "3 |> h(height = _, ...)",
+            "h(height = 3, ...)",
+            "^w = 10",
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "...",
+            "... |> h()",
+            "h(...)",
+            "3, ^width = 10",
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "...",
+            "... |> h(3)",
+            "h(..., 3)",
+            "^width = 10",
+            "size",
+            None,
+        ),
+        // R ignores the `width` in the wrapper.
+        (
+            EXAMPLE,
+            "...",
+            "... |> h(3, width = _)",
+            "h(3, width = ...)",
+            "^width = 10",
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "...",
+            "... |> h(3, width = _)",
+            "h(3, width = ...)",
+            "height = 10",
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "x, ...",
+            "x |> h(...)",
+            "h(x, ...)",
+            "5, ^width = 10",
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "x, ...",
+            "x |> h(3, height = _, ...)",
+            "h(3, height = x, ...)",
+            "5",
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "`_`, ...",
+            "`_` |> h(...)",
+            "h(`_`, ...)",
+            "5, ^width = 10",
+            "size",
+            None,
+        ),
+        (
+            WEIGHT,
+            "...",
+            "... |> h(w = 3)",
+            "h(..., w = 3)",
+            "^width = 10",
+            "wide",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "...",
+            "... |> h(...)",
+            "h(..., ...)",
+            "5",
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "...",
+            "... |> h(...)",
+            "h(..., ...)",
+            "width = 10",
+            "size",
+            Some(rejected),
+        ),
+        // The call to `h()` isn't the whole body of the wrapper.
+        (
+            EXAMPLE,
+            "...",
+            "list(1) |> h(...)",
+            "h(list(1), ...)",
+            "width = 10",
+            "size",
+            Some(loses),
+        ),
+        (
+            EXAMPLE,
+            "...",
+            "... |> h() |> print()",
+            "print(h(...))",
+            "width = 10",
+            "size",
+            Some(loses),
+        ),
+        (
+            EXAMPLE,
+            "...",
+            "lapply(1:2, function(i) ... |> h(i))",
+            "lapply(1:2, function(i) h(..., i))",
+            "width = 10",
+            "size",
+            Some(loses),
+        ),
+        (
+            EXAMPLE,
+            "...",
+            "lapply(1:2, function(i, ...) ... |> h(i))",
+            "lapply(1:2, function(i, ...) h(..., i))",
+            "width = 10",
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "...",
+            "bquote(.(... |> h()))",
+            "bquote(.(h(...)))",
+            "width = 10",
+            "size",
+            Some(loses),
+        ),
+        (
+            EXAMPLE,
+            "...",
+            "quote(... |> h())",
+            "quote(h(...))",
+            "width = 10",
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "..., x = ... |> h()",
+            "x",
+            "x",
+            "width = 10",
+            "size",
+            Some(loses),
+        ),
+        (
+            EXAMPLE,
+            "...",
+            "{ h(...); 0 |> other(...) }",
+            "{ h(...); other(0, ...) }",
+            "width = 10",
+            "size",
+            Some(loses),
+        ),
+        // Oak doesn't know that this name reads the wrapper's `...`.
+        (
+            EXAMPLE,
+            "...",
+            r"`\x2e..` |> h()",
+            r"h(`\x2e..`)",
+            "width = 10",
+            "size",
+            None,
+        ),
+        // The edit must serve every caller.
+        (
+            EXAMPLE,
+            "...",
+            "3 |> h(width = _, ...)",
+            "h(width = 3, ...)",
+            "5",
+            "size",
+            Some("`width =` at <width> could supply `...` instead of the renamed parameter."),
+        ),
+        (
+            WEIGHT,
+            "...",
+            "0 |> h(w = 3, ...)",
+            "h(0, w = 3, ...)",
+            "weight = 20",
+            "size",
+            Some("`w =` at <w> could supply `weight`."),
+        ),
+    ];
+    for (formals, parameters, piped, ordinary, arguments, new_name, reason) in rows {
+        let ordinary_parameters = parameters.replace("... |> h()", "h(...)");
+        // The outer call is an ordinary call, then a pipe too.
+        let calls = [
+            (format!("relay({arguments})"), format!("relay({arguments})")),
+            {
+                let last = arguments.rsplit(", ").next().unwrap();
+                let input = last.rsplit(" = ").next().unwrap();
+                let rest = &arguments[..arguments.len() - input.len()];
+                match rest.contains('=') {
+                    true => (
+                        format!("{input} |> relay({rest}_)"),
+                        format!("relay({arguments})"),
+                    ),
+                    false => (format!("{input} |> relay()"), format!("relay({arguments})")),
+                }
+            },
+        ];
+        for (piped_call, ordinary_call) in calls {
+            check_pairs(&[(
+                formals,
+                &format!("relay <- function({parameters}) {piped}\n{piped_call}"),
+                &format!("relay <- function({ordinary_parameters}) {ordinary}\n{ordinary_call}"),
+                new_name,
+                *reason,
+            )]);
+        }
+    }
+}
+
+/// A call in an assignment target refuses for the same reason in a pipe. The
+/// assignment drops the name of the first operand that R supplies.
+#[test]
+fn test_rename_checks_a_pipe_in_an_assignment_target() {
+    let target = "`width =` at <width> is in the target of an assignment, which Oak doesn't check.";
+    let possible =
+        "`width =` at <width> may be in the target of an assignment, which Oak doesn't check.";
+    let loses = "`width =` at <width> would supply `...` instead of the renamed parameter when the call at <h> passes it on.";
+    check_pairs_after(RELAY, &[
+        (
+            EXAMPLE,
+            "x |> h(width = 5) <- 3",
+            "h(x, width = 5) <- 3",
+            "size",
+            Some(target),
+        ),
+        (
+            EXAMPLE,
+            "x |> h(width = 5) |> names() <- 'a'",
+            "names(h(x, width = 5)) <- 'a'",
+            "size",
+            Some(target),
+        ),
+        (
+            EXAMPLE,
+            "x |> h(width = _, 5) |> names() <- 'a'",
+            "names(h(width = x, 5)) <- 'a'",
+            "size",
+            Some(target),
+        ),
+        (
+            EXAMPLE,
+            "z |> take(x |> h(width = 5), i = _) <- 3",
+            "take(h(x, width = 5), i = z) <- 3",
+            "size",
+            Some(target),
+        ),
+        (
+            EXAMPLE,
+            "x |> h(^width = 5) |> take(z, i = _) <- 3",
+            "take(z, i = h(x, ^width = 5)) <- 3",
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "`<-`(x |> h(width = 5), 1)",
+            "`<-`(h(x, width = 5), 1)",
+            "size",
+            Some(possible),
+        ),
+        (
+            EXAMPLE,
+            "x |> h(width = 5) |> `<-`(1)",
+            "`<-`(h(x, width = 5), 1)",
+            "size",
+            Some(possible),
+        ),
+        (
+            EXAMPLE,
+            "`<-`(x |> relay(width = 5), 1)",
+            "`<-`(relay(x, width = 5), 1)",
+            "size",
+            Some(possible),
+        ),
+        // Only `relay<-` runs.
+        (
+            EXAMPLE,
+            "x |> relay(width = 5) <- 3",
+            "relay(x, width = 5) <- 3",
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "x |> relay(width = 5) |> names() <- 'a'",
+            "names(relay(x, width = 5)) <- 'a'",
+            "size",
+            Some(loses),
+        ),
+        // `x` supplies the parameter by position before and after.
+        (
+            EXAMPLE,
+            "x |> relay(width = _, 5) |> names() <- 'a'",
+            "names(relay(width = x, 5)) <- 'a'",
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "x |> relay(^width = 5) |> take(z, i = _) <- 3",
+            "take(z, i = relay(x, ^width = 5)) <- 3",
+            "size",
+            None,
+        ),
+    ]);
+
+    // Without its name, the first `tag` leaves `tag = 5` for the parameter.
+    let tag = "relay <- function(tag, ...) h(...)\n";
+    check_pairs_after(tag, &[(
+        EXAMPLE,
+        "x |> relay(tag = _, tag = 5, width = 10) |> names() <- 'a'",
+        "names(relay(tag = x, tag = 5, width = 10)) <- 'a'",
+        "size",
+        Some(loses),
+    )]);
+    check_pairs(&[
+        (
+            EXAMPLE,
+            "relay <- function(x, ...) { x |> h(...) |> names() <- 'a'; x }\nrelay(2, width = 9)",
+            "relay <- function(x, ...) { names(h(x, ...)) <- 'a'; x }\nrelay(2, width = 9)",
+            "size",
+            Some(loses),
+        ),
+        // The interpreter fails before it calls `h()`.
+        (
+            EXAMPLE,
+            "relay <- function(...) ... |> h() |> names() <- 'a'\nrelay(width = 9)",
+            "relay <- function(...) names(h(...)) <- 'a'\nrelay(width = 9)",
+            "size",
+            None,
+        ),
+    ]);
+}
+
+/// A placed stage is followed with the filter and through an installed wrapper.
+#[test]
+fn test_rename_checks_a_pipe_across_files() {
+    let mut db = OakDatabase::new();
+    let texts = [
+        "h <- function(width = 1, ...) width\n",
+        "relay <- function(...) ... |> h()\n",
+        "user <- function() 10 |> relay(0, w = _)\n",
+    ];
+    let files = install_workspace_package_files(&mut db, "pkg", &["h"], &[
+        ("h.R", texts[0]),
+        ("relay.R", texts[1]),
+        ("a.R", texts[2]),
+    ]);
+    let cursor = TextRange::at(TextSize::from(14), TextSize::from(5));
+    assert_eq!(
+        renamed(&db, &files, files[0], cursor, "size"),
+        Ok(vec![
+            texts[0].replace("width", "size"),
+            texts[1].to_string(),
+            texts[2].replace("w =", "size ="),
+        ])
+    );
+
+    for relay in [
+        "relay <- function(...) pkg::h(...)\n",
+        "relay <- function(...) ... |> pkg::h()\n",
+        "relay <- function(...) 3 |> pkg::h(height = _, ...)\n",
+    ] {
+        for installed in [false, true] {
+            assert_eq!(
+                renamed_through_a_package(
+                    EXAMPLE,
+                    relay,
+                    "10 |> front::relay(width = _)\n",
+                    installed
+                ),
+                (Ok("10 |> front::relay(size = _)\n".to_string()), vec![Ok(
+                    "width".to_string()
+                )])
+            );
+        }
+    }
 }
 
 /// `relay(x, width = 10)[1] <- v` calls `relay()` with `width` and then `relay<-`
@@ -2720,13 +3536,16 @@ fn test_rename_refuses_a_forwarded_call_it_cannot_read() {
             outer("h(...)", "relay(width = 10"),
             Some("Oak can't read the arguments of the call at test.R:3:1."),
         ),
-        // Oak doesn't know that `h()` gets anything.
+        // An unknown destination doesn't block the rename. With `1 |> h(...)`,
+        // Oak knows that `h()` receives the forwarded arguments, so the
+        // unreadable name does block it.
         (outer("unknown(...)", unread), None),
         (outer("unknown(...)", "relay(width = 10"), None),
         (outer("1", unread), None),
         (outer("{ if (k) `...` <- 1; h(...) }", unread), None),
-        (outer("1 |> h(...)", unread), None),
-        (outer("h(...)", &format!("1 |> {unread}")), None),
+        (outer("1 |> h(...)", unread), Some(name)),
+        (outer("1 %>% h(...)", unread), None),
+        (outer("h(...)", &format!("1 %>% {unread}")), None),
         (outer("h(...)", &format!("{unread} <- 1")), None),
     ];
     for (calls, expected) in rows {
@@ -2880,6 +3699,8 @@ fn test_rename_checks_a_wrapper_that_an_assignment_may_call() {
         ("`<-`(relay(x, width = 10), 1)", "3:15"),
         ("base::`=`(names(relay(x, width = 10)), 'a')", "3:26"),
         ("relay(x, width = 10) |> base::`<-`(1)", "3:10"),
+        ("`<-`(x |> relay(width = 10), 1)", "3:17"),
+        ("0 |> relay(width = 10) |> `<-`(1)", "3:12"),
         (
             "`<-` <- function(x, value) x; `<-`(relay(x, width = 10), 1)",
             "3:45",
@@ -2890,7 +3711,7 @@ fn test_rename_checks_a_wrapper_that_an_assignment_may_call() {
     for call in [
         "`<-`(relay(x, height = 10), 1)",
         "`<-`(relay(x, ...), 1)",
-        "`<-`(x |> relay(width = 10), 1)",
+        "`<-`(x %>% relay(width = 10), 1)",
     ] {
         check_forwarding(&[(EXAMPLE, &outer(call), "size", Calls::Same)]);
     }
@@ -2949,15 +3770,33 @@ fn test_rename_checks_a_wrapper_that_an_assignment_may_call() {
         ),
         (
             EXAMPLE,
-            &inner("x, ...", "`<-`(h(x, ...), 1)", "0 |> relay(width = 10)"),
+            &inner("x, ...", "`<-`(h(x, ...), 1)", "0 %>% relay(width = 10)"),
             "size",
             Calls::Same,
         ),
         (
             EXAMPLE,
-            &inner("x, ...", "`<-`(0 |> h(...), 1)", "relay(2, width = 10)"),
+            &inner("x, ...", "`<-`(0 %>% h(...), 1)", "relay(2, width = 10)"),
             "size",
             Calls::Same,
+        ),
+    ]);
+    // The same calls in a native pipe.
+    let reason = |argument: &str, site: &str| {
+        format!("Oak can't check `width =` at test.R:3:{argument} because an assignment may modify the result of the call at test.R:2:{site}.")
+    };
+    check_forwarding(&[
+        (
+            EXAMPLE,
+            &inner("x, ...", "`<-`(h(x, ...), 1)", "0 |> relay(width = 10)"),
+            "size",
+            Calls::Refused(&reason("12", "32")),
+        ),
+        (
+            EXAMPLE,
+            &inner("x, ...", "`<-`(0 |> h(...), 1)", "relay(2, width = 10)"),
+            "size",
+            Calls::Refused(&reason("10", "37")),
         ),
     ]);
 }

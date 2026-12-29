@@ -88,7 +88,7 @@ pub fn prepare_rename(
 /// every argument must match as before. Otherwise Oak refuses the whole
 /// rename. For example, renaming `p` to `q` can make `h(q = 0)` supply the
 /// parameter instead of `...`. Oak also refuses if it can't check a relevant
-/// call, as in `x |> h(p = 0)`.
+/// call, as in `x %>% h(p = 0)`.
 ///
 /// Oak also follows arguments through the `...` of one wrapper. Given
 /// `relay <- function(...) h(...)`, renaming `width` to `size` changes
@@ -109,10 +109,12 @@ pub fn prepare_rename(
 /// whether the operator is R's own or a function that evaluates its arguments.
 /// It misses other names for the operator, as in `` set <- `<-` ``.
 ///
-/// Oak doesn't follow arguments through a second wrapper, through a pipe such
-/// as `0 |> relay(width = 10)`, or through a replacement function such as the
-/// `relay<-` that `relay(x, width = 10) <- v` calls. It can miss a change in how
-/// those arguments match.
+/// Oak follows arguments through a native pipe when it can place the input,
+/// as in `0 |> relay(width = 10)` or `... |> h()`. It doesn't follow them
+/// through a pipe whose input it can't place, such as `0 %>% relay(width = 10)`,
+/// through a second wrapper, or through a replacement function such as the
+/// `relay<-` that `relay(x, width = 10) <- v` calls. It can miss a change in
+/// how those arguments match.
 ///
 /// In `relay(w = 10, ...)`, Oak relies only on matches that hold for every
 /// expansion of `...`. If `h()` has parameters `width` and `...`, a forwarded

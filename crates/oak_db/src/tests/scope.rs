@@ -269,8 +269,42 @@ fn dots_sites_by_binding() {
         ("function(...) local(h(...))", &[("h", true, false)]),
         ("function(...) quote(h(...))", &[]),
         ("function(...) bquote(h(.(g(...))))", &[("g", true, false)]),
-        ("function(...) ... |> h()", &[("h", true, false)]),
+        // A pipe supplies the `...` or another argument.
+        ("function(...) ... |> h()", &[("h", true, true)]),
+        ("function(...) { ... |> h(3, a = _) }", &[("h", true, true)]),
+        ("function(...) 0 |> h(...)", &[("h", true, true)]),
+        ("function(x, ...) x |> h(3, a = _, ...)", &[(
+            "h", true, true,
+        )]),
+        ("function(...) ... |> h(...)", &[("h", true, false)]),
+        ("function(...) ... |> h() |> g()", &[("h", true, false)]),
+        ("function(...) list(1) |> h(...)", &[("h", true, false)]),
+        ("function(...) (0 |> h(...))", &[("h", true, false)]),
+        ("function(...) 0 |> (h)(...)", &[("(h)", true, false)]),
+        ("function(...) ... |> `[`(_, 1)", &[("`[`", true, false)]),
+        ("function(...) 0 %>% h(...)", &[("h", true, false)]),
+        ("function(...) ... %>% h()", &[]),
+        ("function(...) function(i) ... |> h(i)", &[(
+            "h", true, false,
+        )]),
         ("function(...) function(...) ... |> h(x = _)", &[]),
+        ("function(..., x = ... |> g()) h(...)", &[
+            ("g", true, false),
+            ("h", true, false),
+        ]),
+        // The same known gap as for `g(...)` in a default before the `...`.
+        ("function(x = ... |> g(), ...) h(...)", &[
+            ("g", false, false),
+            ("h", true, false),
+        ]),
+        ("function(...) quote(... |> h())", &[]),
+        ("function(...) bquote(h(.(... |> g())))", &[(
+            "g", true, false,
+        )]),
+        ("function(...) { if (k) `...` <- 1; ... |> h() }", &[(
+            "h", false, false,
+        )]),
+        (r"function(...) `\x2e..` |> h()", &[("h", false, true)]),
         (r"function(...) h(`\x2e..`)", &[("h", false, true)]),
         ("function(...) { if (k) `...` <- 1; h(...) }", &[(
             "h", false, false,

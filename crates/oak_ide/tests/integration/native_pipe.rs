@@ -6,6 +6,7 @@ use oak_db::File;
 use oak_db::OakDatabase;
 use oak_ide::find_references;
 use oak_ide::goto_definition;
+use oak_ide::prepare_rename;
 use oak_ide::rename;
 
 use crate::support::add_library_package;
@@ -89,6 +90,74 @@ fn test_placeholder_is_not_a_reference_to_a_backticked_underscore() {
         assert!(rename(&db, file, placeholder, "zq").is_err());
     }
     assert_linked("f <- function() ({`_`} <- 42) + substitute(g({`_`}))");
+}
+
+/// Even when Oak can't place the pipe input, the bare `_` isn't a reference
+/// to the variable named `_`. Renaming the variable must leave the placeholder
+/// alone. There is nothing to rename at the placeholder itself.
+#[test]
+fn test_placeholder_of_an_extraction_is_not_a_variable() {
+    let stages = [
+        "_[{`_`}]",
+        "_[[{`_`}]]",
+        "_$a[{`_`}]",
+        "_@a[{`_`}]",
+        "`[`(_, {`_`})",
+        "`[[`(_, {`_`})",
+        "`$`(_, {`_`})",
+        "`@`(_, {`_`})",
+        "_$a",
+        "_@a",
+        "_[1]",
+        "_[[1]]",
+        "`[`(_, 1)",
+        // R rejects this stage.
+        "g(_, {`_`})",
+    ];
+    for stage in stages {
+        for code in [
+            format!("f <- function({{`_`}}) c(7, 9) |> {stage}"),
+            format!("f <- function({{`_`}}) (y <- c(7, 9) |> {stage}) + {{`_`}}"),
+            format!("f <- function({{`_`}}, x) (x |> {stage} <- 3)"),
+            format!("f <- function(x) ({{`_`}} <- 2) + (x |> {stage})"),
+        ] {
+            assert_linked(&code);
+
+            let (source, _) = marked(&code);
+            let mut db = OakDatabase::new();
+            let file = upsert(&mut db, "test.R", &source);
+            let start = source.find("|> ").unwrap();
+            let bare = source[start..].find('_').unwrap() + start;
+            let bare = offset(bare as u32);
+            assert_eq!(
+                (&code, find_references(&db, file, bare, true)),
+                (&code, vec![])
+            );
+            assert_eq!(
+                (&code, prepare_rename(&db, file, bare).unwrap()),
+                (&code, None)
+            );
+            assert!(rename(&db, file, bare, "zq").is_err());
+        }
+    }
+
+    // A bare `_` names no function, even where `lapply()` can look one up.
+    assert_linked("{`_`} <- function(x) x; lapply(1, {`_`}); lapply(1, _); _()");
+    // R rejects this target. The index records no definition at the bare `_`.
+    assert_linked("{`_`} <- 1; _[1] <- 7; {`_`}");
+}
+
+/// The assignment modifies the first operand that R supplies.
+#[test]
+fn test_replacement_through_placed_stages_links_the_modified_variable() {
+    for code in [
+        "{x} <- 1; {x} |> h(width = 5) |> names() <- 'a'; {x}",
+        "{x} <- 1; {x} |> h(width = _, 5) |> names() <- 'a'; {x}",
+        "x <- 1; {z} <- 2; x |> h(width = 5) |> take({z}, i = _) <- 3; {z}",
+        "{x} <- 1; z <- 2; z |> take({x} |> h(width = 5), i = _) <- 3; {x}",
+    ] {
+        assert_linked(code);
+    }
 }
 
 /// Run the code at file scope, inside a function, or at file scope with

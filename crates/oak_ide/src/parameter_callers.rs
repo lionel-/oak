@@ -10,7 +10,6 @@ use biome_rowan::AstNode;
 use biome_rowan::TextRange;
 use oak_core::identifier::is_dot_dot_n;
 use oak_core::identifier::RName;
-use oak_core::syntax_ext::RCallExt;
 use oak_db::workspace_files;
 use oak_db::Db;
 use oak_db::Definition;
@@ -270,10 +269,10 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
                 },
                 _ => None,
             });
-        // `match_supplied()` sees only the written arguments. A pipe or
-        // replacement assignment can supply others implicitly.
+        // `match_supplied()` can't account for a pipe input that Oak can't
+        // place or for the `value` that an assignment supplies to the setter.
         if let Some(argument) = &relevant {
-            if call.is_piped() {
+            if arguments.has_unplaced_input() {
                 return Err(format!(
                     "{argument} is in a pipe stage, which can receive arguments that aren't written in the call."
                 ));
@@ -338,7 +337,7 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
         Ok(Some((index, name)))
     }
 
-    /// The written arguments of a call, or a reason to refuse if Oak can't read
+    /// The arguments of a call, or a reason to refuse if Oak can't read
     /// them all. Use this only after establishing that the call may supply
     /// arguments to the owner. An unreadable argument elsewhere isn't a reason
     /// to refuse.
@@ -383,9 +382,9 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
         edited: Option<usize>,
     ) -> Result<Option<TextRange>, String> {
         let answer = self.forwarding.follow(scope, call);
-        // With an implicit input or another possible binding of `...`, Oak
-        // can't establish which arguments reach the owner. That alone isn't a
-        // reason to refuse.
+        // With an input that Oak can't place or another possible binding of
+        // `...`, Oak can't establish which arguments reach the owner. That alone
+        // isn't a reason to refuse.
         let is_opaque = |unresolved: &[Unresolved]| {
             unresolved
                 .iter()

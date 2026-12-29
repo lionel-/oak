@@ -37,8 +37,8 @@ fn call_at<'db>(db: &'db OakDatabase, file: File, text: &str) -> (Scope<'db>, RC
 ///
 /// - `outer: <unresolved>` if something is unresolved at the outer call.
 /// - `relay(0 dots)`: the matches of a function that the outer call may run,
-///   by written index. `width=` is an exact match, `width~` a partial one and
-///   `width@` a positional one.
+///   by index in the supplied arguments. `width=` is an exact match,
+///   `width~` a partial one and `width@` a positional one.
 /// - `  h(...): <unresolved>` for a site with something unresolved.
 /// - `  h(o0 width=, r1 dots)`: the matches of a receiver, by source, `o` for
 ///   the outer call and `r` for the receiver's own.
@@ -298,16 +298,78 @@ fn test_sites_and_receivers() {
             "relay(width = 10)",
             &["relay(0 dots)"],
         ),
-        // Implicit input.
+        // The input of a native pipe is one of the supplied arguments.
         (
             "relay <- function(...) 1 |> h(...)",
             "relay(width = 10)",
-            &["  h(...): [ImplicitInput]", "relay(0 dots)"],
+            &[
+                "relay(0 dots)",
+                "  h(r0 weight@, o0 width=)",
+                "route: relay -> h",
+            ],
+        ),
+        (
+            "relay <- function(...) 1 |> h(3, width = _, ...)",
+            "relay(weight = 10)",
+            &[
+                "relay(0 dots)",
+                "  h(r0 dots, r1 width=, o0 weight=)",
+                "route: relay -> h",
+            ],
         ),
         ("relay <- function(...) ... |> h()", "relay(width = 10)", &[
-            "  h(): [ImplicitInput]",
             "relay(0 dots)",
+            "  h(o0 width=)",
+            "route: relay -> h",
         ]),
+        // R ignores the name on `...`.
+        (
+            "relay <- function(...) ... |> h(3, width = _)",
+            "relay(weight = 10)",
+            &[
+                "relay(0 dots)",
+                "  h(r0 width@, o0 weight=)",
+                "route: relay -> h",
+            ],
+        ),
+        ("relay <- function(...) ... |> h(...)", "relay(5)", &[
+            "relay(0 dots)",
+            "  h(o0 width@, o0 weight@)",
+        ]),
+        (
+            "relay <- function(...) h(...)",
+            "0 |> relay(width = 10)",
+            &[
+                "relay(0 dots, 1 dots)",
+                "  h(o0 weight@, o1 width=)",
+                "route: relay -> h",
+            ],
+        ),
+        (
+            "relay <- function(x, ...) x |> h(...)",
+            "0 |> relay(5, width = _)",
+            &[
+                "relay(0 x@, 1 dots)",
+                "  h(r0 weight@, o1 width=)",
+                "route: relay -> h",
+            ],
+        ),
+        // Oak can't place this input.
+        (
+            "relay <- function(...) 1 %>% h(...)",
+            "relay(width = 10)",
+            &["  h(...): [ImplicitInput]", "relay(0 dots)"],
+        ),
+        (
+            "relay <- function(...) h(...)",
+            "0 %>% relay(width = 10)",
+            &["outer: [ImplicitInput]"],
+        ),
+        (
+            "relay <- function(...) 1 |> h(_, ...)",
+            "relay(width = 10)",
+            &["  h(_, ...): [ImplicitInput]", "relay(0 dots)"],
+        ),
         (
             "relay <- function(...) h(...) <- 1",
             "relay(width = 10)",
@@ -499,7 +561,9 @@ fn test_sites_and_receivers() {
                 relay,
                 answer(
                     &source,
-                    call.trim_end_matches("[1] <- 1")
+                    call.trim_start_matches("0 |> ")
+                        .trim_start_matches("0 %>% ")
+                        .trim_end_matches("[1] <- 1")
                         .trim_end_matches(" <- 1")
                         .trim_end_matches(" |> base::`<-`(1)")
                 )
@@ -659,6 +723,12 @@ fn test_complete_route() {
             "relay <- function(...) { h(...) }; alias <- relay",
             "alias(1)",
         ),
+        ("relay <- function(...) h(...)", "1 |> relay()"),
+        ("relay <- function(...) h(...)", "1 |> relay(2, width = _)"),
+        ("relay <- function(...) 1 |> h(...)", "relay(1)"),
+        ("relay <- function(...) { ... |> h(3) }", "relay(1)"),
+        ("relay <- function(...) ... |> h(3, width = _)", "relay(1)"),
+        ("relay <- function(`_`, ...) `_` |> h(...)", "2 |> relay(1)"),
     ];
     let incomplete = [
         // The outer head.
@@ -672,8 +742,12 @@ fn test_complete_route() {
         ),
         ("relay <- function(...) h(...)", "unknown(1)"),
         // The outer call.
-        ("relay <- function(...) h(...)", "1 |> relay()"),
         ("relay <- function(...) h(...)", "1 %>% relay()"),
+        ("relay <- function(...) h(...)", "1 |> relay(_)"),
+        (
+            "relay <- function(...) h(...)",
+            "1 |> relay() |> names() <- 1",
+        ),
         ("relay <- function(...) h(...)", "relay(x) <- 1"),
         ("relay <- function(...) h(...)", "relay(x)[1] <- 1"),
         ("relay <- function(...) h(...)", "names(relay(x)) <- 1"),
@@ -693,7 +767,13 @@ fn test_complete_route() {
         ("relay <- function(...) h(..., ...)", "relay()"),
         ("relay <- function(...) h(1)", "relay(1)"),
         // The call to the receiver.
-        ("relay <- function(...) 1 |> h(...)", "relay(1)"),
+        ("relay <- function(...) 1 %>% h(...)", "relay(1)"),
+        ("relay <- function(...) 1 |> h(_, ...)", "relay(1)"),
+        ("relay <- function(...) list(1) |> h(...)", "relay(1)"),
+        ("relay <- function(...) ..1 |> h(...)", "relay(1)"),
+        ("relay <- function(...) ... |> h(...)", "relay()"),
+        ("relay <- function(...) ... |> h() |> print()", "relay(1)"),
+        ("relay <- function(...) (... |> h())", "relay(1)"),
         ("relay <- function(...) h(...) <- 1", "relay(1)"),
         ("relay <- function(x, ...) h(x, ...)[1] <- 1", "relay(1)"),
         ("relay <- function(x, ...) `<-`(h(x, ...), 1)", "relay(1)"),
@@ -955,8 +1035,8 @@ relay({arguments})"
 fn test_huge_signatures_are_unresolved() {
     let formals: Vec<String> = (0..1000).map(|index| format!("x{index}")).collect();
     let formals = formals.join(", ");
-    let unresolved = |receiver: &str, wrapper: &str, calls: usize, call: &str| {
-        let calls = vec!["g(...)"; calls].join("; ");
+    let unresolved_sites = |site: &str, receiver: &str, wrapper: &str, calls, call: &str| {
+        let calls = vec![site; calls].join("; ");
         let source = format!("g <- {receiver}\nrelay <- function({wrapper}) {{ {calls} }}\n{call}")
             .replace("FORMALS", &formals);
         let mut db = OakDatabase::new();
@@ -967,6 +1047,9 @@ fn test_huge_signatures_are_unresolved() {
         assert_eq!(answer.matches().is_empty(), !answer.unresolved().is_empty());
         answer.unresolved().to_vec()
     };
+    let unresolved = |receiver: &str, wrapper: &str, calls: usize, call: &str| {
+        unresolved_sites("g(...)", receiver, wrapper, calls, call)
+    };
     let too_many = [Unresolved::TooManyArguments];
     let one = "function(FORMALS) 1";
     assert_eq!(unresolved(one, "...", 1047, "relay()"), []);
@@ -975,6 +1058,13 @@ fn test_huge_signatures_are_unresolved() {
     // match with `g()`.
     assert_eq!(unresolved(one, "...", 1046, "relay(1)"), []);
     assert_eq!(unresolved(one, "...", 1047, "relay(1)"), too_many);
+    // A pipe into `relay()` adds an entry to both matches. A pipe into
+    // `g()` adds one only to each receiver's match.
+    assert_eq!(unresolved(one, "...", 1046, "1 |> relay()"), []);
+    assert_eq!(unresolved(one, "...", 1047, "1 |> relay()"), too_many);
+    let piped = |calls| unresolved_sites("1 |> g(...)", one, "...", calls, "relay()");
+    assert_eq!(piped(1046), []);
+    assert_eq!(piped(1047), too_many);
     // The parameters of the wrapper count too.
     assert_eq!(unresolved(one, "..., FORMALS", 1047, "relay()"), too_many);
 
@@ -1041,10 +1131,10 @@ fn test_many_names_and_parameters_are_unresolved() {
     assert_eq!(unresolved(one, &twice(8_389), "relay()"), too_many);
 }
 
-/// Two outer calls share what the lookup found inside their wrapper.
+/// The outer calls share what the lookup found inside their wrapper.
 #[test]
 fn test_calls_share_the_facts_of_a_wrapper() {
-    let source = format!("{H}relay <- function(...) h(...)\nrelay(1)\nrelay(2)");
+    let source = format!("{H}relay <- function(...) h(...)\nrelay(1)\n0 |> relay(2)");
     let mut db = OakDatabase::new();
     let file = upsert(&mut db, "test.R", &source);
     let lookup = ForwardingLookup::new(&db);

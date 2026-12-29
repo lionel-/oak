@@ -26,6 +26,7 @@ use biome_rowan::WalkEvent;
 use definitions::CallerExit;
 pub(super) use effects_apply::EmittedExports;
 pub(super) use effects_apply::EmittedFile;
+use oak_core::syntax_ext::is_pipe_placeholder;
 use oak_core::syntax_ext::AnyRSelectorExt;
 use oak_core::syntax_ext::AnyRStatementExt;
 use oak_core::syntax_ext::RBinaryExpressionExt;
@@ -85,6 +86,9 @@ impl<R: ImportsResolver> SemanticIndexBuilder<R> {
 
     fn walk_expression_inner(&mut self, expr: &AnyRExpression) {
         match expr {
+            // A bare `_` never reads the variable named `_`.
+            expr if is_pipe_placeholder(expr) => {},
+
             AnyRExpression::RIdentifier(ident) => {
                 let name = ident.name_text();
                 let range = ident.syntax().text_trimmed_range();

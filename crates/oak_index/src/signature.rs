@@ -636,12 +636,16 @@ pub fn match_every_expansion(
     map
 }
 
-/// Where an argument from [`expand_dots()`] is written.
+/// Where an argument from [`expand_dots()`] comes from. Both indices count a
+/// pipe input that Oak can place. [`CallArguments::syntax()`] returns `None`
+/// for a prepended input and the argument containing `_` for a substituted
+/// input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArgumentSource {
-    /// At this index in the call to the function that has the `...`.
+    /// At this index in the arguments that R supplies to the function that has
+    /// the `...`.
     Outer(usize),
-    /// At this index in the call that splices the `...`.
+    /// At this index in the arguments of the call that splices the `...`.
     Receiver(usize),
 }
 
@@ -921,9 +925,16 @@ impl CallArguments {
         self.entries.iter().map(ArgumentEntry::supplied).collect()
     }
 
-    /// These arguments without the name of the first one. In
+    /// Whether these arguments leave out the input of a pipe. This is so for
+    /// every stage of `%>%` and for [`PipeInput::Unplaced`].
+    pub fn has_unplaced_input(&self) -> bool {
+        self.has_unplaced_input
+    }
+
+    /// These arguments without the name of the first one that R supplies. In
     /// `h(width = x, 10)[1] <- v`, R matches `x` by position when it calls the
-    /// getter `h()`.
+    /// getter `h()`. In `x |> h(width = 5) |> names() <- v`, the first argument
+    /// is `x`, so `width` keeps its name.
     pub fn without_first_name(mut self) -> Self {
         if let Some(first) = self.entries.first_mut() {
             first.name = ArgumentName::None;

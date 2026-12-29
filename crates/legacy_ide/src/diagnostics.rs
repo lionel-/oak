@@ -1648,6 +1648,20 @@ mod tests {
         assert_eq!(messages(code, &state), ["No symbol named 'typo' in scope."]);
     }
 
+    // The `_` of a pipe needs no binding, but a name in backticks does.
+    #[test]
+    fn absence_check_is_silent_on_the_placeholder() {
+        let library = TempDir::new().unwrap();
+        let state = standalone_with_base(library.path(), &["list"]);
+        for stage in ["_$a", "_@a", "_[1]", "_[[1]]"] {
+            let code = format!("x <- list(1)\nx |> {stage}\n");
+            assert_eq!((stage, messages(&code, &state)), (stage, vec![]));
+        }
+        assert_eq!(messages("`_`\n", &state), [
+            "No symbol named '`_`' in scope."
+        ]);
+    }
+
     // Baseline: the absence check is silent on a name that only a callee's
     // function lookup reads, at a string or at a bound non-function. It
     // skips call arguments, as for `mean(unchecked)` above, and checks a
