@@ -46,6 +46,7 @@ use self::KnownGap::ReboundOperator;
 use self::KnownGap::RejectedPartialNames;
 use self::KnownGap::SetterOnly;
 use self::KnownGap::UncoveredSkipOverRefusal;
+use self::KnownGap::UnrecognizedOperator;
 use self::KnownGap::VectorizeFrame;
 use crate::support::default_package;
 use crate::support::edited_text;
@@ -143,6 +144,12 @@ enum KnownGap {
     /// setter `` `lapply<-`() ``, not `lapply()`. Without forwarded `...`,
     /// Oak applies the declaration for `lapply()` and links `"g"` to `g()`.
     SetterOnly,
+    /// Oak misses the assignment when the operator's name contains an
+    /// escape, as in `` `\x3c-`(lapply(x, FUN = "g"), 1) ``, or when
+    /// `set()` calls the operator through the alias `` set <- `<-` ``.
+    /// R looks for the setter `` `lapply<-`() ``, not `lapply()`.
+    /// Oak links `"g"` to `g()` even with forwarded `...`.
+    UnrecognizedOperator,
     /// The user's `` `<-`() `` returns its first argument, so
     /// `` `<-`(lapply(x, FUN = "g", ...), 1) `` calls `lapply()`.
     /// With forwarded `...`, Oak treats the call as an assignment and
@@ -1030,6 +1037,19 @@ fn function_arguments_in_an_assignment_by_name() {
             ] {
                 let code = code(&call);
                 check(&code, None, &helper_lookup(), &code);
+            }
+        }
+    }
+    for dots in ["", ", ...", ", `...`"] {
+        for call in [
+            format!(r"`\x3c-`(lapply(x, FUN = ^'target'{dots}), 9)"),
+            format!("set <- `<-`; set(lapply(x, FUN = ^'target'{dots}), 9)"),
+        ] {
+            let code = code(&call);
+            let setup = Setup::new(&code, None);
+            for (probe, today) in &unlinked {
+                let gap = Some((UnrecognizedOperator, *today));
+                setup.check(&Probe { gap, ..*probe }, &code);
             }
         }
     }

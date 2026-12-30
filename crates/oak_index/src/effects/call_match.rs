@@ -540,6 +540,9 @@ impl<'a> CallMatch<'a> {
     }
 
     /// The index of the argument that supplies `formal` in the call as written.
+    /// If the match rejects the call or leaves a pipe input or name unplaced,
+    /// no formal has a settled argument.
+    ///
     /// With forwarded `...`, Oak requires an exact name and a value. In
     /// `h(FUN = , ...)`, a positional argument in the dots can supply `FUN`.
     ///
@@ -555,7 +558,10 @@ impl<'a> CallMatch<'a> {
     /// In `h(x, FUN = f, ...) <- v`, R calls only the setter.
     ///
     /// Without forwarded `...`, this check accepts the match as written,
-    /// even in those two cases.
+    /// even when the getter loses its first argument's name or the operator
+    /// is called by name, as in `` `<-`(h(x, FUN = f), v) ``.
+    /// In `h(x, FUN = f) <- v`, the scan checks for possible writes but
+    /// doesn't record the getter's argument lookups.
     fn reaches_callee(&self, index: usize) -> bool {
         !self.matched.forwards_dots() || !may_lose_argument(self.call, index)
     }

@@ -132,6 +132,9 @@ fn modification(expr: &AnyRExpression, reach: Reach) -> Option<Modification> {
                     continue;
                 }
                 if piped_call(&binary).is_some() {
+                    if reach == Reach::WholeTarget && !is_operator_call(&stage) {
+                        return None;
+                    }
                     if modified_expression(&binary.into())?? != target {
                         return None;
                     }
@@ -142,6 +145,12 @@ fn modification(expr: &AnyRExpression, reach: Reach) -> Option<Modification> {
                 stage
             },
             outer => {
+                // For `WholeTarget`, only an assignment operator qualifies
+                // here. Searching for `_` first can scan the same subtree
+                // at each level of nested pipes and take quadratic time.
+                if reach == Reach::WholeTarget && !is_operator_call(&outer) {
+                    return None;
+                }
                 // Skip later arguments before searching a pipe stage for `_`.
                 // Repeating that search for every argument would take
                 // quadratic time.
@@ -159,9 +168,7 @@ fn modification(expr: &AnyRExpression, reach: Reach) -> Option<Modification> {
                 outer
             },
         };
-        let is_operator = matches!(&modified, AnyRExpression::RCall(call)
-            if call_head(call).assignment_operator().is_some());
-        if is_operator {
+        if is_operator_call(&modified) {
             return Some(Modification {
                 is_whole_target,
                 is_operator_called_by_name: true,
@@ -173,6 +180,13 @@ fn modification(expr: &AnyRExpression, reach: Reach) -> Option<Modification> {
         target = modified;
         is_whole_target = false;
     }
+}
+
+/// Check the operator's name, not its binding. A user-defined `` `<-`() ``
+/// counts too.
+fn is_operator_call(expr: &AnyRExpression) -> bool {
+    matches!(expr, AnyRExpression::RCall(call)
+        if call_head(call).assignment_operator().is_some())
 }
 
 fn enclosing_expression(expr: &AnyRExpression) -> Option<AnyRExpression> {
@@ -275,6 +289,61 @@ mod tests {
                 .find(|call| call.syntax().text_trimmed().to_string().starts_with("h("))
                 .unwrap();
             assert_eq!((code, replacement(&call)), (code, expected));
+        }
+    }
+
+    /// Each row gives the expected result for the first argument of `h()`
+    /// and for every later argument, even if the call omits them.
+    #[test]
+    fn test_may_lose_argument() {
+        for (code, first, later) in [
+            ("h(x)", false, false),
+            ("h(x) <- 1", true, true),
+            ("h(x)[1] <- 1", true, false),
+            ("f(h(x)) <- 1", true, false),
+            ("x[h(1)] <- 1", false, false),
+            ("`<-`(h(x), 1)", true, true),
+            ("base::`<-`(h(x), 1)", true, true),
+            ("'<-'(h(x)[1], 1)", true, false),
+            ("`<-`(x, h(1))", false, false),
+            ("`<-`(`<-`(h(x), 1), 2)", true, true),
+            // The input can supply the assignment target, part of the
+            // target or the value being assigned.
+            ("x |> h() <- 1", true, true),
+            ("h(x) |> f() <- 1", true, false),
+            ("h(x) |> f(y, a = _) <- 1", false, false),
+            ("h(x) |> f(a = _, y) <- 1", true, false),
+            ("h(x) |> _[1] <- 1", true, false),
+            ("h(x) |> _$a", false, false),
+            ("x |> f(h(x), a = _) <- 1", true, false),
+            ("h(x) |> base::`<-`(1)", true, true),
+            ("h(x) |> base::`<-`(x = _, 1)", true, true),
+            ("h(x) |> base::`<-`(y, value = _)", false, false),
+            ("h(x) |> _[1] |> base::`<-`(1)", true, false),
+            ("x |> base::`<-`(h(x), value = _)", true, true),
+            // Even when R rejects a native pipe, `modification()` can
+            // follow `_` or treat the input as the first operand.
+            // It stops at `%>%`.
+            ("h(x) |> `<-`(1)", true, true),
+            ("h(x) |> `<-`(_, 1)", true, true),
+            ("h(x) |> f(_) <- 1", true, false),
+            ("h(x) |> f(`<-`(_, 1))", true, true),
+            ("h(x) |> f(y, `<-`(_, 1))", true, true),
+            ("h(x) |> f(`<-`(_[1], 1))", true, false),
+            ("h(x) |> f(`<-`(y, _))", false, false),
+            ("h(x) |> (f)", false, false),
+            ("h(x) |> function(y) y", false, false),
+            ("h(x) %>% base::`<-`(1)", false, false),
+        ] {
+            let call = parse(code, RParserOptions::default())
+                .tree()
+                .syntax()
+                .descendants()
+                .filter_map(RCall::cast)
+                .find(|call| call.syntax().text_trimmed().to_string().starts_with("h("))
+                .unwrap();
+            let answers = [0, 1, 2].map(|index| may_lose_argument(&call, index));
+            assert_eq!((code, answers), (code, [first, later, later]));
         }
     }
 
