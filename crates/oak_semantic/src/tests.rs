@@ -3,6 +3,7 @@ mod events;
 mod fixtures;
 mod fuzz;
 mod scopes;
+mod selected_names;
 mod tidy;
 mod types;
 mod union;

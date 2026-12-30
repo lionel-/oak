@@ -339,6 +339,58 @@ fn dots_sites_by_binding() {
     }
 }
 
+/// Each row gives the start of the function that supplies `...` to `h()`,
+/// or `None` when Oak can't identify one.
+#[test]
+fn dots_owner_follows_the_binding() {
+    let db = TestDb::new();
+    let cases = [
+        ("function(a, ...) h(1, ...)", Some("function(a")),
+        ("function(..., a) h(...)", Some("function(..., a")),
+        ("function(a, ...) h(..., ...)", Some("function(a")),
+        ("function(a, ...) ... |> h()", Some("function(a")),
+        ("function(a, ...) function(i) h(i, ...)", Some("function(a")),
+        (
+            "function(a, ...) function(i, ...) h(i, ...)",
+            Some("function(i"),
+        ),
+        ("function(a, ...) local(h(...))", Some("function(a")),
+        ("function(a, ..., x = h(...)) x", Some("function(a")),
+        ("function(a, ...) h(1)", None),
+        ("function(a) h(...)", None),
+        ("h(...)", None),
+        // The `...` may be another binding.
+        ("function(a, ...) { if (k) `...` <- 1; h(...) }", None),
+        ("function(a, ...) { `...` <- 1; h(...) }", None),
+        ("function(a, ...) { for (... in x) h(...) }", None),
+        // The index binds the parameters in order. R reads the `...` that comes
+        // after the default.
+        ("function(a, x = h(...), ...) x", None),
+        ("function(a, ...) function(x = h(...), ...) x", None),
+        (
+            "function(a, ...) function(x = function(i) h(i, ...), ...) x",
+            None,
+        ),
+        (
+            "function(x = function(a, ...) h(...), ...) x",
+            Some("function(a"),
+        ),
+    ];
+    for (source, owner) in cases {
+        let file = new_file(&db, source);
+        let is_h = |call: &RCall| call.function().unwrap().syntax().text_trimmed() == "h";
+        let (_, call) = file.analyzed_calls(&db, is_h).next().unwrap();
+        let start = file.dots_owner(&db, &call).map(|function| {
+            let literal = function.literal(&db).unwrap();
+            literal.syntax().text_trimmed_range().start()
+        });
+        assert_eq!(
+            (source, start),
+            (source, owner.map(|owner| offset_of(source, owner)))
+        );
+    }
+}
+
 /// `e()` runs in the function's frame but has a separate scope for lookup.
 /// In `bquote(i(.(j())))`, Oak analyzes `j()` inside the hole but not the
 /// enclosing call to `i()`.

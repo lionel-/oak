@@ -1,0 +1,570 @@
+//! Which argument names may select a parameter and which matches Oak
+//! can prove. See [`CallMatches::possible_names()`] and
+//! [`CallMatches::proven_names()`].
+//!
+//! [`CallMatches::possible_names()`]: crate::CallMatches::possible_names
+//! [`CallMatches::proven_names()`]: crate::CallMatches::proven_names
+
+use aether_path::FilePath;
+use aether_syntax::RCall;
+use biome_rowan::AstNode;
+use oak_db::File;
+use oak_db::FunctionId;
+use oak_db::OakDatabase;
+use oak_index::signature::MatchKind;
+use oak_scan::DbScan;
+use url::Url;
+
+use crate::forwarding::SelectedName;
+use crate::CallLookup;
+
+const SETUP: &str = "h <- function(width = 1, weight = 2, ...) c(width, weight)
+other <- function(wide = 1, ...) wide
+strict <- function(width) width
+";
+
+/// The possible and the proven names in the last call of `source` that starts
+/// with `outer`. In `0 h width~`, the argument at index 0 abbreviates the
+/// parameter `width` of `h()`, and `0 h width=` is an exact match.
+fn names(source: &str, outer: &str) -> [Vec<String>; 2] {
+    let mut db = OakDatabase::new();
+    let url = Url::parse("file:///project/R/test.R").unwrap();
+    let file = db.upsert_editor(FilePath::from_url(&url), format!("{SETUP}{source}"));
+    let starts = |call: &RCall| call.syntax().text_trimmed().to_string().starts_with(outer);
+    let (scope, call) = file.analyzed_calls(&db, starts).last().unwrap();
+    let answer = CallLookup::new(&db).resolve(scope, &call);
+    let parameters = parameters(&db, file);
+    let possible = answer.possible_names(&parameters);
+    let proven = answer.proven_names();
+    assert!(proven.iter().all(|name| possible.contains(name)));
+    // The answer for one parameter doesn't depend on the others.
+    for parameter in &parameters {
+        let expected: Vec<_> = possible
+            .iter()
+            .filter(|name| (name.function, name.slot) == *parameter)
+            .copied()
+            .collect();
+        assert_eq!(answer.possible_names(&[*parameter]), expected);
+    }
+    let show = |name: SelectedName<'_>| {
+        let mut definitions = file
+            .scopes(&db)
+            .iter()
+            .flat_map(|scope| scope.definitions(&db));
+        let definition =
+            definitions.find(|definition| definition.function(&db) == Some(name.function));
+        let function = definition.unwrap().name(&db).text(&db);
+        let formal = name.function.signature(&db).formals()[name.slot].name();
+        let kind = match name.kind {
+            MatchKind::Exact => "=",
+            MatchKind::Partial => "~",
+            MatchKind::Positional => "@",
+        };
+        format!("{} {function} {formal}{kind}", name.argument)
+    };
+    [possible, proven].map(|names| names.into_iter().map(show).collect())
+}
+
+/// Every parameter in `file` except `...`, paired with its function.
+fn parameters(db: &OakDatabase, file: File) -> Vec<(FunctionId<'_>, usize)> {
+    let functions = file
+        .scopes(db)
+        .iter()
+        .filter_map(|scope| file.function(db, scope.scope_id(db)));
+    functions
+        .flat_map(|function| {
+            let formals = function.signature(db).formals().iter().enumerate();
+            formals
+                .filter(|(_, formal)| !formal.is_dots())
+                .map(move |(slot, _)| (function, slot))
+        })
+        .collect()
+}
+
+/// Each row gives the definitions, the outer call and the expected names.
+/// In these cases the possible and proven matches agree.
+#[test]
+fn names_need_an_accepted_match() {
+    let relay = "relay <- function(...) h(...)";
+    let cases: &[(&str, &str, &[&str])] = &[
+        // Argument indices include the input of a native pipe.
+        ("", "h(width = 1, wei = 2, size = 3)", &[
+            "0 h width=",
+            "1 h weight~",
+        ]),
+        ("", "h(1, weight = 2)", &["1 h weight="]),
+        ("", "h(width = , 1)", &["0 h width="]),
+        ("1 |> h(weight = _)", "h(weight", &["0 h weight="]),
+        ("1 |> h(weight = 2)", "h(weight", &["1 h weight="]),
+        ("", "unknown(width = 1)", &[]),
+        // A shipped declaration.
+        ("", "lapply(X = 1)", &[]),
+        // The callee rejects the call, although one of the names matches.
+        ("", "strict(width = 1, size = 2)", &[]),
+        ("", "h(width = 1, width = 2)", &[]),
+        ("", "h(w = 1)", &[]),
+        // `relay()` forwards these arguments to `h()`.
+        (relay, "relay(1, width = 2, wei = 3)", &[
+            "1 h width=",
+            "2 h weight~",
+        ]),
+        (
+            "relay <- function(size, ...) h(...)",
+            "relay(size = 1, width = 2)",
+            &["0 relay size=", "1 h width="],
+        ),
+        // `width` is written in the call to `h()`, not the call to `relay()`.
+        (
+            "relay <- function(...) h(width = 1, ...)",
+            "relay(wei = 2)",
+            &["0 h weight~"],
+        ),
+        // Each forwarding site contributes its own matches, even when
+        // two sites call the same function.
+        (
+            "relay <- function(...) c(h(...), other(...))",
+            "relay(wi = 1)",
+            &["0 h width~", "0 other wide~"],
+        ),
+        (
+            "relay <- function(...) c(h(...), h(...))",
+            "relay(width = 1)",
+            &["0 h width=", "0 h width="],
+        ),
+        (
+            "relay <- function(...) c(strict(...), h(...))",
+            "relay(width = 1, size = 2)",
+            &["0 h width="],
+        ),
+        // Neither an unplaced pipe input nor a call modified by an
+        // assignment contributes names. A call that computes an index
+        // is an ordinary call.
+        ("1 %>% h(width = 2)", "h(width", &[]),
+        ("h(1, weight = 2)[1] <- 3", "h(1", &[]),
+        ("`<-`(h(1, weight = 2), 3)", "h(1", &[]),
+        (
+            "relay <- function(...) h(1, ...)[1] <- 3",
+            "relay(weight = 2)",
+            &[],
+        ),
+        (
+            "relay <- function(...) h(1, ...)\nrelay(weight = 2)[1] <- 3",
+            "relay(weight",
+            &[],
+        ),
+        ("y[h(1, weight = 2)] <- 3", "h(1", &["1 h weight="]),
+    ];
+    for (definitions, outer, expected) in cases {
+        check_names(definitions, outer, [expected, expected]);
+    }
+}
+
+/// Each row gives the definitions, the outer call, the possible names and the
+/// proven ones.
+#[test]
+fn possible_names_judge_each_function_by_itself() {
+    let either = "f <- if (k) h else other";
+    let cases: &[(&str, &str, &[&str], &[&str])] = &[
+        (either, "f(wi = 1)", &["0 h width~", "0 other wide~"], &[]),
+        (either, "f(width = 1)", &["0 h width="], &[]),
+        // `w` is ambiguous in `h()`.
+        (either, "f(w = 1)", &["0 other wide~"], &[]),
+        (
+            "f <- if (k) h else strict",
+            "f(width = 1, size = 2)",
+            &["0 h width="],
+            &[],
+        ),
+        (
+            "f <- if (k) h else unknown",
+            "f(width = 1)",
+            &["0 h width="],
+            &[],
+        ),
+        // An exact name holds for every expansion.
+        (
+            either,
+            "f(width = 1, wide = 2, ...)",
+            &["0 h width=", "1 other wide="],
+            &[],
+        ),
+        // An exact `width` or `wide` in `...` can change what `wi` matches.
+        (
+            either,
+            "f(wi = 1, ...)",
+            &["0 h width~", "0 other wide~"],
+            &[],
+        ),
+        // A forwarding site can have several possible receivers.
+        (
+            "f <- if (k) h else strict; relay <- function(...) c(f(...), h(...))",
+            "relay(width = 1)",
+            &["0 h width=", "0 strict width=", "0 h width="],
+            &["0 h width="],
+        ),
+        (
+            "f <- if (k) h else strict; relay <- function(...) f(...)",
+            "relay(width = 1, size = 2)",
+            &["0 h width="],
+            &[],
+        ),
+        (
+            "f <- if (k) h else unknown; relay <- function(size, ...) f(...)",
+            "relay(size = 1, width = 2)",
+            &["0 relay size=", "1 h width="],
+            &["0 relay size="],
+        ),
+        (
+            "relay <- function(...) h(...); f <- if (k) h else relay",
+            "f(width = 1)",
+            &["0 h width=", "0 h width="],
+            &[],
+        ),
+        // An assignment modifies the call.
+        (
+            "f <- if (k) h else other; f(1, width = 2)[1] <- 3",
+            "f(1",
+            &[],
+            &[],
+        ),
+        (
+            "f <- if (k) h else other; relay <- function(...) f(1, ...)[1] <- 3",
+            "relay(width = 2)",
+            &[],
+            &[],
+        ),
+    ];
+    for (definitions, outer, possible, proven) in cases {
+        check_names(definitions, outer, [possible, proven]);
+    }
+}
+
+/// When the outer call forwards `...`, an abbreviation counts for each
+/// parameter it may select. Oak proves only exact matches. Rows follow
+/// [`possible_names_judge_each_function_by_itself()`].
+#[test]
+fn possible_names_depend_on_dots() {
+    let relay = "relay <- function(...) h(...)";
+    let abc = "k <- function(ab, abc, ac, ...) 1";
+    let cases: &[(&str, &str, &[&str], &[&str])] = &[
+        ("", "h(w = 1, ...)", &["0 h width~", "0 h weight~"], &[]),
+        ("", "h(..., w = 1)", &["1 h width~", "1 h weight~"], &[]),
+        ("", "h(w = , ...)", &["0 h width~", "0 h weight~"], &[]),
+        ("", "strict(w = 1, ...)", &["0 strict width~"], &[]),
+        // An exact name takes `width`, even without a value.
+        (
+            "",
+            "h(width = 1, wei = 2, ...)",
+            &["0 h width=", "1 h weight~"],
+            &["0 h width="],
+        ),
+        (
+            "",
+            "h(width = , w = 2, ...)",
+            &["0 h width=", "1 h weight~"],
+            &["0 h width="],
+        ),
+        ("", "h(width = 1, wi = 2, ...)", &["0 h width="], &[
+            "0 h width=",
+        ]),
+        // `w` and `wi` compete for `width`. If `...` supplies `width`
+        // exactly, `wi` goes to the `...` of `h()` and `w` may select `weight`.
+        ("", "h(w = 1, wi = 2, ...)", &["0 h weight~"], &[]),
+        ("", "h(wi = 1, wid = 2, ...)", &[], &[]),
+        // To disambiguate `w`, `...` must supply `width` or `weight`
+        // exactly. Splicing it twice would duplicate that exact match.
+        ("", "h(w = 1, ..., ...)", &[], &[]),
+        ("", "h(..., w = 1, ...)", &[], &[]),
+        ("", "h(..., wi = 1, ...)", &["1 h width~"], &[]),
+        (
+            "",
+            "h(..., w = 1, width = 2, ...)",
+            &["2 h width=", "1 h weight~"],
+            &["2 h width="],
+        ),
+        // The call is rejected whatever the `...` contains.
+        ("", "strict(w = 1, size = 2, ...)", &[], &[]),
+        ("", "h(wi = 1, weight = 2, weight = 3, ...)", &[], &[]),
+        // An exact name isn't an abbreviation of a longer one.
+        (
+            abc,
+            "k(ab = 1, a = 2, ...)",
+            &["0 k ab=", "1 k abc~", "1 k ac~"],
+            &["0 k ab="],
+        ),
+        // Only an exact name matches a parameter after the dots.
+        ("k <- function(..., size) 1", "k(s = 1, ...)", &[], &[]),
+        (
+            "k <- function(size, ..., sizes) 1",
+            "k(s = 1, ...)",
+            &["0 k size~"],
+            &[],
+        ),
+        (
+            "k <- function(..., size) 1",
+            "k(size = 1, ...)",
+            &["0 k size="],
+            &["0 k size="],
+        ),
+        ("", "h(`...` = 1, . = 2, `NA` = 3, ...)", &[], &[]),
+        // Through a wrapper.
+        (
+            relay,
+            "relay(w = 1, ...)",
+            &["0 h width~", "0 h weight~"],
+            &[],
+        ),
+        (
+            relay,
+            "relay(..., w = 1)",
+            &["1 h width~", "1 h weight~"],
+            &[],
+        ),
+        (relay, "relay(w = 1, ..., ...)", &[], &[]),
+        (relay, "relay(wi = 1, ..., ...)", &["0 h width~"], &[]),
+        (
+            relay,
+            "relay(width = 1, wei = 2, ...)",
+            &["0 h width=", "1 h weight~"],
+            &["0 h width="],
+        ),
+        // A site that splices `...` twice gets each name twice.
+        (
+            "relay <- function(...) h(..., ...)",
+            "relay(w = 1, ...)",
+            &[],
+            &[],
+        ),
+        (
+            "relay <- function(...) h(width = 1, ...)",
+            "relay(w = 1, ...)",
+            &["0 h weight~"],
+            &[],
+        ),
+        // The `wi` written in `h()` competes with `w` for `width`.
+        (
+            "relay <- function(...) h(wi = 1, ...)",
+            "relay(w = 1, ...)",
+            &["0 h weight~"],
+            &[],
+        ),
+        // The wrapper keeps an exact `weight`, so `h()` can't receive
+        // it through `...` to disambiguate `w` in favor of `width`.
+        (
+            "relay <- function(..., weight) h(...)",
+            "relay(w = 1, ...)",
+            &["0 h weight~"],
+            &[],
+        ),
+        // `w` passes once `weight` is supplied, and `weight` stays with the
+        // wrapper.
+        (
+            "relay <- function(weight, ...) h(...)",
+            "relay(w = 1, ...)",
+            &["0 relay weight~", "0 h weight~"],
+            &[],
+        ),
+        (
+            "relay <- function(w, ...) h(...)",
+            "relay(w = 1, ...)",
+            &["0 relay w="],
+            &["0 relay w="],
+        ),
+        // The wrapper may keep `width`, which is an abbreviation there.
+        (
+            "relay <- function(widths, ...) h(...)",
+            "relay(width = 1, ...)",
+            &["0 relay widths~", "0 h width="],
+            &[],
+        ),
+        // Splicing `...` twice would supply `widths` twice, so the wrapper
+        // keeps `width` in every accepted expansion.
+        (
+            "relay <- function(widths, ...) h(...)",
+            "relay(width = 1, ..., ...)",
+            &["0 relay widths~"],
+            &[],
+        ),
+        // For `w` to pass, the `...` has to supply `wider`. Then `wide` passes
+        // too and takes the parameter.
+        (
+            "relay <- function(wider, ...) other(...)",
+            "relay(w = 1, wide = 2, ...)",
+            &["1 other wide="],
+            &[],
+        ),
+        // Both abbreviations need `wider`, so neither passes without the other,
+        // and they compete for `wide`. With `woe` too, `wid` can pass alone.
+        (
+            "relay <- function(wider, ...) other(...)",
+            "relay(w = 1, wid = 2, ...)",
+            &[],
+            &[],
+        ),
+        (
+            "relay <- function(wider, woe, ...) other(...)",
+            "relay(w = 1, wid = 2, ...)",
+            &["0 relay woe~", "1 other wide~"],
+            &[],
+        ),
+        // `wi` can pass without `w`.
+        (
+            "relay <- function(wider, woe, ...) h(...)",
+            "relay(w = 1, wi = 2, ...)",
+            &["0 relay woe~", "1 h width~", "0 h weight~"],
+            &[],
+        ),
+        // Whenever `w` reaches `strict()`, `wide` does too. `strict()`
+        // has no parameter for `wide` and no `...`.
+        (
+            "relay <- function(widest, ...) strict(...)",
+            "relay(w = 1, wide = 2, ...)",
+            &[],
+            &[],
+        ),
+        (
+            "relay <- function(wider, ...) other(wide = 1, ...)",
+            "relay(w = 1, wide = 2, ...)",
+            &[],
+            &[],
+        ),
+        // Several sites.
+        (
+            "relay <- function(...) c(h(...), h(width = 1, ...))",
+            "relay(w = 1, ...)",
+            &["0 h width~", "0 h weight~", "0 h weight~"],
+            &[],
+        ),
+        // Each possible function by itself.
+        (
+            "f <- if (k) h else other",
+            "f(w = 1, ...)",
+            &["0 h width~", "0 h weight~", "0 other wide~"],
+            &[],
+        ),
+        (
+            "f <- if (k) h else unknown",
+            "f(wi = 1, ...)",
+            &["0 h width~"],
+            &[],
+        ),
+        ("", "unknown(w = 1, ...)", &[], &[]),
+        ("", "lapply(X = 1, F = 2, ...)", &[], &[]),
+        ("h(1, w = 2, ...)[1] <- 3", "h(1", &[], &[]),
+    ];
+    for (definitions, outer, possible, proven) in cases {
+        check_names(definitions, outer, [possible, proven]);
+    }
+}
+
+/// A positional argument need not prevent the wrapper from forwarding `w`.
+/// In `relay(w = 10, 2, width = )`, the empty `width` prevents `w` from
+/// matching the wrapper's parameter, but `2` can still supply its value.
+#[test]
+fn positional_arguments_dont_rule_out_a_name() {
+    check_names(
+        "strict <- function(width) width\nrelay <- function(width, ...) strict(...)",
+        "relay(w = 10, 2, ...)",
+        [&["0 relay width~", "0 strict width~"], &[]],
+    );
+}
+
+/// The function that supplies `...` keeps arguments that exactly name its
+/// other parameters. Each row gives the source, the call to inspect and
+/// the possible matches. Only the exact matches in these rows are proven.
+#[test]
+fn possible_names_leave_out_what_the_enclosing_function_keeps() {
+    let cases: &[(&str, &str, &[&str])] = &[
+        // `own()` can forward `width` but keeps an exact `weight`.
+        ("own <- function(weight, ...) h(w = 10, ...)", "h(w", &["0 h weight~"]),
+        ("own <- function(..., weight) h(w = 10, ...)", "h(w", &["0 h weight~"]),
+        ("own <- function(width, weight, ...) h(w = 10, ...)", "h(w", &[]),
+        // `wi` needs no other name.
+        (
+            "own <- function(width, weight, ...) h(wi = 10, ...)",
+            "h(wi",
+            &["0 h width~"],
+        ),
+        // The call supplies `weight` itself.
+        (
+            "own <- function(weight, ...) h(w = 10, weight = 1, ...)",
+            "h(w",
+            &["1 h weight=", "0 h width~"],
+        ),
+        // Only parameters of the function that supplies `...` exclude names.
+        (
+            "own <- function(weight, ...) function(i) h(w = i, ...)",
+            "h(w",
+            &["0 h weight~"],
+        ),
+        (
+            "own <- function(...) function(weight) h(w = weight, ...)",
+            "h(w",
+            &["0 h width~", "0 h weight~"],
+        ),
+        (
+            "own <- function(weight, ...) function(i, ...) h(w = i, ...)",
+            "h(w",
+            &["0 h width~", "0 h weight~"],
+        ),
+        // R reads the inner `...`, but the index binds it after the default.
+        // Oak can't identify the owner, so it rules out neither name.
+        (
+            "own <- function(weight, ...) function(x = h(w = 1, ...), ...) x",
+            "h(w",
+            &["0 h width~", "0 h weight~"],
+        ),
+        // The `...` may be another binding.
+        (
+            "own <- function(weight, ...) { if (k) `...` <- 1; h(w = 10, ...) }",
+            "h(w",
+            &["0 h width~", "0 h weight~"],
+        ),
+        // For `w` to select `width` in `h()`, `weight` must reach `h()`.
+        // `own()` keeps it instead.
+        (
+            "relay <- function(...) h(...); own <- function(weight, ...) relay(w = 10, ...)",
+            "relay(w",
+            &["0 h weight~"],
+        ),
+        // For `relay()` to forward `w`, it must receive an exact `widths`.
+        // Only the second `own()` can pass that name on.
+        (
+            "relay <- function(widths, ...) strict(...); own <- function(widths, ...) relay(w = 10, ...)",
+            "relay(w",
+            &["0 relay widths~"],
+        ),
+        (
+            "relay <- function(widths, ...) strict(...); own <- function(...) relay(w = 10, ...)",
+            "relay(w",
+            &["0 relay widths~", "0 strict width~"],
+        ),
+        // The exact `width` passes only if the `...` supplies `widths`.
+        (
+            "relay <- function(widths, ...) strict(...); own <- function(widths, ...) relay(width = 10, ...)",
+            "relay(width",
+            &["0 relay widths~"],
+        ),
+    ];
+    for (source, outer, possible) in cases {
+        let proven: Vec<&str> = possible
+            .iter()
+            .filter(|name| name.ends_with('='))
+            .copied()
+            .collect();
+        check_names(source, outer, [possible, &proven]);
+    }
+}
+
+fn check_names(definitions: &str, outer: &str, expected: [&[&str]; 2]) {
+    // Some rows have the call among the definitions.
+    let source = match definitions.contains(outer) {
+        true => definitions.to_string(),
+        false => format!("{definitions}\n{outer}"),
+    };
+    let expected = expected.map(|names| names.iter().map(|name| name.to_string()).collect());
+    assert_eq!(
+        (source.as_str(), names(&source, outer)),
+        (source.as_str(), expected)
+    );
+}

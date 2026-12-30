@@ -38,6 +38,7 @@ use std::rc::Rc;
 use aether_syntax::RCall;
 use oak_db::Db;
 use oak_db::DotsSite;
+use oak_db::File;
 use oak_db::FunctionId;
 use oak_db::Scope;
 use oak_index::replacement::replacement;
@@ -49,9 +50,12 @@ use oak_index::signature::ArgumentMap;
 use oak_index::signature::ArgumentMatch;
 use oak_index::signature::ArgumentSource;
 use oak_index::signature::CallArguments;
+use oak_index::signature::DotsDependentNames;
+use oak_index::signature::MatchKind;
 use oak_index::signature::Signature;
 use oak_index::signature::SuppliedArgument;
 use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
 
 use crate::SemanticModel;
 use crate::Type;
@@ -79,6 +83,7 @@ struct Callee<'db> {
 pub struct ForwardingSite<'db> {
     wrapper: FunctionId<'db>,
     splice: DotsSite<'db>,
+    head: CallHead<'db>,
     receivers: Vec<FunctionId<'db>>,
     /// `None` when Oak can't tell which arguments the call supplies.
     arguments: Option<CallArguments>,
@@ -209,7 +214,9 @@ impl ArgumentCount {
 /// matches Oak can establish. See [`CallLookup::resolve()`].
 pub struct CallMatches<'db> {
     db: &'db dyn Db,
-    head: Type<'db>,
+    file: File,
+    call: RCall,
+    head: CallHead<'db>,
     /// `None` when Oak can't tell which arguments the call supplies.
     arguments: Option<CallArguments>,
     /// See [`CallFacts::possible_arguments`].
@@ -282,6 +289,21 @@ pub struct ReceiverMatch<'db> {
     /// Where each expanded argument comes from. The receivers of one site share
     /// this list.
     pub sources: Rc<[ArgumentSource]>,
+}
+
+/// An argument name written in the outer call and a parameter it may select.
+/// See [`CallMatches::possible_names()`] and
+/// [`CallMatches::proven_names()`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SelectedName<'db> {
+    /// The index of the named argument in [`CallMatches::arguments()`].
+    pub(crate) argument: usize,
+    /// The callee, or the receiver at one of its sites.
+    pub(crate) function: FunctionId<'db>,
+    /// The index of the parameter in the signature of `function`.
+    pub(crate) slot: usize,
+    /// Never [`MatchKind::Positional`].
+    pub(crate) kind: MatchKind,
 }
 
 /// How the outer call matches one possible callee if the call's own `...` is
@@ -430,6 +452,8 @@ impl<'db> CallLookup<'db> {
         }
         CallMatches {
             db: self.db,
+            file: scope.file(self.db),
+            call: call.clone(),
             head,
             arguments,
             possible_arguments,
@@ -478,6 +502,7 @@ impl<'db> Callee<'db> {
 impl<'db> ForwardingSite<'db> {
     fn new(db: &'db dyn Db, wrapper: FunctionId<'db>, splice: DotsSite<'db>) -> Self {
         let CallFacts {
+            head,
             callees,
             mut arguments,
             mut unresolved,
@@ -490,6 +515,7 @@ impl<'db> ForwardingSite<'db> {
         Self {
             wrapper,
             splice,
+            head,
             receivers: callees,
             arguments,
             unresolved,
@@ -568,7 +594,7 @@ impl<'db> CallMatches<'db> {
     /// The type of the written call head. In `h(x) <- v`, this is the type
     /// of `h`, although the assignment calls `h<-()`.
     pub fn head(&self) -> Type<'db> {
-        self.head
+        self.head.ty
     }
 
     /// The arguments that [`ArgumentSource::Outer`] indexes, even if there are
@@ -612,6 +638,175 @@ impl<'db> CallMatches<'db> {
     /// [`ForwardingSite::unresolved()`] for those at a site.
     pub fn matches(&self) -> &[CalleeMatch<'db>] {
         self.matches_in(DotsView::EveryExpansion)
+    }
+
+    /// The argument names written in the outer call that may select one of
+    /// `parameters`, directly or through one wrapper. Each parameter is
+    /// identified by its function and its index in the signature.
+    ///
+    /// Oak matches each possible function independently, both at the outer
+    /// call and at each forwarding site. In `f <- if (flag) a else b; f(w = 10)`,
+    /// `w` can select `width` in `a()` and `weight` in `b()`. If `b()`
+    /// rejects the call, the match in `a()` still counts.
+    ///
+    /// The call head's type must contain the source function itself, not
+    /// just a shipped declaration that may stand for it. Oak excludes calls
+    /// that an assignment modifies and matches that R is known to reject.
+    ///
+    /// If the outer call forwards `...`, Oak also counts matches that depend
+    /// on its contents. With parameters `width` and `weight`, the `w` in
+    /// `h(w = 10, ...)` may select either. [`DotsDependentNames`] checks necessary
+    /// conditions only, so a name can count even if no expansion works.
+    /// Oak doesn't inspect the callers that supply the outer `...`.
+    ///
+    /// A possible match doesn't establish that the call runs or that the
+    /// name can be changed. A new name could be ambiguous or match a
+    /// parameter of the wrapper instead.
+    ///
+    /// In `relay <- function(...) h(w = 10, ...)`, `w` belongs to the call
+    /// to `h()`, not to any call to `relay()`. Resolve `h(w = 10, ...)`
+    /// as the outer call to find what `w` may select.
+    pub(crate) fn possible_names(
+        &self,
+        parameters: &[(FunctionId<'db>, usize)],
+    ) -> Vec<SelectedName<'db>> {
+        let mut names = self.selected_names(HeadEvidence::Possible);
+        names.retain(|name| parameters.contains(&(name.function, name.slot)));
+        names.extend(self.names_that_depend_on_dots(parameters));
+        names
+    }
+
+    /// The argument names whose matches hold for every expansion of the
+    /// outer `...` that R accepts. The outer call must identify exactly one
+    /// source function. For a forwarded name, the receiving call must too.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "a possible name isn't enough for a warning or an edit"
+        )
+    )]
+    pub(crate) fn proven_names(&self) -> Vec<SelectedName<'db>> {
+        self.selected_names(HeadEvidence::Only)
+    }
+
+    /// The matches that hold for every accepted expansion, for each function
+    /// that meets `evidence`.
+    fn selected_names(&self, evidence: HeadEvidence) -> Vec<SelectedName<'db>> {
+        let mut names = Vec::new();
+        for outer in self.accepting_callees(evidence) {
+            let direct = outer.arguments.arguments().iter().copied().enumerate();
+            names.extend(direct.filter_map(|(argument, matched)| {
+                SelectedName::new(argument, outer.callee, matched)
+            }));
+            for inner in outer.accepting_receivers(self.db, evidence) {
+                names.extend(inner.matched_sources().filter_map(
+                    |(source, matched)| match source {
+                        ArgumentSource::Outer(argument) => {
+                            SelectedName::new(argument, inner.receiver, matched)
+                        },
+                        ArgumentSource::Receiver(_) => None,
+                    },
+                ));
+            }
+        }
+        names
+    }
+
+    /// Possible matches that depend on the outer `...` and so aren't in
+    /// [`Self::selected_names()`].
+    fn names_that_depend_on_dots(
+        &self,
+        parameters: &[(FunctionId<'db>, usize)],
+    ) -> Vec<SelectedName<'db>> {
+        let Some(arguments) = &self.arguments else {
+            return Vec::new();
+        };
+        let supplied = arguments.supplied();
+        if !supplied.contains(&SuppliedArgument::ForwardedDots) {
+            return Vec::new();
+        }
+        let is_named = |(function, slot): &(FunctionId<'db>, usize)| {
+            let parameter = function.signature(self.db).formals()[*slot].name();
+            supplied.iter().any(|argument| {
+                matches!(argument, SuppliedArgument::Named { name, .. } if parameter.starts_with(name))
+            })
+        };
+        let parameters: Vec<_> = parameters.iter().copied().filter(is_named).collect();
+        if parameters.is_empty() {
+            return Vec::new();
+        }
+        let slots = |function: FunctionId<'db>| -> Vec<usize> {
+            let of_function = parameters.iter().filter(|(owner, _)| *owner == function);
+            of_function.map(|(_, slot)| *slot).collect()
+        };
+        // Only matches that require an exact name from `...` need the
+        // lookup of its owner.
+        let owned = OnceCell::new();
+        let may_contain = |name: &str| {
+            !owned
+                .get_or_init(|| self.names_of_dots_owner())
+                .contains(name)
+        };
+
+        let mut names = Vec::new();
+        for outer in self.accepting_callees(HeadEvidence::Possible) {
+            let wrapper = outer.callee.signature(self.db);
+            let callee_slots = slots(outer.callee);
+            if !callee_slots.is_empty() {
+                let dependent = DotsDependentNames::of_callee(wrapper, &supplied, &outer.arguments);
+                names.extend(callee_slots.into_iter().filter_map(|slot| {
+                    SelectedName::from_source(
+                        dependent.selecting(slot, may_contain)?,
+                        outer.callee,
+                        slot,
+                    )
+                }));
+            }
+            for inner in outer.accepting_receivers(self.db, HeadEvidence::Possible) {
+                let receiver_slots = slots(inner.receiver);
+                let written = inner.site.arguments.as_ref();
+                let Some(written) = written.filter(|_| !receiver_slots.is_empty()) else {
+                    continue;
+                };
+                let dependent = DotsDependentNames::of_receiver(
+                    wrapper,
+                    &supplied,
+                    &outer.arguments,
+                    inner.receiver.signature(self.db),
+                    &written.supplied(),
+                    &inner.arguments,
+                );
+                names.extend(receiver_slots.into_iter().filter_map(|slot| {
+                    SelectedName::from_source(
+                        dependent.selecting(slot, may_contain)?,
+                        inner.receiver,
+                        slot,
+                    )
+                }));
+            }
+        }
+        names
+    }
+
+    /// The parameter names of the function that supplies the outer `...`.
+    /// In `function(weight, ...) h(w = 10, ...)`, an exact `weight` stays
+    /// with the enclosing function, so it can't disambiguate `w` in `h()`.
+    /// Returns an empty set if Oak can't identify the function.
+    fn names_of_dots_owner(&self) -> FxHashSet<&'db str> {
+        let Some(owner) = self.file.dots_owner(self.db, &self.call) else {
+            return FxHashSet::default();
+        };
+        let formals = owner.signature(self.db).formals().iter();
+        formals.map(|formal| formal.name()).collect()
+    }
+
+    /// The matches with the functions that `evidence` allows, except those that
+    /// R is known to reject.
+    fn accepting_callees(&self, evidence: HeadEvidence) -> impl Iterator<Item = &CalleeMatch<'db>> {
+        self.matches().iter().filter(move |outer| {
+            self.head.identifies(self.db, outer.callee, evidence) && !outer.arguments.is_rejected()
+        })
     }
 
     fn matches_in(&self, view: DotsView) -> &[CalleeMatch<'db>] {
@@ -761,6 +956,18 @@ impl<'db> DirectMatch<'_, 'db> {
 }
 
 impl<'db> CalleeMatch<'db> {
+    /// Like [`CallMatches::accepting_callees()`], for the receivers.
+    fn accepting_receivers(
+        &self,
+        db: &'db dyn Db,
+        evidence: HeadEvidence,
+    ) -> impl Iterator<Item = &ReceiverMatch<'db>> {
+        self.receivers.iter().filter(move |inner| {
+            inner.site.head.identifies(db, inner.receiver, evidence) &&
+                !inner.arguments.is_rejected()
+        })
+    }
+
     fn new(
         db: &'db dyn Db,
         callee: &Rc<Callee<'db>>,
@@ -802,6 +1009,38 @@ impl<'db> CalleeMatch<'db> {
             receivers,
             facts: Rc::clone(callee),
         }
+    }
+}
+
+impl<'db> SelectedName<'db> {
+    /// `None` for a name written at the site.
+    fn from_source(
+        (source, kind): (ArgumentSource, MatchKind),
+        function: FunctionId<'db>,
+        slot: usize,
+    ) -> Option<Self> {
+        let ArgumentSource::Outer(argument) = source else {
+            return None;
+        };
+        Some(Self {
+            argument,
+            function,
+            slot,
+            kind,
+        })
+    }
+
+    /// `None` unless the argument matched a parameter by name.
+    fn new(argument: usize, function: FunctionId<'db>, matched: ArgumentMatch) -> Option<Self> {
+        let ArgumentMatch::Formal { index, kind } = matched else {
+            return None;
+        };
+        (kind != MatchKind::Positional).then_some(Self {
+            argument,
+            function,
+            slot: index,
+            kind,
+        })
     }
 }
 
@@ -953,10 +1192,51 @@ impl<'a, 'db> CompleteRoute<'a, 'db> {
     }
 }
 
+/// What the written call head tells us about the function that receives
+/// the arguments.
+#[derive(Debug, Clone, Copy)]
+struct CallHead<'db> {
+    /// This is the type of `h` in `h(x) <- v`, although the call runs `h<-()`.
+    ty: Type<'db>,
+    /// An assignment definitely modifies the call, so its written arguments may
+    /// go to `h<-()` too, or instead, or the call may fail.
+    /// [`Unresolved::Callee`] also covers uncertain call heads.
+    is_modified: bool,
+}
+
+/// Whether the call head must identify a function uniquely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadEvidence {
+    /// The type of the head contains the function.
+    Possible,
+    /// The type of the head is exactly the function, without `Unknown` beside it.
+    Only,
+}
+
+impl<'db> CallHead<'db> {
+    /// Whether the head identifies `function` directly with the required
+    /// certainty. A shipped declaration alone doesn't identify any of the
+    /// source functions it may stand for.
+    fn identifies(
+        self,
+        db: &'db dyn Db,
+        function: FunctionId<'db>,
+        evidence: HeadEvidence,
+    ) -> bool {
+        let function_type = Type::Function(function);
+        let is_possible = !self.is_modified &&
+            !function.is_shipped(db) &&
+            members(db, &self.ty).contains(&function_type);
+        match evidence {
+            HeadEvidence::Possible => is_possible,
+            HeadEvidence::Only => is_possible && self.ty == function_type,
+        }
+    }
+}
+
 /// What Oak knows about any call, whether it is the outer one or a site.
 struct CallFacts<'db> {
-    /// The type of the written head, whether or not the call runs it.
-    head: Type<'db>,
+    head: CallHead<'db>,
     callees: Vec<FunctionId<'db>>,
     arguments: Option<CallArguments>,
     /// With [`Unresolved::PossibleReplacement`], the written arguments may
@@ -974,7 +1254,8 @@ impl<'db> CallFacts<'db> {
         let calls_head = !matches!(replacement, Some(Replacement::Setter | Replacement::Fails));
         let head = SemanticModel::new(db, scope.file(db)).call_head_type(scope, call);
         let is_known = matches!(head, Type::Function(function) if !function.is_shipped(db));
-        if !is_known || (replacement.is_some() && !is_possible) {
+        let is_modified = replacement.is_some() && !is_possible;
+        if !is_known || is_modified {
             unresolved.push(Unresolved::Callee);
         }
         if is_possible {
@@ -1014,7 +1295,10 @@ impl<'db> CallFacts<'db> {
             false => (arguments, None),
         };
         Self {
-            head,
+            head: CallHead {
+                ty: head,
+                is_modified,
+            },
             callees,
             arguments,
             possible_arguments,
@@ -1027,12 +1311,8 @@ impl<'db> CallFacts<'db> {
 /// declaration specifies positional matching. A shipped declaration comes
 /// before the source functions it may stand for.
 fn candidates<'db>(db: &'db dyn Db, head: Type<'db>) -> Vec<FunctionId<'db>> {
-    let members = match &head {
-        Type::Union(union) => union.elements(db),
-        _ => std::slice::from_ref(&head),
-    };
     let mut functions = Vec::new();
-    for member in members {
+    for member in members(db, &head) {
         let Type::Function(function) = member else {
             continue;
         };
@@ -1047,4 +1327,11 @@ fn candidates<'db>(db: &'db dyn Db, head: Type<'db>) -> Vec<FunctionId<'db>> {
         }
     }
     functions
+}
+
+fn members<'a, 'db>(db: &'db dyn Db, head: &'a Type<'db>) -> &'a [Type<'db>] {
+    match head {
+        Type::Union(union) => union.elements(db),
+        _ => std::slice::from_ref(head),
+    }
 }

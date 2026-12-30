@@ -1159,6 +1159,7 @@ fn competing_partial_names_beside_dots() {
 
 /// Renaming the parameter `width` must also edit the argument name in
 /// `h(width = ...)` and the reference in `FUN = width` or `FUN = "width"`.
+/// A reference search finds both.
 #[test]
 fn a_parameter_named_in_a_string_beside_dots() {
     for quote in ["\"", ""] {
@@ -1171,6 +1172,7 @@ fn a_parameter_named_in_a_string_beside_dots() {
             let file = upsert(&mut db, "test.R", &text);
             let argument = text.find("FUN = ").unwrap() + "FUN = ".len();
             let sites = [14, argument as u32].map(TextSize::from);
+            let caller = TextSize::from(text.rfind("width = function").unwrap() as u32);
             assert_eq!(
                 goto_definition(&db, file, sites[1])
                     .iter()
@@ -1183,7 +1185,7 @@ fn a_parameter_named_in_a_string_beside_dots() {
                     .iter()
                     .map(|reference| reference.range.start())
                     .collect();
-                assert_eq!(references, sites);
+                assert_eq!(references, [sites[0], sites[1], caller]);
                 let edits = rename(&db, file, site, "size").unwrap();
                 assert_eq!(edited_text(&db, file, &edits), source("size"));
             }

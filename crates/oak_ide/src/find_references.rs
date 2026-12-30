@@ -13,6 +13,15 @@ use crate::FileRange;
 /// Qualified uses match by name and defining package. Member names match
 /// by name and operator. If a qualified name has no definition site, the
 /// search matches the same package and name across files instead.
+///
+/// A search from a workspace parameter also finds argument names that may
+/// select it, directly or through one wrapper that forwards `...`. For
+/// example, a search from `width` in `h()` can find `w` in `h(w = 10)`.
+/// The name counts for each function the call may run. If the match depends
+/// on an unknown `...`, Oak checks only necessary conditions.
+///
+/// A search can't start from an argument name.
+///
 /// See [`SemanticModel::references_at()`].
 pub fn find_references(
     db: &dyn Db,

@@ -1,6 +1,7 @@
 use aether_syntax::AnyRExpression;
 use aether_syntax::RCall;
 use aether_syntax::RFunctionDefinition;
+use aether_syntax::RParameters;
 use aether_syntax::RSyntaxNode;
 use biome_rowan::AstNode;
 use biome_rowan::AstNodeList;
@@ -13,6 +14,8 @@ use oak_core::syntax_ext::AnyRStatementExt;
 use oak_core::syntax_ext::RCallExt;
 use oak_core::syntax_ext::RIdentifierExt;
 use oak_index::semantic_index::DefinitionKind;
+use oak_index::semantic_index::ScopeId;
+use oak_index::signature::Formal;
 use oak_index::value_eval::literal_constant;
 
 use crate::Db;
@@ -56,6 +59,35 @@ impl<'db> File {
                 // rest captured.
                 analyzed.contains_range(range).then_some((scope, call))
             })
+    }
+
+    /// The function that supplies all the `...` spliced by `call`. In
+    /// `function(...) function(i) h(i, ...)`, this is the outer function.
+    /// Returns `None` if there are no splices or Oak can't establish that
+    /// they all read the same parameter.
+    ///
+    /// `call` must come from this file's current syntax tree.
+    pub fn dots_owner(self, db: &'db dyn Db, call: &RCall) -> Option<FunctionId<'db>> {
+        let dots = call.spliced_dots();
+        let mut reads = dots.iter().map(|dots| DotsRead::new(db, self, dots));
+        let owner = reads.next()??.certain_owner()?;
+        if !reads.all(|read| read.and_then(|read| read.certain_owner()) == Some(owner)) {
+            return None;
+        }
+        // R evaluates defaults with all parameters in scope, but the index
+        // binds them in order. In `function(...) function(x = h(...), ...) x`,
+        // the index finds the outer `...` where R reads the inner one.
+        let range = self.scope(db, owner)?.range(db);
+        let may_read_later_dots = call
+            .syntax()
+            .ancestors()
+            .filter_map(RParameters::cast)
+            .filter(|parameters| has_dots_after(parameters, call))
+            .any(|parameters| range.contains_range(parameters.syntax().text_trimmed_range()));
+        if may_read_later_dots {
+            return None;
+        }
+        self.function(db, owner)
     }
 }
 
@@ -155,29 +187,62 @@ impl<'db> FunctionId<'db> {
     /// Whether `dots`, a `...` in this function's literal, reads the function's
     /// own parameter.
     fn dots_binding(self, db: &'db dyn Db, dots: &AnyRExpression) -> DotsBinding {
-        let index = self.file(db).semantic_index(db);
-        let site = index
-            .occurrence_at(dots.syntax().text_trimmed_range().start())
-            .and_then(|occurrence| Some((occurrence.scope(), occurrence.expression()?)));
-        let Some((scope, use_id)) = site else {
+        let Some(read) = DotsRead::new(db, self.file(db), dots) else {
             return DotsBinding::Uncertain;
         };
-        let mut own = 0;
-        let mut others = 0;
-        for (owner, definition) in index.reaching_definitions(scope, use_id) {
-            let kind = index.definitions(owner)[definition].kind();
-            if owner == self.scope_id(db) && matches!(kind, DefinitionKind::Parameter(_)) {
-                own += 1;
-            } else {
-                others += 1;
-            }
-        }
-        match (own, others) {
-            (0, 1..) => DotsBinding::Other,
-            (1.., 0) if index.use_is_bound(scope, use_id) => DotsBinding::Own,
-            _ => DotsBinding::Uncertain,
+        let own = Some(self.scope_id(db));
+        if read.certain_owner() == own {
+            DotsBinding::Own
+        } else if !read.owners.is_empty() && !read.owners.contains(&own) {
+            DotsBinding::Other
+        } else {
+            DotsBinding::Uncertain
         }
     }
+}
+
+/// The bindings that one `...` may read.
+struct DotsRead {
+    /// Each reaching definition contributes its function's scope if it is
+    /// a parameter, or `None` otherwise.
+    owners: Vec<Option<ScopeId>>,
+    is_bound: bool,
+}
+
+impl DotsRead {
+    /// `None` if the index has no use at `dots`.
+    fn new(db: &dyn Db, file: File, dots: &AnyRExpression) -> Option<Self> {
+        let index = file.semantic_index(db);
+        let occurrence = index.occurrence_at(dots.syntax().text_trimmed_range().start())?;
+        let (scope, use_id) = (occurrence.scope(), occurrence.expression()?);
+        let owners = index
+            .reaching_definitions(scope, use_id)
+            .map(|(owner, definition)| {
+                let kind = index.definitions(owner)[definition].kind();
+                matches!(kind, DefinitionKind::Parameter(_)).then_some(owner)
+            })
+            .collect();
+        Some(Self {
+            owners,
+            is_bound: index.use_is_bound(scope, use_id),
+        })
+    }
+
+    /// The function scope if the index resolves this use to the same
+    /// parameter on every path.
+    fn certain_owner(&self) -> Option<ScopeId> {
+        let owner = (*self.owners.first()?)?;
+        let is_certain = self.is_bound && self.owners.iter().all(|other| *other == Some(owner));
+        is_certain.then_some(owner)
+    }
+}
+
+fn has_dots_after(parameters: &RParameters, call: &RCall) -> bool {
+    let end = call.syntax().text_trimmed_range().end();
+    parameters.items().iter().flatten().any(|parameter| {
+        parameter.syntax().text_trimmed_range().start() >= end &&
+            Formal::from_parameter(&parameter).is_some_and(|formal| formal.is_dots())
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

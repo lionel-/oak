@@ -1024,11 +1024,16 @@ fn test_rename_checks_callers_from_every_cursor() {
             assert_eq!(find_references(&db, file, name.start(), true), []);
         }
         let references = find_references(&db, file, sites[0].start(), true);
-        // References include the formal and its reads, but not the later
-        // writes or the argument names that rename also edits.
-        assert_eq!(ranges(&references), [
-            sites[0], sites[1], sites[3], sites[5]
-        ]);
+        // References include the formal, its reads and the argument names, but
+        // not the later writes that rename also edits. A refused rename doesn't
+        // hide the argument names.
+        let mut expected = vec![sites[0], sites[1], sites[3], sites[5]];
+        for (start, _) in calls.match_indices("(w") {
+            let name = calls[start + 1..].split(' ').next().unwrap();
+            let start = TextSize::of(FUNCTION) + TextSize::from(start as u32 + 1);
+            expected.push(TextRange::at(start, TextSize::of(name)));
+        }
+        assert_eq!(ranges(&references), expected);
     }
 }
 

@@ -14,8 +14,12 @@
 //! [`SemanticModel`]: crate::SemanticModel
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 
+use aether_syntax::RCall;
+use biome_rowan::AstNode;
+use biome_rowan::AstSeparatedList;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_core::string::may_spell;
@@ -25,6 +29,7 @@ use oak_db::workspace_files;
 use oak_db::Db;
 use oak_db::Definition;
 use oak_db::File;
+use oak_db::FunctionId;
 use oak_db::Identifier;
 use oak_db::MemberKind;
 use oak_db::Name;
@@ -34,8 +39,11 @@ use oak_db::Package;
 use oak_db::Resolution;
 use oak_db::RootKind;
 use oak_index::semantic_index::DefinitionKind;
+use oak_index::signature::is_uncertain_name;
+use oak_index::signature::supplied_name;
 use oak_index::ScopeId;
 
+use crate::CallLookup;
 use crate::ResolvedCursor;
 use crate::ResolvedVariable;
 use crate::Resolver;
@@ -64,6 +72,15 @@ pub enum References<'db> {
         /// Bare uses that may read one of `definitions`, including the roots
         /// of replacement writes such as `x` in `x$a <- 1`. Qualified uses
         /// match by name and the package that owns a file-scope definition.
+        ///
+        /// For a workspace parameter, `uses` also includes argument names in
+        /// workspace calls that may select it, directly or through one wrapper
+        /// that forwards `...`. For example, `w` in `h(w = 10)` can refer to
+        /// the parameter `width`.
+        ///
+        /// A name counts for each function the call may run. If the match
+        /// depends on an unknown `...`, Oak checks only necessary conditions.
+        /// It doesn't establish that any expansion produces the match.
         uses: Vec<NameSite>,
         /// The bindings of the name at the cursor. Never a replacement write.
         /// Empty when lookup finds no binding, and then so is `uses`.
@@ -387,8 +404,98 @@ fn definition_references<'db>(
             let packages = target_packages(db, &definitions);
             collect_package_qualified_uses(db, file, packages, name, &mut uses);
         }
+        // A parameter is local, but its callers can be in any workspace file.
+        uses.extend(caller_tags(db, &definitions));
     }
     References::Bound { uses, definitions }
+}
+
+/// Argument names in workspace calls that may select a parameter among
+/// `definitions`. See [`CallMatches::possible_names()`].
+///
+/// [`CallMatches::possible_names()`]: crate::CallMatches::possible_names
+fn caller_tags<'db>(db: &'db dyn Db, definitions: &[Definition<'db>]) -> Vec<NameSite> {
+    let parameters = callable_parameters(db, definitions);
+    if parameters.is_empty() {
+        return Vec::new();
+    }
+    let names: Vec<&str> = parameters
+        .iter()
+        .map(|(function, slot)| function.signature(db).formals()[*slot].name())
+        .collect();
+    selecting_tags(db, &parameters, |call| may_name(call, &names))
+}
+
+/// Workspace parameters to search for, each identified by its function and
+/// its index in the signature. R doesn't match `...` by name. Oak also skips
+/// parameters whose names it can't read reliably.
+fn callable_parameters<'db>(
+    db: &'db dyn Db,
+    definitions: &[Definition<'db>],
+) -> Vec<(FunctionId<'db>, usize)> {
+    definitions
+        .iter()
+        .filter(|definition| matches!(definition.kind(db), DefinitionKind::Parameter(_)))
+        .filter(|definition| workspace_files(db).contains(&definition.file(db)))
+        .filter_map(|definition| {
+            let name = definition.name(db).text(db).as_str();
+            if name == "..." || is_uncertain_name(name) {
+                return None;
+            }
+            let function = definition.file(db).function(db, definition.scope(db))?;
+            Some((function, function.signature(db).position(name)?))
+        })
+        .collect()
+}
+
+/// Argument names in workspace calls that may select one of `parameters`.
+/// `keep` can rule out a call before Oak looks up its head.
+fn selecting_tags<'db>(
+    db: &'db dyn Db,
+    parameters: &[(FunctionId<'db>, usize)],
+    keep: impl Fn(&RCall) -> bool,
+) -> Vec<NameSite> {
+    let lookup = CallLookup::new(db);
+    let mut tags = Vec::new();
+    for &file in workspace_files(db) {
+        for (scope, call) in file.analyzed_calls(db, &keep) {
+            let answer = lookup.resolve(scope, &call);
+            let Some(arguments) = answer.arguments() else {
+                continue;
+            };
+            // One name can reach the parameter directly and at many sites.
+            let selecting: BTreeSet<usize> = answer
+                .possible_names(parameters)
+                .into_iter()
+                .map(|name| name.argument)
+                .collect();
+            tags.extend(selecting.into_iter().filter_map(|argument| {
+                let name = arguments.syntax(argument)?.name_clause()?.name().ok()?;
+                Some(NameSite {
+                    file,
+                    range: name.syntax().text_trimmed_range(),
+                })
+            }));
+        }
+    }
+    tags
+}
+
+/// A call can name a parameter only with its full name or a prefix.
+/// Decode names as the matcher does, so `"\x77"` counts as a prefix of
+/// `width`.
+fn may_name(call: &RCall, names: &[&str]) -> bool {
+    let Ok(arguments) = call.arguments() else {
+        return false;
+    };
+    arguments
+        .items()
+        .iter()
+        .filter_map(|argument| argument.ok()?.name_clause()?.name().ok())
+        .any(|tag| {
+            let tag = supplied_name(&tag);
+            names.iter().any(|name| name.starts_with(&tag))
+        })
 }
 
 fn is_replacement(db: &dyn Db, def: Definition<'_>) -> bool {
@@ -767,6 +874,56 @@ mod tests {
     use url::Url;
 
     use super::all_matching_files;
+    use super::callable_parameters;
+    use super::caller_tags;
+    use super::selecting_tags;
+
+    #[test]
+    fn filtered_and_full_searches_find_the_same_caller_tags() {
+        let calls = [
+            "h(width = 1); h(w = 1); h(1); h(we = 1); h(weight = 1, w = 2); h(size = 1)",
+            r#"h("\x77idth" = 1); h('w' = 1); h(`wid` = 1); h(`\x77idth` = 1); h("" = 1)"#,
+            "h(width = , 1); h(width = 1, w = 2); h(width = 1, ...); h(w = 1, ...); h(widths = 1)",
+            "1 |> h(width = _); 1 |> h(w = 2); 1 |> relay(weight = _); 1 %>% h(width = 1)",
+            "relay(w = 1, weight = 2); relay(width = 1); relay(...); relay(width = 1, ...)",
+            "both(w = 1); both(width = 1); both(weight = 1); both(size = 1)",
+            "f(width = 1); h(y, width = 1)[1] <- 2; y[h(y, width = 1)] <- 2",
+            "h(..., w = 1); h(w = 1, ..., ...); h(w = 1, we = 2, ...); relay(w = 1, ...); both(w = 1, ...)",
+            "own <- function(weight, ...) { h(w = 1, ...); relay(w = 1, ...); f(w = 1, ...) }",
+            "h(width = ...); h(width = 1",
+        ];
+        for calls in calls {
+            let mut db = OakDatabase::new();
+            let source = format!(
+                "h <- function(width, weight = 1, ...) width
+k <- function(weight, ...) weight
+relay <- function(...) h(width = 1, ...)
+both <- function(size, ...) c(h(...), k(...))
+f <- if (flag) h else k
+escaped <- function(`\\x77idth`, ...) 1
+{calls}
+"
+            );
+            let url = Url::parse("file:///main.R").unwrap();
+            let file = db.upsert_editor(FilePath::from_url(&url), source);
+            let scopes = file.scopes(&db).iter();
+            // Neither `...` nor the escaped name can be a target.
+            let mut searched = 0;
+            for definition in scopes.flat_map(|scope| scope.definitions(&db)) {
+                let parameters = callable_parameters(&db, &[definition]);
+                if parameters.is_empty() {
+                    continue;
+                }
+                searched += 1;
+                assert_eq!(
+                    caller_tags(&db, &[definition]),
+                    selecting_tags(&db, &parameters, |_| true)
+                );
+            }
+            let own = usize::from(calls.starts_with("own"));
+            assert_eq!(searched, 4 + own);
+        }
+    }
 
     #[test]
     fn ordinary_escapes_do_not_trigger_searches() {

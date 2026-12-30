@@ -16,6 +16,7 @@ use tokio::sync::mpsc::unbounded_channel;
 use tokio::time::timeout;
 use tower_lsp_server::jsonrpc::ErrorCode;
 use tower_lsp_server::ls_types as lsp_types;
+use tower_lsp_server::ls_types::Location;
 use tower_lsp_server::ls_types::PrepareRenameResponse;
 use tower_lsp_server::ls_types::RenameParams;
 use tower_lsp_server::ls_types::TextDocumentPositionParams;
@@ -588,6 +589,31 @@ async fn test_rename_in_malformed_text() {
     .await;
 }
 
+/// Find References includes `w` even when it may select either `width` or
+/// `weight`. Rename refuses to change `width` in that case.
+#[tokio::test]
+async fn test_references_and_rename_of_a_parameter_with_callers() {
+    with_rename_client(async |mut client| {
+        let text = "h <- function(width = 0, ...) width\nh(w = 1)\n";
+        let edited = [((0, 14), (0, 19)), ((0, 30), (0, 35)), ((1, 2), (1, 3))];
+        client.open(text).await;
+        client.assert_references(0, 14, &edited).await;
+        client.assert_edited(0, 14, &edited).await;
+
+        client
+            .change(&format!(
+                "{text}f <- if (flag) h else function(weight, ...) weight\nf(w = 2)\n"
+            ))
+            .await;
+        let [formal, body, caller] = edited;
+        client
+            .assert_references(0, 14, &[formal, body, caller, ((3, 2), (3, 3))])
+            .await;
+        client.assert_refused(0, 14, "Can't rename `width` to `size`: `w =` at test.R:4:3 would supply `...` instead of the renamed parameter.").await;
+    })
+    .await;
+}
+
 /// The main loop handles `rename()` synchronously, so it can't process a
 /// cancellation message during the request. Cancel the database directly
 /// to check that `respond()` returns `ContentModified`.
@@ -614,8 +640,8 @@ fn test_cancelled_rename_asks_the_client_to_retry() {
 /// A line and a character, both counted from zero.
 type Point = (u32, u32);
 
-/// A test client that sends rename requests for `test.R` with `size` as
-/// the new name.
+/// A test client that sends requests about `test.R`. Renames use `size` as the
+/// new name.
 struct RenameClient {
     wire: WireClient,
     uri: Uri,
@@ -664,6 +690,19 @@ impl RenameClient {
         let params = json!({"newName": "size"});
         self.request("textDocument/rename", line, character, params)
             .await
+    }
+
+    async fn assert_references(&mut self, line: u32, character: u32, ranges: &[(Point, Point)]) {
+        let params = json!({"context": {"includeDeclaration": true}});
+        let response = self
+            .request("textDocument/references", line, character, params)
+            .await;
+        let locations: Vec<Location> = ranges
+            .iter()
+            .map(|&(start, end)| Location::new(self.uri.clone(), range(start, end)))
+            .collect();
+        assert_eq!(response["result"], json!(locations));
+        assert_eq!(response.get("error"), None);
     }
 
     async fn assert_refused(&mut self, line: u32, character: u32, message: &str) {

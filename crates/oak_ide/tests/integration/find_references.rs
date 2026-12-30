@@ -13,13 +13,18 @@
 //! then by source offset), so tests assert the full result vector rather than
 //! membership.
 
+use biome_rowan::TextRange;
 use biome_rowan::TextSize;
+use oak_db::File;
 use oak_db::OakDatabase;
 use oak_ide::find_references;
+use oak_ide::rename;
 use oak_package_metadata::namespace::Namespace;
 use salsa::Setter;
 
+use crate::support::add_workspace_package;
 use crate::support::default_package;
+use crate::support::edit_ranges;
 use crate::support::install_library_package;
 use crate::support::install_library_package_files;
 use crate::support::install_workspace_package;
@@ -781,4 +786,754 @@ fn references_include_string_heads_but_not_ordinary_strings() {
             range(32, 35)
         ]);
     }
+}
+
+// --- Argument names of callers ---
+
+/// `source` without its `@` markers, and the ranges they delimit.
+fn unmarked(source: &str) -> (String, Vec<TextRange>) {
+    let mut text = String::new();
+    let mut found = Vec::new();
+    for (index, piece) in source.split('@').enumerate() {
+        let start = TextSize::of(&text);
+        text.push_str(piece);
+        if index % 2 == 1 {
+            found.push(TextRange::new(start, TextSize::of(&text)));
+        }
+    }
+    assert_eq!(source.matches('@').count(), 2 * found.len());
+    (text, found)
+}
+
+/// Check the full set of references with and without the declaration.
+/// The first two marks in the first file are the parameter and a read in
+/// the body. Both must give the same references.
+fn check_files(db: &OakDatabase, files: &[File], sources: &[&str]) {
+    let marks: Vec<_> = sources.iter().map(|source| unmarked(source).1).collect();
+    let found = |cursor: TextRange, include_declaration| {
+        let refs = find_references(db, files[0], cursor.start(), include_declaration);
+        let found = |file: &File| {
+            let refs = refs.iter().filter(|site| site.file == *file);
+            refs.map(|site| site.range).collect::<Vec<_>>()
+        };
+        assert!(refs.iter().all(|site| files.contains(&site.file)));
+        files.iter().map(found).collect::<Vec<_>>()
+    };
+    let mut without_declaration = marks.clone();
+    without_declaration[0].remove(0);
+    for cursor in &marks[0][..2] {
+        assert_eq!((sources, found(*cursor, true)), (sources, marks.clone()));
+        assert_eq!(
+            (sources, found(*cursor, false)),
+            (sources, without_declaration.clone())
+        );
+    }
+}
+
+/// Like [`check_files()`], for one file.
+fn check_marked(source: &str) {
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "test.R", &unmarked(source).0);
+    check_files(&db, &[file], &[source]);
+}
+
+/// Each row follows `h <- function(<formals>) width`. Mark the argument
+/// names that may select `width`.
+fn check_callers(formals: &str, rows: &[&str]) {
+    for calls in rows {
+        let formals = formals.replacen("width", "@width@", 1);
+        check_marked(&format!("h <- function({formals}) @width@\n{calls}\n"));
+    }
+}
+
+#[test]
+fn test_argument_names_of_direct_calls() {
+    check_callers("width = 0, ...", &[
+        "h(@width@ = 10)",
+        "h(@w@ = 10)",
+        r#"h(@"width"@ = 10)"#,
+        r#"h(@"w"@ = 10)"#,
+        "h(@`width`@ = 10)",
+        // Matching compares the decoded string.
+        r#"h(@"\x77idth"@ = 10)"#,
+        // Oak doesn't decode escapes in backticks.
+        r"h(`\x77idth` = 10)",
+        // The value isn't a reference, even if it has the same name.
+        "width <- 42; h(@width@ = width); h(@w@ = width)",
+        // The name selects `width` although 42 supplies its value.
+        "h(@width@ = , 42)",
+        "h(@width@ = )",
+        // No name to report.
+        "h(10); h()",
+        // The exact `width` leaves `w` for `...`.
+        "h(@width@ = 1, w = 2)",
+        "k <- function(width) width; k(width = 1)",
+        "quote(h(width = 1)); bquote(h(width = .(h(@w@ = 1))))",
+        "f <- function() { h(@w@ = 1); function() h(@width@ = 2) }",
+        "g <- h; g(@w@ = 1)",
+    ]);
+    // For `w` to select `width`, an exact name must take `weight`.
+    check_callers("width, weight = 1", &[
+        "h(w = 1)",
+        "h(@wi@ = 1); h(we = 1)",
+        "h(@w@ = 1, weight = 2)",
+        "h(w = 1, we = 2)",
+    ]);
+}
+
+/// The argument expression refers to the caller's variable, and the argument
+/// name to the parameter. Neither search gives the other's result, and no search
+/// starts from the argument name.
+#[test]
+fn test_argument_names_are_not_uses_of_a_variable() {
+    let source = "h <- function(width) width\nwidth <- 42\nh(w = width)\n";
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "test.R", source);
+    for cursor in [27, 45] {
+        let refs = find_references(&db, file, offset(cursor), true);
+        assert_eq!(ranges(&refs), vec![range(27, 32), range(45, 50)]);
+    }
+    assert_eq!(find_references(&db, file, offset(41), true), vec![]);
+}
+
+#[test]
+fn test_argument_names_through_a_wrapper() {
+    check_callers("width = 0, ...", &[
+        "relay <- function(...) h(...)\nrelay(@w@ = 10); relay(@width@ = 1); relay(1)",
+        "relay <- function(...) h(...)\nwidth <- 42; relay(@w@ = width)",
+        "relay <- function(...) h(...)\nrelay(@width@ = )",
+        "relay <- function(...) { cat(1); if (k) h(...) }\nrelay(@w@ = 10)",
+        "relay <- function(...) lapply(1:2, function(i) h(i, ...))\nrelay(@w@ = 10)",
+        // Both `width` and `w` match the wrapper's own `width`.
+        "relay <- function(width, ...) h(...)\nrelay(width = 10); relay(w = 1)",
+        "relay <- function(width, ...) h(@w@ = width)\nrelay(width = 10)",
+        // `w` abbreviates `widths` until another argument takes it.
+        "relay <- function(widths, ...) h(...)\nrelay(w = 10); relay(widths = 1, @w@ = 10)",
+        // Only an exact name matches a parameter after `...`.
+        "relay <- function(..., widths = 0) h(...)\nrelay(@w@ = 10); relay(widths = 10)",
+        // The wrapper supplies `width` itself.
+        "relay <- function(...) h(@width@ = 1, ...)\nrelay(w = 10)",
+        // Only one wrapper is followed.
+        "relay <- function(...) h(...)\nouter <- function(...) relay(...)\nouter(width = 1)",
+    ]);
+}
+
+/// An abbreviation beside `...` can count even when its match depends
+/// on what `...` contains.
+#[test]
+fn test_argument_names_beside_dots() {
+    check_callers("width = 0, ...", &[
+        "relay <- function(...) h(@width@ = 10, ...)\nrelay(); relay(size = 5)",
+        // `relay(width = 5)` leaves `w` in the `...` of `h()`.
+        "relay <- function(...) h(@w@ = 10, ...)\nrelay()",
+        "relay <- function(...) h(..., @w@ = 10)",
+        "relay <- function(...) h(..., @w@ = 10, ...)",
+        "relay <- function(...) h(@w@ = , ...)",
+        "relay <- function(...) h(width = 1, width = 2, w = 3, ...)",
+        "relay <- function(...) h(@width@ = 1, w = 3, ...)",
+        "relay <- function(...) h(w = 1, wi = 2, ...)",
+        "relay <- function(...) h(...)\nouter <- function(...) relay(@width@ = 1, ...)",
+        "relay <- function(...) h(...)\nouter <- function(...) relay(@w@ = 1, ...)",
+        // The wrapper keeps the name.
+        "relay <- function(w, ...) h(...)\nouter <- function(...) relay(w = 1, ...)",
+        // It passes `w` on if the `...` supplies `widths`.
+        "relay <- function(widths, ...) h(...)\nouter <- function(...) relay(@w@ = 1, ...)",
+        "relay <- function(...) c(h(...), h(1, ...))\nouter <- function(...) relay(@w@ = 1, ...)",
+        "f <- if (flag) h else unknown\nouter <- function(...) c(f(@w@ = 1, ...), unknown(w = 1, ...))",
+    ]);
+    // Only an exact name matches a parameter after the dots.
+    check_callers("..., width = 0", &[
+        "relay <- function(...) h(w = 10, ...); h(@width@ = 1)",
+    ]);
+    // Oak counts `w` even though `2` is unused whenever `w` selects
+    // `width`. The check doesn't reserve space for positional arguments.
+    check_callers("width", &["relay <- function(...) h(@w@ = 10, 2, ...)"]);
+}
+
+/// Known gap: in the last row, Oak lists `width` in `outer(width = 10)`. The
+/// right answer leaves it out: R gives `outer(width = 10)()` the value 0,
+/// because the default of `x` reads the `...` of the inner function. The index
+/// binds parameters in order, so it finds the outer `...` there.
+#[test]
+fn test_argument_names_through_the_dots_of_a_default() {
+    check_callers("width = 0, ...", &[
+        // The inner `...` comes first.
+        "outer <- function(...) function(..., x = h(...)) x\nouter(width = 10)",
+        // Only `outer()` has a `...`.
+        "outer <- function(...) function(x = h(...)) x\nouter(@width@ = 10)",
+        "outer <- function(...) function(x = h(...), ...) x\nouter(@width@ = 10)",
+    ]);
+}
+
+/// In the first row, `pick(width = 5)` leaves `w` for `weight`, and
+/// `pick(weight = 5)` leaves it for `width`. Each row checks both reference
+/// searches and expects rename to refuse both edits.
+#[test]
+fn test_one_argument_name_for_two_parameters_beside_dots() {
+    // The calls, and whether the name is found from `width` and from `weight`.
+    let rows = [
+        ("pick <- function(...) h(@w@ = 10, ...)", true, true),
+        ("pick <- function(...) h(..., @w@ = 10)", true, true),
+        // An exact `width` or `weight` would appear twice, so neither
+        // can disambiguate `w` in an accepted call.
+        ("pick <- function(...) h(@w@ = 10, ..., ...)", false, false),
+        ("pick <- function(...) h(..., @w@ = 10, ...)", false, false),
+        // Without `...`, `w` is ambiguous.
+        ("h(@w@ = 10)", false, false),
+        ("pick <- function(...) relay(@w@ = 10, ...)", true, true),
+        // `keep()` keeps an exact `weight`.
+        ("pick <- function(...) keep(@w@ = 10, ...)", false, true),
+        // The function that has the `...` keeps its own parameters.
+        ("own <- function(weight, ...) h(@w@ = 10, ...)", false, true),
+        ("own <- function(..., weight) h(@w@ = 10, ...)", false, true),
+        (
+            "own <- function(width, weight, ...) h(@w@ = 10, ...)",
+            false,
+            false,
+        ),
+        (
+            "own <- function(weight, ...) function(i) h(@w@ = i, ...)",
+            false,
+            true,
+        ),
+        (
+            "own <- function(weight, ...) function(i, ...) h(@w@ = i, ...)",
+            true,
+            true,
+        ),
+    ];
+    let unmark = |text: &str| text.replace('@', "");
+    let relays = "relay <- function(...) h(...)\nkeep <- function(..., weight) h(...)\n";
+    for (calls, from_width, from_weight) in rows {
+        let calls_for = |is_found| match is_found {
+            true => calls.to_string(),
+            false => unmark(calls),
+        };
+        let width = format!(
+            "h <- function(@width@, weight, ...) c(@width@, weight)\n{relays}{}\n",
+            calls_for(from_width)
+        );
+        let weight = format!(
+            "h <- function(width, @weight@, ...) c(width, @weight@)\n{relays}{}\n",
+            calls_for(from_weight)
+        );
+        check_marked(&width);
+        check_marked(&weight);
+        check_rename(&width, false);
+        check_rename(&weight, false);
+    }
+}
+
+/// For `w` to pass `relay()`, the `...` has to supply `wider`. Then `wide` passes
+/// too, and it takes the parameter by its exact name.
+#[test]
+fn test_argument_names_that_pass_a_wrapper_together() {
+    check_marked("h <- function(@wide@, ...) list(@wide@, ...)\nrelay <- function(wider, ...) h(...)\npick <- function(...) relay(w = 10, @wide@ = 11, ...)\n");
+    check_marked("h <- function(@hac@, ...) list(@hac@, ...)\nrelay <- function(hab, ...) h(...)\npick <- function(...) relay(h = 1, ha = 2, ...)\n");
+    check_marked("h <- function(@hac@, ...) list(@hac@, ...)\nrelay <- function(hab, hit, ...) h(...)\npick <- function(...) relay(h = 1, @ha@ = 2, ...)\n");
+}
+
+#[test]
+fn test_argument_names_in_pipes() {
+    check_callers("width = 0, ...", &[
+        "1 |> h(@w@ = 10)",
+        "1 |> h()",
+        // The name counts and the `_` doesn't.
+        "1 |> h(@width@ = _)",
+        "relay <- function(...) h(...)\n1 |> relay(@width@ = _); 1 |> relay(@w@ = 10)",
+        "relay <- function(...) 1 |> h(...)\nrelay(@w@ = 10)",
+        "relay <- function(...) 1 |> h(@width@ = _, ...)\nrelay(size = 10)",
+    ]);
+}
+
+/// Oak can't place the input of `%>%`, so it reports no argument names
+/// from the pipe stage.
+#[test]
+fn test_argument_names_beside_an_unplaced_input() {
+    check_callers("width = 0, ...", &[
+        "1 %>% h(width = 10)",
+        "library(magrittr)\n1 %>% h(width = 10)\nh(@width@ = 10)",
+        "relay <- function(...) h(...)\n1 %>% relay(width = 10)",
+        "relay <- function(...) 1 %>% h(...)\nrelay(width = 10)",
+    ]);
+}
+
+/// A match in `h()` counts even if the outer call or forwarding site
+/// may run another function.
+#[test]
+fn test_argument_names_with_several_possible_functions() {
+    check_callers("width = 0, ...", &[
+        "f <- if (flag) h else rev\nf(@width@ = 1); h(@w@ = 1)",
+        "relay <- function(...) h(...)\nf <- if (flag) h else relay\nf(@width@ = 1); relay(@w@ = 1)",
+        "f <- if (flag) h else unknown\nf(@width@ = 1); h(@w@ = 1)",
+        "relay <- function(...) { if (flag) h <- rev; h(...) }\nrelay(@width@ = 1)",
+        "f <- if (flag) h else rev\nrelay <- function(...) c(f(...), h(...))\nrelay(@w@ = 1)",
+        "f <- if (flag) h else rev\nrelay <- function(...) f(...)\nrelay(@w@ = 1)",
+        "unknown(width = 1); h(@w@ = 1)",
+        "relay <- function(...) c(unknown(...), h(...))\nrelay(@w@ = 1)",
+        // The `...` may not be the parameter.
+        "relay <- function(...) { if (k) `...` <- 1; h(...) }\nrelay(width = 1); h(@w@ = 1)",
+    ]);
+}
+
+/// Search the same program from different parameters. A name can count
+/// for more than one function even when rename refuses to edit it.
+#[test]
+fn test_argument_names_from_each_possible_function() {
+    let programs: &[&[(&str, bool)]] = &[
+        &[
+            (
+                "h <- function(@width@ = 0, ...) @width@
+b <- function(weight = 1, ...) weight
+f <- if (flag) h else b
+f(@w@ = 10); f(@width@ = 1); f(weight = 1)",
+                false,
+            ),
+            (
+                "h <- function(width = 0, ...) width
+b <- function(@weight@ = 1, ...) @weight@
+f <- if (flag) h else b
+f(@w@ = 10); f(width = 1); f(@weight@ = 1)",
+                false,
+            ),
+        ],
+        // A conditional redefinition.
+        &[
+            (
+                "h <- function(@width@ = 0) @width@
+if (flag) h <- function(weight = 1) weight
+h(@w@ = 10)",
+                false,
+            ),
+            (
+                "h <- function(width = 0) width
+if (flag) h <- function(@weight@ = 1) @weight@
+h(@w@ = 10)",
+                false,
+            ),
+        ],
+        // `w` can reach `h()` directly or through `relay()`.
+        &[
+            (
+                "h <- function(@width@ = 0, ...) @width@
+relay <- function(size, ...) h(size, ...)
+f <- if (flag) h else relay
+f(@w@ = 1, size = 2)",
+                false,
+            ),
+            (
+                "h <- function(width = 0, ...) width
+relay <- function(@size@, ...) h(@size@, ...)
+f <- if (flag) h else relay
+f(w = 1, @size@ = 2)",
+                false,
+            ),
+        ],
+        &[(
+            "h <- function(@width@ = 0) @width@
+f <- if (flag) h else unknown
+f(@w@ = 1)",
+            false,
+        )],
+        // `b()` rejects the first call because it has no `size` parameter.
+        &[
+            (
+                "h <- function(@width@ = 0, ...) @width@
+b <- function(wide = 1) wide
+f <- if (flag) h else b
+f(@wi@ = 1, size = 2); f(@wi@ = 1)",
+                false,
+            ),
+            (
+                "h <- function(width = 0, ...) width
+b <- function(@wide@ = 1) @wide@
+f <- if (flag) h else b
+f(wi = 1, size = 2); f(@wi@ = 1)",
+                false,
+            ),
+        ],
+        // The same rejection occurs inside `relay()`.
+        &[
+            (
+                "h <- function(@width@ = 0, ...) @width@
+b <- function(wide = 1) wide
+relay <- function(...) { if (flag) h <- b; h(...) }
+relay(@wi@ = 1, size = 2); relay(@wi@ = 1)",
+                false,
+            ),
+            (
+                "h <- function(width = 0, ...) width
+b <- function(@wide@ = 1) @wide@
+relay <- function(...) { if (flag) h <- b; h(...) }
+relay(wi = 1, size = 2); relay(@wi@ = 1)",
+                false,
+            ),
+        ],
+        // The assignment excludes `f()` from both searches. The separate
+        // call to `b()` in `relay()` still counts for `weight`.
+        &[
+            (
+                "h <- function(y, @width@ = 0) @width@
+b <- function(y, weight = 1) weight
+f <- if (flag) h else b
+f(y, w = 1)[1] <- 2",
+                false,
+            ),
+            (
+                "h <- function(y, width = 0) width
+b <- function(y, @weight@ = 1) @weight@
+f <- if (flag) h else b
+f(y, w = 1)[1] <- 2",
+                false,
+            ),
+        ],
+        &[
+            (
+                "h <- function(y, @width@ = 0) @width@
+b <- function(y, weight = 1) weight
+f <- if (flag) h else b
+relay <- function(y, ...) { f(y, ...)[1] <- 2; b(y, ...) }
+relay(y, w = 1)",
+                false,
+            ),
+            (
+                "h <- function(y, width = 0) width
+b <- function(y, @weight@ = 1) @weight@
+f <- if (flag) h else b
+relay <- function(y, ...) { f(y, ...)[1] <- 2; b(y, ...) }
+relay(y, @w@ = 1)",
+                false,
+            ),
+        ],
+        &[(
+            "h <- function(@width@ = 0) @width@
+unknown(width = 1)",
+            true,
+        )],
+    ];
+    for program in programs {
+        let text = unmarked(program[0].0).0;
+        for (source, is_renamed) in *program {
+            assert_eq!(unmarked(source).0, text);
+            check_marked(source);
+            check_rename(source, *is_renamed);
+        }
+    }
+}
+
+#[test]
+fn test_argument_names_of_a_rejected_call() {
+    check_callers("width = 0", &[
+        "h(width = 1, height = 2); h(@w@ = 1)",
+        "h(width = 1, width = 2)",
+        "h(width = 1, w = 2)",
+        // The wrapper rejects the call.
+        "relay <- function(size, ...) h(...)\nrelay(width = 1, size = 1, size = 2)",
+        "relay <- function(...) h(...)\nrelay(width = 1, height = 2); relay(@w@ = 1)",
+        "k <- function(width, height) 1\nrelay <- function(...) c(k(...), h(...))\nrelay(width = 1, height = 2)",
+    ]);
+    // `k()` rejects `w` as unused, but `w` still selects `width` in `h()`.
+    check_callers("width = 0, ...", &[
+        "k <- function(height) 1\nrelay <- function(...) c(k(...), h(...))\nrelay(@w@ = 1, height = 2)",
+    ]);
+}
+
+/// An assignment that modifies `h(y)[1]` calls both `h()` and `h<-()`. In
+/// `y[h(y)] <- 2`, `h(y)` is an ordinary call.
+#[test]
+fn test_argument_names_in_assignment_targets() {
+    check_callers("x, width = 0", &[
+        "h(y, width = 1)[1] <- 2",
+        "h(y, width = 1) <- 2",
+        "y[h(y, @width@ = 1)] <- 2",
+        "names(y)[h(y, @width@ = 1)] <- h(y, @w@ = 1)",
+        "relay <- function(...) h(...)\nrelay(y, width = 1)[1] <- 2",
+        "relay <- function(y, ...) h(y, ...)[1] <- 2\nrelay(y, width = 1)",
+    ]);
+}
+
+#[test]
+fn test_argument_names_of_a_recursive_call() {
+    check_marked("h <- function(@width@, ...) if (@width@ > 1) h(@w@ = 1)\nh(@w@ = 2)\n");
+    // The exact name takes `width`, so `w` goes to `...` and then selects
+    // `width` in the inner call.
+    check_marked("h <- function(@width@, ...) if (@width@ > 1) h(...)\nh(@width@ = 2, @w@ = 1)\n");
+}
+
+/// A name that reaches the parameter at several sites is one reference.
+#[test]
+fn test_one_argument_name_at_several_sites_of_a_function() {
+    check_callers("width = 0, ...", &[
+        "relay <- function(...) c(h(...), h(...))\nrelay(@w@ = 1)",
+    ]);
+}
+
+/// The same `w` selects `width` in `a()` and `weight` in `b()`.
+#[test]
+fn test_one_tag_at_two_forwarding_sites() {
+    let both = "both <- function(...) c(a(...), b(...))\n";
+    check_marked(&format!(
+        "a <- function(@width@ = 2, ...) @width@\nb <- function(weight = 3, ...) weight\n{both}both(@w@ = 10); both(@width@ = 10); both(weight = 10)\n"
+    ));
+    check_marked(&format!(
+        "b <- function(@weight@ = 3, ...) @weight@\na <- function(width = 2, ...) width\n{both}both(@w@ = 10); both(width = 10); both(@weight@ = 10)\n"
+    ));
+}
+
+/// The match limit applies to the whole outer call. If expanding `other()`
+/// exceeds it, Oak skips `h()` in the same wrapper but still checks a
+/// separate call to `h()`.
+#[test]
+fn test_argument_names_in_a_call_with_too_many_arguments() {
+    let others = vec!["1"; 999].join(", ");
+    let relay = |splices: usize| {
+        let splices = vec!["..."; splices].join(", ");
+        format!("other <- function(...) 1\nrelay <- function(...) {{ other({splices}); h(...) }}")
+    };
+    check_callers("width = 0, ...", &[
+        &format!("{}\nrelay(@width@ = 10, {others})", relay(2)),
+        &format!("{}\nrelay(width = 10, {others}); h(@w@ = 10)", relay(2000)),
+        &format!(
+            "{}\npick <- function(...) relay(@w@ = 10, {others}, ...)",
+            relay(2)
+        ),
+        &format!(
+            "{}\npick <- function(...) {{ relay(w = 10, {others}, ...); h(@w@ = 10, ...) }}",
+            relay(2000)
+        ),
+    ]);
+}
+
+/// Oak keeps the escapes of a name in backticks, so it can't tell that R reads
+/// this parameter as `width`.
+#[test]
+fn test_argument_names_of_an_escaped_parameter() {
+    let source = "h <- function(`\\x77idth`) `\\x77idth`\nh(width = 1); h(`\\x77idth` = 1)\n";
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "test.R", source);
+    let refs = find_references(&db, file, offset(14), true);
+    assert_eq!(ranges(&refs), vec![range(14, 24), range(26, 36)]);
+}
+
+#[test]
+fn test_argument_names_across_files() {
+    let sources = [
+        "h <- function(@width@ = 0, ...) @width@\n",
+        "relay <- function(...) h(...)\nh(@w@ = 1)\n",
+        "width <- 1\nuser <- function() relay(@w@ = width)\npkg:::h(@width@ = 2)\n",
+    ];
+    let texts = sources.map(|source| unmarked(source).0);
+    let mut db = OakDatabase::new();
+    let files = add_workspace_package(&mut db, "pkg", "", &[
+        ("a.R", &texts[0]),
+        ("b.R", &texts[1]),
+        ("c.R", &texts[2]),
+    ]);
+    check_files(&db, &files, &sources);
+}
+
+/// The type of `withr::defer` in the script contains only the shipped
+/// declaration. The unqualified `defer` in the package identifies the
+/// workspace function itself.
+#[test]
+fn test_argument_names_of_a_function_with_a_shipped_declaration() {
+    let sources = [
+        "defer <- function(@later@ = 1, ...) @later@\n",
+        "h <- function(...) defer(@later@ = 2)\n",
+    ];
+    let texts = sources.map(|source| unmarked(source).0);
+    let mut db = OakDatabase::new();
+    let script = upsert(&mut db, "script.R", "withr::defer(later = 2)\n");
+    place_in_workspace_scripts(&mut db, vec![script]);
+    let files = add_workspace_package(&mut db, "withr", "export(defer)", &[
+        ("a.R", &texts[0]),
+        ("b.R", &texts[1]),
+    ]);
+    check_files(&db, &files, &sources);
+}
+
+/// A workspace function counts if the call head's type contains it alongside
+/// a shipped declaration, but not if only the declaration identifies it.
+#[test]
+fn test_argument_names_beside_a_shipped_declaration() {
+    let owner = "defer <- function(expr, @later@ = 1, ...) @later@\n";
+    let unrelated = "defer <- function(expr, later = 1, ...) later\n";
+    // The searches start from the first file.
+    let programs = [
+        [owner, "f <- if (k) defer else withr::defer\nuser <- function() f(1, @l@ = 2)\n"],
+        [owner, "relay <- function(...) { f <- if (k) defer else withr::defer; f(...) }\nuser <- function() relay(1, @l@ = 2)\n"],
+        [owner, "own <- function(expr, late) late\nf <- if (k) own else withr::defer\nuser <- function() f(1, l = 2)\n"],
+        [owner, "own <- function(expr, late) late\nrelay <- function(...) { f <- if (k) own else withr::defer; f(...) }\nuser <- function() relay(1, l = 2)\n"],
+        [
+            "own <- function(expr, @late@) @late@\nf <- if (k) own else withr::defer\nuser <- function() f(1, @l@ = 2)\n",
+            unrelated,
+        ],
+        [
+            "own <- function(expr, @late@) @late@\nrelay <- function(...) { f <- if (k) own else withr::defer; f(...) }\nuser <- function() relay(1, @l@ = 2)\n",
+            unrelated,
+        ],
+    ];
+    for sources in programs {
+        let texts = sources.map(|source| unmarked(source).0);
+        let mut db = OakDatabase::new();
+        let files = add_workspace_package(&mut db, "withr", "export(defer)", &[
+            ("a.R", &texts[0]),
+            ("b.R", &texts[1]),
+        ]);
+        check_files(&db, &files, &sources);
+        let cursor = unmarked(sources[0]).1[0].start();
+        assert!(rename(&db, files[0], cursor, "new_name").is_err());
+    }
+}
+
+/// A search from a parameter of an installed function excludes argument
+/// names in both installed and workspace calls.
+#[test]
+fn test_argument_names_of_an_installed_function() {
+    let mut db = OakDatabase::new();
+    let source = "h <- function(width) width\nk <- function() h(width = 1)\n";
+    let installed = install_library_package(&mut db, "pkg", &["h"], "h.R", source);
+    upsert(&mut db, "test.R", "pkg::h(width = 1)\n");
+    let refs = find_references(&db, installed, offset(14), true);
+    assert_eq!(pairs(&refs), vec![
+        (installed, range(14, 19)),
+        (installed, range(21, 26)),
+    ]);
+}
+
+/// After each edit, an incremental search must agree with a fresh database.
+#[test]
+fn test_argument_names_after_an_edit() {
+    let owner = "h <- function(@width@ = 0, ...) @width@\n";
+    let relay = "relay <- function(...) h(...)\n";
+    let user = "relay(@w@ = 10)\n";
+    let steps = [
+        [owner, relay, user],
+        // The wrapper keeps the name, then passes it on again.
+        [
+            owner,
+            "relay <- function(w, ...) h(...)\n",
+            "relay(w = 10)\n",
+        ],
+        [owner, relay, user],
+        [owner, relay, "relay(1); relay(@width@ = 10)\n"],
+        // `w` becomes ambiguous.
+        [
+            "h <- function(@width@ = 0, weight = 1) @width@\n",
+            relay,
+            "relay(w = 10)\n",
+        ],
+        [owner, "", "relay(w = 10)\n"],
+        [owner, relay, user],
+    ];
+    let texts = |step: [&str; 3]| step.map(|source| unmarked(source).0);
+    let open = |db: &mut OakDatabase, texts: &[String; 3]| {
+        let names = ["a.R", "b.R", "c.R"];
+        let files = names.iter().zip(texts);
+        let files = files.map(|(name, text)| (*name, text.as_str()));
+        add_workspace_package(db, "pkg", "", &files.collect::<Vec<_>>())
+    };
+    let mut db = OakDatabase::new();
+    let files = open(&mut db, &texts(steps[0]));
+    for step in steps {
+        let texts = texts(step);
+        for (file, text) in files.iter().zip(&texts) {
+            file.set_source_text_override(&mut db)
+                .to(Some(text.clone()));
+        }
+        check_files(&db, &files, &step);
+
+        let mut new_db = OakDatabase::new();
+        let new_files = open(&mut new_db, &texts);
+        check_files(&new_db, &new_files, &step);
+    }
+}
+
+/// Changing only the caller can change which function supplies `...`.
+/// If that function keeps `weight`, `w` can no longer select `width`.
+#[test]
+fn test_argument_names_after_an_edit_of_the_dots_owner() {
+    // The caller, and whether `w` is found from `width` and from `weight`.
+    let steps = [
+        ("own <- function(...) h(@w@ = 10, ...)\n", true, true),
+        (
+            "own <- function(weight, ...) h(@w@ = 10, ...)\n",
+            false,
+            true,
+        ),
+        (
+            "own <- function(weight, ...) function(i) h(@w@ = i, ...)\n",
+            false,
+            true,
+        ),
+        (
+            "own <- function(weight, ...) function(i, ...) h(@w@ = i, ...)\n",
+            true,
+            true,
+        ),
+        ("own <- function(...) h(@w@ = 10, ...)\n", true, true),
+    ];
+    let from_width = "h <- function(@width@, weight, ...) c(@width@, weight)\n";
+    let from_weight = "h <- function(width, @weight@, ...) c(width, @weight@)\n";
+    let h = unmarked(from_width).0;
+    let check = |db: &OakDatabase, files: &[File], step: (&str, bool, bool)| {
+        let (marked, in_width, in_weight) = step;
+        let text = unmarked(marked).0;
+        for (owner, is_found) in [(from_width, in_width), (from_weight, in_weight)] {
+            let caller = if is_found { marked } else { text.as_str() };
+            check_files(db, files, &[owner, caller]);
+        }
+    };
+
+    let mut db = OakDatabase::new();
+    let text = unmarked(steps[0].0).0;
+    let files = add_workspace_package(&mut db, "pkg", "", &[("a.R", &h), ("b.R", &text)]);
+    check(&db, &files, steps[0]);
+    for step in &steps[1..] {
+        let text = unmarked(step.0).0;
+        files[1]
+            .set_source_text_override(&mut db)
+            .to(Some(text.clone()));
+        check(&db, &files, *step);
+
+        let mut new_db = OakDatabase::new();
+        let new_files =
+            add_workspace_package(&mut new_db, "pkg", "", &[("a.R", &h), ("b.R", &text)]);
+        check(&new_db, &new_files, *step);
+    }
+}
+
+/// Rename answers a stricter question. When it accepts, it edits exactly these
+/// references. When it refuses, the references are still there.
+#[test]
+fn test_argument_names_and_rename() {
+    let rows = [
+        ("h(@w@ = 1); h(@\"width\"@ = 2)", true),
+        ("relay <- function(...) h(...)\nrelay(@w@ = 1); h(1)", true),
+        // `w` could go to `...`.
+        (
+            "relay <- function(...) h(@w@ = 1, ...)\nh(@width@ = 1)",
+            false,
+        ),
+        ("f <- if (flag) h else rev\nf(@w@ = 1); h(@w@ = 1)", false),
+        ("relay <- function(...) h(@width@ = 1, ...)", false),
+        ("1 %>% h(w = 1)\nh(@w@ = 1)", false),
+    ];
+    for (calls, is_renamed) in rows {
+        let source = format!("h <- function(@width@ = 0, ...) @width@\n{calls}\n");
+        check_marked(&source);
+        check_rename(&source, is_renamed);
+    }
+}
+
+/// Check that rename edits exactly the marked names, or refuses.
+fn check_rename(source: &str, is_renamed: bool) {
+    let (text, marks) = unmarked(source);
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "test.R", &text);
+    let edits = rename(&db, file, marks[0].start(), "new_name");
+    assert_eq!(
+        (source, edits.ok().map(|edits| edit_ranges(&edits))),
+        (source, is_renamed.then_some(marks))
+    );
 }

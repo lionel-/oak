@@ -125,8 +125,10 @@ impl<'db> SemanticModel<'db> {
     /// `None` when `offset` isn't on a name.
     ///
     /// Searches the workspace, its dependencies and the package of this file.
-    /// If all the definitions are outside file scope, searches only this file.
-    /// Skips bare uses in installed packages other than this file's.
+    /// If all definitions are local, searches only this file for bare uses.
+    /// For a workspace parameter, also searches every workspace file for
+    /// argument names that may select it. Skips bare uses in installed
+    /// packages other than this file's.
     pub fn references_at(&self, offset: TextSize) -> Option<References<'db>> {
         name_sites::references(self.db, self.file, offset)
     }

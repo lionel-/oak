@@ -1,6 +1,8 @@
 //! What Oak knows about a function's formals, and R's matching of a call's
 //! arguments to them.
 
+mod dots_dependent_names;
+
 use std::borrow::Cow;
 
 use aether_syntax::AnyRArgumentName;
@@ -23,6 +25,7 @@ use oak_core::syntax_ext::is_dots_symbol;
 use oak_core::syntax_ext::RCallExt;
 use oak_core::syntax_ext::RIdentifierExt;
 
+pub use self::dots_dependent_names::DotsDependentNames;
 use crate::value::Value;
 use crate::value_eval::literal_value;
 use crate::value_eval::within_budget;
