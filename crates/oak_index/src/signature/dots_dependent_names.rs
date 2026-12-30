@@ -1,5 +1,7 @@
 //! The names whose match depends on what a forwarded `...` contains.
 
+use std::cell::OnceCell;
+
 use rustc_hash::FxHashSet;
 
 use super::expand_dots_where;
@@ -7,12 +9,13 @@ use super::match_every_expansion;
 use super::ArgumentMap;
 use super::ArgumentMatch;
 use super::ArgumentSource;
+use super::Formal;
 use super::MatchKind;
 use super::Signature;
 use super::SuppliedArgument;
 
-/// Finds argument names that may select a parameter depending on what a
-/// forwarded `...` contains.
+/// Finds names in the outer call that may select a parameter directly or
+/// through one wrapper, depending on what the outer `...` contains.
 ///
 /// Given `h <- function(width, weight, ...)`, the `w` in `h(w = 10, ...)`
 /// selects `weight` if the `...` contains `width`, and `width` if it contains
@@ -22,268 +25,367 @@ use super::SuppliedArgument;
 /// These conditions are necessary but not sufficient. For example, Oak
 /// doesn't check whether enough parameters remain for positional arguments.
 /// A name can therefore count even when R rejects every expansion.
-pub struct DotsDependentNames<'a> {
-    signature: &'a Signature,
-    supplied: Vec<SuppliedArgument<'a>>,
-    sources: Vec<ArgumentSource>,
-    /// The matches that hold for every expansion, assuming the wrapper
-    /// forwards all the arguments included in `supplied`.
+///
+/// Every signature must be complete.
+pub struct DotsDependentNames<'w, 'a> {
+    arguments: Vec<Argument<'w, 'a>>,
+    /// Includes names that the wrapper forwards only under some conditions.
+    written: FxHashSet<&'a str>,
+    dots: OuterDots<'w>,
+    wrapper: Option<&'w DotsWrapper<'w, 'a>>,
+}
+
+/// An argument that may reach the function.
+struct Argument<'w, 'a> {
+    supplied: SuppliedArgument<'a>,
+    /// The index in the outer call. `None` when the wrapper writes the argument
+    /// in its call to the receiver.
+    outer: Option<usize>,
+    /// `None` for a direct call or an argument written at the forwarding site.
+    forwarded: Option<&'w Forwarded<'a>>,
+}
+
+/// Matches the outer call against a wrapper once for all its forwarding sites.
+///
+/// Given `relay <- function(wider, work, ...) h(...)`, consider
+/// `relay(w = 1, wi = 2, ...)`. To forward `wi`, `relay()` needs an exact
+/// `wider` in `...`. To forward `w`, it needs both `wider` and `work`.
+/// So `wi` reaches `h()` whenever `w` does, but not the other way around.
+pub struct DotsWrapper<'w, 'a> {
+    outer: &'w [SuppliedArgument<'a>],
     map: ArgumentMap,
-    /// For each parameter of `signature`, the argument with its exact name.
-    exact: Vec<Option<usize>>,
-    /// For each named argument, how many wrapper parameters the outer `...`
-    /// must supply by exact name before the wrapper can forward the argument.
-    needed: Vec<usize>,
+    /// The parameter names. Even parameters after `...` take arguments with
+    /// their exact names.
+    kept: FxHashSet<&'a str>,
+    /// Parameters before `...` that no exact name in `outer` has taken.
+    free: Vec<&'a str>,
+    /// One entry per outer argument. `None` excludes the argument from the
+    /// receiver's match, including positional arguments that may be forwarded.
+    forwarded: Vec<Option<Forwarded<'a>>>,
+    dots: OuterDots<'w>,
+}
+
+/// A wrapper can forward an abbreviation only if exact names take every
+/// parameter it abbreviates.
+struct Forwarded<'a> {
+    /// The longest common prefix of the parameter names that the outer `...`
+    /// must supply exactly. [`Argument::arrives_with()`] uses it to test
+    /// whether another name requires all of them too.
+    /// `None` means the wrapper always forwards the argument.
+    needed: Option<&'a str>,
+    /// Whether the outer `...` may contain all these names.
+    is_possible: OnceCell<bool>,
+}
+
+#[derive(Clone, Copy)]
+struct OuterDots<'w> {
     /// Whether the outer call splices `...` exactly once. Repeating the
     /// splice would duplicate any exact match needed to free an abbreviation.
-    has_one_splice: bool,
-    wrapper: Option<Wrapper<'a>>,
-    /// R rejects the call whatever the `...` contains.
-    is_rejected: bool,
+    is_spliced_once: bool,
+    may_contain: &'w dyn Fn(&str) -> bool,
 }
 
-struct Wrapper<'a> {
-    signature: &'a Signature,
-    exact: Vec<Option<usize>>,
-    /// Even parameters after `...` take arguments with their exact names.
-    kept: FxHashSet<&'a str>,
-}
-
-impl<'a> DotsDependentNames<'a> {
-    /// For a direct call, with a complete `signature` and the `map` from
-    /// [`match_every_expansion()`].
-    pub fn of_callee(
-        signature: &'a Signature,
-        supplied: &[SuppliedArgument<'a>],
-        map: &ArgumentMap,
-    ) -> Self {
-        Self {
-            signature,
-            supplied: supplied.to_vec(),
-            sources: (0..supplied.len()).map(ArgumentSource::Outer).collect(),
-            map: map.clone(),
-            exact: exact_arguments(signature, map),
-            needed: vec![0; supplied.len()],
-            has_one_splice: count_splices(supplied) == 1,
-            wrapper: None,
-            is_rejected: map.is_rejected(),
-        }
-    }
-
-    /// For a call to `wrapper` that may forward arguments to `receiver`.
-    /// `outer` holds the arguments to the wrapper and `written` holds those
-    /// written in the call to the receiver, including the wrapper's `...`.
+impl<'w, 'a> DotsDependentNames<'w, 'a> {
+    /// For matches against the outer call's own callee. `outer` includes
+    /// the forwarded `...`.
     ///
-    /// Both signatures must be complete. Both maps come from
-    /// [`match_every_expansion()`]. `outer_map` matches `outer` against the
-    /// wrapper. `receiver_map` includes only the arguments certain to reach
-    /// the receiver.
-    pub fn of_receiver(
-        wrapper: &'a Signature,
+    /// `may_contain` checks whether the outer `...` may supply an exact name.
+    /// It runs only if the other conditions hold.
+    pub fn of_outer_call(
         outer: &[SuppliedArgument<'a>],
-        outer_map: &ArgumentMap,
-        receiver: &'a Signature,
-        written: &[SuppliedArgument<'a>],
-        receiver_map: &ArgumentMap,
+        may_contain: &'w dyn Fn(&str) -> bool,
     ) -> Self {
-        let has_one_splice = count_splices(outer) == 1;
-        let expanded = expand_dots_where(outer, outer_map, written, |matched| {
-            matched == ArgumentMatch::Dots || (has_one_splice && matched.may_be_dots())
+        let arguments = outer.iter().enumerate().map(|(index, supplied)| Argument {
+            supplied: *supplied,
+            outer: Some(index),
+            forwarded: None,
         });
-        let (sources, supplied): (Vec<_>, Vec<_>) = expanded.into_iter().unzip();
-        let wrapper = Wrapper {
-            signature: wrapper,
-            exact: exact_arguments(wrapper, outer_map),
-            kept: wrapper
-                .formals()
-                .iter()
-                .map(|formal| formal.name())
-                .collect(),
-        };
-        let needed = sources
-            .iter()
-            .zip(&supplied)
-            .map(|(source, argument)| match (source, named(argument)) {
-                (ArgumentSource::Outer(_), Some(name)) => wrapper.needed_for(name).count(),
-                _ => 0,
-            })
-            .collect();
-        let map = match_every_expansion(receiver, &supplied);
+        Self::new(
+            arguments.collect(),
+            OuterDots::new(outer, may_contain),
+            None,
+        )
+    }
+
+    fn new(
+        arguments: Vec<Argument<'w, 'a>>,
+        dots: OuterDots<'w>,
+        wrapper: Option<&'w DotsWrapper<'w, 'a>>,
+    ) -> Self {
+        let written = arguments.iter().filter_map(Argument::name).collect();
         Self {
-            signature: receiver,
-            exact: exact_arguments(receiver, &map),
-            supplied,
-            sources,
-            map,
-            needed,
-            has_one_splice,
-            wrapper: Some(wrapper),
-            is_rejected: outer_map.is_rejected() || receiver_map.is_rejected(),
+            arguments,
+            written,
+            dots,
+            wrapper,
         }
     }
 
-    /// The argument that may select the parameter at `slot` depending on
-    /// the outer `...`. Excludes exact names that always reach the function,
-    /// since [`match_every_expansion()`] already identifies them.
+    /// Returns the index and match kind of the outer argument whose name
+    /// may select the parameter at `slot` depending on the outer `...`.
     ///
-    /// `may_contain` checks whether the outer `...` may supply a required
-    /// exact name. It runs only if the other conditions hold.
+    /// Excludes exact names that always reach the function, since
+    /// [`match_every_expansion()`] already identifies them. Returns `None` for
+    /// `...` and for a slot outside the signature.
     ///
-    /// At most one argument qualifies. R rejects two abbreviations that
-    /// compete for the same free parameter.
-    pub fn selecting(
+    /// At most one name qualifies. R rejects two abbreviations that compete for
+    /// the same free parameter.
+    pub fn possible_match_for(
         &self,
+        signature: &Signature,
         slot: usize,
-        may_contain: impl Fn(&str) -> bool,
-    ) -> Option<(ArgumentSource, MatchKind)> {
-        if self.is_rejected {
+    ) -> Option<(usize, MatchKind)> {
+        let parameter = signature.formals().get(slot)?;
+        if parameter.is_dots() {
             return None;
         }
-        let (argument, kind) = match self.exact[slot] {
-            Some(argument) if self.needed[argument] == 0 => return None,
-            Some(argument) => (argument, MatchKind::Exact),
-            None => (self.abbreviation(slot)?, MatchKind::Partial),
+        let parameter = parameter.name();
+        let candidate = self.longest_name_for(signature, slot, parameter)?;
+        let (outer, name) = (candidate.outer?, candidate.name()?);
+        let kind = match name == parameter {
+            true => MatchKind::Exact,
+            false => MatchKind::Partial,
         };
-        let name = named(&self.supplied[argument])?;
-        if self.is_rejected_with(argument, name) {
+        let is_ruled_out = match kind {
+            MatchKind::Exact => candidate.needed().is_none(),
+            // An exact name takes precedence over an abbreviation. Parameters
+            // after `...` accept only exact names.
+            _ => {
+                self.written.contains(parameter) || signature.dots().is_some_and(|dots| slot > dots)
+            },
+        };
+        if is_ruled_out {
             return None;
         }
 
-        // For `w` to select `width`, an exact name must take `weight`
-        // and every other free parameter that `w` abbreviates.
-        let is_partial = kind == MatchKind::Partial;
-        let others = || {
-            free_formals(self.signature, &self.exact, name)
-                .filter(|(index, _)| is_partial && *index != slot)
-                .map(|(_, formal)| formal)
-        };
-        if others().any(|formal| !self.can_supply(formal)) {
-            return None;
-        }
-        // These names must reach the wrapper, not the receiver.
-        let for_wrapper = self
-            .wrapper
+        // Match the candidate with the arguments that must arrive with it.
+        // Including every argument the wrapper might forward could introduce
+        // a duplicate or an unused argument that need not reach this call.
+        let supplied: Vec<_> = self
+            .arguments
             .iter()
-            .filter(|_| self.needed[argument] > 0)
-            .flat_map(|wrapper| wrapper.needed_for(name));
-        others()
-            .chain(for_wrapper)
-            .all(may_contain)
-            .then_some((self.sources[argument], kind))
-    }
-
-    /// The abbreviation that can take the free parameter at `slot`.
-    fn abbreviation(&self, slot: usize) -> Option<usize> {
-        let formals = self.signature.formals();
-        let parameter = formals[slot].name();
-        if self.signature.dots().is_some_and(|dots| slot >= dots) {
+            .filter(|other| other.arrives_with(name))
+            .map(|other| other.supplied)
+            .collect();
+        let map = match_every_expansion(signature, &supplied);
+        if map.is_rejected() {
             return None;
         }
-        let abbreviations = || {
-            let matches = self.map.arguments().iter().enumerate();
-            matches
-                .filter(|(_, matched)| **matched == ArgumentMatch::Unknown)
-                .filter(|(argument, _)| {
-                    named(&self.supplied[*argument]).is_some_and(|name| parameter.starts_with(name))
-                })
-                .map(|(argument, _)| argument)
-        };
-        let argument = abbreviations().min_by_key(|argument| self.needed[*argument])?;
-        let has_competitor =
-            abbreviations().any(|other| other != argument && self.passes_with(other, argument));
-        (!has_competitor).then_some(argument)
-    }
 
-    /// Whether forwarding `argument` also forwards an unused argument or
-    /// a duplicate exact name. Checks only names where one prefixes the other,
-    /// as required by [`Self::passes_with()`].
-    fn is_rejected_with(&self, argument: usize, name: &str) -> bool {
-        let matches = self.map.arguments().iter().enumerate();
-        matches
-            .filter(|(_, matched)| {
+        let mut needed = Vec::new();
+        if kind == MatchKind::Partial {
+            // A name that exactly matches another parameter isn't `Unknown`.
+            let abbreviations = supplied.iter().zip(map.arguments()).filter(|pair| {
                 matches!(
-                    matched,
-                    ArgumentMatch::Unused | ArgumentMatch::Duplicate { .. }
+                    pair,
+                    (SuppliedArgument::Named { name, .. }, ArgumentMatch::Unknown)
+                        if parameter.starts_with(name)
                 )
-            })
-            .any(|(other, _)| {
-                let is_nested = named(&self.supplied[other])
-                    .is_some_and(|other| other.starts_with(name) || name.starts_with(other));
-                is_nested && self.passes_with(other, argument)
-            })
+            });
+            if abbreviations.count() != 1 {
+                return None;
+            }
+            // For `w` to select `width`, exact names must take `weight` and
+            // every other parameter that `w` abbreviates. A written `weight`
+            // arrives whenever `w` does. Otherwise it must come from `...`.
+            let others = names_before_dots(signature);
+            needed.extend(others.filter(|other| {
+                *other != parameter && other.starts_with(name) && !self.written.contains(other)
+            }));
+        }
+        // The exact names that disambiguate the candidate must reach the
+        // receiver. Those that let the wrapper forward it must reach the
+        // wrapper instead.
+        let is_possible = needed.iter().all(|other| self.can_supply(other)) &&
+            needed.iter().all(|other| (self.dots.may_contain)(other)) &&
+            self.wrapper
+                .is_none_or(|wrapper| wrapper.may_forward(outer, name));
+        is_possible.then_some((outer, kind))
     }
 
-    /// Whether `other` always reaches the receiver when `argument` does.
-    /// One name must be a prefix of the other.
+    /// The outer argument with the longest name that can match `parameter`,
+    /// including an exact match.
     ///
-    /// The wrapper forwards an abbreviation only if exact names take every
-    /// parameter it abbreviates. The longer name abbreviates a subset of the
-    /// shorter one's parameters, so comparing the counts is enough.
-    ///
-    /// With `function(hab, ...)`, both `h` and `ha` need `hab` and pass
-    /// together. With `function(hab, hit, ...)`, `h` also needs `hit`,
-    /// so `ha` can pass alone.
-    fn passes_with(&self, other: usize, argument: usize) -> bool {
-        self.needed[other] <= self.needed[argument]
+    /// In the example for [`DotsWrapper`], `wi` arrives whenever `w` does.
+    /// If both abbreviate `width`, R rejects a match that leaves `width`
+    /// free for both. If the longer name is exact, it takes `width` instead.
+    /// Either way, the shorter name can't select `width`.
+    fn longest_name_for(
+        &self,
+        signature: &Signature,
+        slot: usize,
+        parameter: &str,
+    ) -> Option<&Argument<'w, 'a>> {
+        let may_select = |name: &str| {
+            // The exact name of another parameter doesn't abbreviate this one.
+            let is_other = || signature.position(name).is_some_and(|index| index != slot);
+            !name.is_empty() && parameter.starts_with(name) && !is_other()
+        };
+        self.arguments
+            .iter()
+            .filter(|argument| argument.outer.is_some())
+            .filter(|argument| argument.name().is_some_and(may_select))
+            .max_by_key(|argument| argument.name().map(str::len))
     }
 
+    /// Whether an exact `name` would escape the wrapper and arrive only once
+    /// from the outer `...`. The caller checks whether `...` may contain it.
     fn can_supply(&self, name: &str) -> bool {
-        let is_kept = |wrapper: &Wrapper<'_>| wrapper.kept.contains(name);
-        self.has_one_splice && !self.wrapper.as_ref().is_some_and(is_kept)
+        self.dots.is_spliced_once &&
+            self.wrapper
+                .is_none_or(|wrapper| !wrapper.kept.contains(name))
     }
 }
 
-impl<'a> Wrapper<'a> {
-    /// The wrapper parameters that the outer `...` must supply by exact
-    /// name for the wrapper to forward `name`.
-    fn needed_for<'b>(&'b self, name: &'b str) -> impl Iterator<Item = &'a str> + use<'a, 'b> {
-        free_formals(self.signature, &self.exact, name).map(|(_, formal)| formal)
+impl<'a> Argument<'_, 'a> {
+    fn name(&self) -> Option<&'a str> {
+        name_of(&self.supplied)
+    }
+
+    /// See [`Forwarded::needed`].
+    fn needed(&self) -> Option<&'a str> {
+        self.forwarded.and_then(|forwarded| forwarded.needed)
+    }
+
+    /// Whether this argument arrives whenever the outer argument `name` does.
+    ///
+    /// The wrapper can forward `name` only if exact names take every free
+    /// parameter that starts with `name`. This also frees this argument if
+    /// all the parameters it needs start with `name`.
+    ///
+    /// In the example for [`DotsWrapper`], `wi` needs `wider`, which starts
+    /// with `w`. But `w` needs both `wider` and `work`, whose common prefix
+    /// `w` doesn't start with `wi`.
+    fn arrives_with(&self, name: &str) -> bool {
+        self.needed().is_none_or(|needed| needed.starts_with(name))
     }
 }
 
-/// The parameters before `...` that `name` abbreviates and no exact name
-/// has taken.
-fn free_formals<'a, 'b>(
-    signature: &'a Signature,
-    exact: &'b [Option<usize>],
-    name: &'b str,
-) -> impl Iterator<Item = (usize, &'a str)> + use<'a, 'b> {
-    signature
-        .formals()
-        .iter()
-        .take_while(|formal| !formal.is_dots())
-        .map(|formal| formal.name())
-        .enumerate()
-        .filter(move |(index, formal)| exact[*index].is_none() && formal.starts_with(name))
+impl<'w, 'a> DotsWrapper<'w, 'a> {
+    /// `outer` holds the arguments of the call to the wrapper, including the
+    /// `...`. See [`DotsDependentNames::of_outer_call()`] for `may_contain`.
+    ///
+    /// Returns `None` if Oak can establish that R rejects every expansion
+    /// of the outer call. No forwarding site can then run.
+    pub fn new(
+        signature: &'a Signature,
+        outer: &'w [SuppliedArgument<'a>],
+        may_contain: &'w dyn Fn(&str) -> bool,
+    ) -> Option<Self> {
+        let map = match_every_expansion(signature, outer);
+        if map.is_rejected() {
+            return None;
+        }
+        // In `f(width = , 1, ...)`, the empty `width` rules out a partial
+        // match even though `1` can supply its value.
+        let taken: FxHashSet<_> = outer.iter().filter_map(name_of).collect();
+        let free = names_before_dots(signature).filter(|name| !taken.contains(name));
+        let mut wrapper = Self {
+            outer,
+            map,
+            kept: signature.formals().iter().map(Formal::name).collect(),
+            free: free.collect(),
+            forwarded: Vec::new(),
+            dots: OuterDots::new(outer, may_contain),
+        };
+        // Each splice at each site can reuse the same forwarding conditions.
+        let arguments = outer.iter().zip(wrapper.map.arguments());
+        wrapper.forwarded = arguments
+            .map(|(argument, matched)| wrapper.forwarded(argument, *matched))
+            .collect();
+        Some(wrapper)
+    }
+
+    /// For matches against any receiver at this forwarding site. `site`
+    /// holds the arguments written there, including the wrapper's `...`.
+    pub fn names_at(&'w self, site: &[SuppliedArgument<'a>]) -> DotsDependentNames<'w, 'a> {
+        let expanded = expand_dots_where(self.outer, &self.map, site, ArgumentMatch::may_be_dots);
+        let arguments = expanded.into_iter().filter_map(|(source, supplied)| {
+            let (outer, forwarded) = match source {
+                ArgumentSource::Outer(index) => {
+                    (Some(index), Some(self.forwarded[index].as_ref()?))
+                },
+                ArgumentSource::Receiver(_) => (None, None),
+            };
+            Some(Argument {
+                supplied,
+                outer,
+                forwarded,
+            })
+        });
+        DotsDependentNames::new(arguments.collect(), self.dots, Some(self))
+    }
+
+    fn forwarded(
+        &self,
+        argument: &SuppliedArgument<'a>,
+        matched: ArgumentMatch,
+    ) -> Option<Forwarded<'a>> {
+        let needed = match (matched, argument) {
+            (ArgumentMatch::Dots, _) => None,
+            (ArgumentMatch::Unknown, SuppliedArgument::Named { name, .. })
+                if self.dots.is_spliced_once =>
+            {
+                Some(self.needed_for(name).reduce(common_prefix)?)
+            },
+            // Whether a positional argument arrives depends on how many
+            // parameters are left.
+            _ => return None,
+        };
+        Some(Forwarded {
+            needed,
+            is_possible: OnceCell::new(),
+        })
+    }
+
+    /// The parameters that the outer `...` must supply by exact name for the
+    /// wrapper to forward `name`.
+    fn needed_for<'b>(&'b self, name: &'b str) -> impl Iterator<Item = &'a str> + use<'a, 'b, 'w> {
+        let free = self.free.iter().copied();
+        free.filter(move |parameter| parameter.starts_with(name))
+    }
+
+    /// Whether the outer `...` may supply each exact name required to forward
+    /// the argument at `index`. `name` must be that argument's name because
+    /// the cache is keyed by `index` alone.
+    fn may_forward(&self, index: usize, name: &str) -> bool {
+        self.forwarded[index].as_ref().is_some_and(|forwarded| {
+            *forwarded
+                .is_possible
+                .get_or_init(|| self.needed_for(name).all(self.dots.may_contain))
+        })
+    }
 }
 
-/// For each parameter, the argument with its exact name. In `h(width = , 1)`,
-/// [`ArgumentMap::formal_argument()`] gives `1`, but the empty `width`
-/// still prevents an abbreviation from matching `width`.
-fn exact_arguments(signature: &Signature, map: &ArgumentMap) -> Vec<Option<usize>> {
-    let mut exact = vec![None; signature.formals().len()];
-    for (argument, matched) in map.arguments().iter().enumerate() {
-        if let ArgumentMatch::Formal {
-            index,
-            kind: MatchKind::Exact,
-        } = matched
-        {
-            exact[*index] = Some(argument);
+impl<'w> OuterDots<'w> {
+    fn new(outer: &[SuppliedArgument<'_>], may_contain: &'w dyn Fn(&str) -> bool) -> Self {
+        let is_dots =
+            |argument: &&SuppliedArgument<'_>| **argument == SuppliedArgument::ForwardedDots;
+        Self {
+            is_spliced_once: outer.iter().filter(is_dots).count() == 1,
+            may_contain,
         }
     }
-    exact
 }
 
-fn count_splices(supplied: &[SuppliedArgument<'_>]) -> usize {
-    let is_dots = |argument: &&SuppliedArgument<'_>| **argument == SuppliedArgument::ForwardedDots;
-    supplied.iter().filter(is_dots).count()
-}
-
-fn named<'a>(argument: &SuppliedArgument<'a>) -> Option<&'a str> {
+fn name_of<'a>(argument: &SuppliedArgument<'a>) -> Option<&'a str> {
     match argument {
         SuppliedArgument::Named { name, .. } => Some(name),
         _ => None,
     }
+}
+
+fn names_before_dots(signature: &Signature) -> impl Iterator<Item = &str> {
+    let formals = signature.formals().iter();
+    formals
+        .take_while(|formal| !formal.is_dots())
+        .map(Formal::name)
+}
+
+fn common_prefix<'a>(first: &'a str, second: &str) -> &'a str {
+    let characters = first.chars().zip(second.chars());
+    let common = characters.take_while(|(first, second)| first == second);
+    &first[..common.map(|(first, _)| first.len_utf8()).sum()]
 }
 
 #[cfg(test)]
@@ -291,6 +393,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::DotsDependentNames;
+    use super::DotsWrapper;
     use crate::signature::expand_dots_where;
     use crate::signature::match_every_expansion;
     use crate::signature::match_supplied;
@@ -337,44 +440,23 @@ mod tests {
         /// the outer `...`.
         fn listed(&self, outer: &[SuppliedArgument<'_>], absent: &[&str]) -> Selected {
             let may_contain = |name: &str| !absent.contains(&name);
-            let slots = 0..self.receiver.formals().len();
-            let mut listed = Selected::new();
-            let mut add = |source, slot| {
-                if let ArgumentSource::Outer(argument) = source {
-                    listed.insert((argument, slot));
-                }
-            };
-            let Some((wrapper, written)) = self.wrapper else {
-                let map = match_every_expansion(self.receiver, outer);
-                let names = DotsDependentNames::of_callee(self.receiver, outer, &map);
-                for slot in slots {
-                    if let Some((source, _)) = names.selecting(slot, may_contain) {
-                        add(source, slot);
+            let mut listed = self.selected(outer, match_every_expansion);
+            let mut add = |names: DotsDependentNames<'_, '_>| {
+                // The slot just past the last parameter must give no match.
+                for slot in 0..=self.receiver.formals().len() {
+                    if let Some((argument, _)) = names.possible_match_for(self.receiver, slot) {
+                        listed.insert((argument, slot));
                     }
                 }
-                listed.extend(self.selected(outer, match_every_expansion));
-                return listed;
             };
-            let outer_map = match_every_expansion(wrapper, outer);
-            let certain = expand_dots_where(outer, &outer_map, written, |matched| {
-                matched == ArgumentMatch::Dots
-            });
-            let certain: Vec<_> = certain.into_iter().map(|(_, argument)| argument).collect();
-            let map = match_every_expansion(self.receiver, &certain);
-            let names = DotsDependentNames::of_receiver(
-                wrapper,
-                outer,
-                &outer_map,
-                self.receiver,
-                written,
-                &map,
-            );
-            for slot in slots {
-                if let Some((source, _)) = names.selecting(slot, may_contain) {
-                    add(source, slot);
-                }
+            match self.wrapper {
+                None => add(DotsDependentNames::of_outer_call(outer, &may_contain)),
+                Some((wrapper, written)) => {
+                    if let Some(wrapper) = DotsWrapper::new(wrapper, outer, &may_contain) {
+                        add(wrapper.names_at(written));
+                    }
+                },
             }
-            listed.extend(self.selected(outer, match_every_expansion));
             listed
         }
 
@@ -470,6 +552,25 @@ mod tests {
             // An empty `width` in `...` lets the wrapper forward `w`
             // while `1` supplies the value of `width`.
             ("width ...", "...", "width", "w= 1 ...", &[(0, 0)]),
+            // `wa` and `wb` can arrive one at a time. Either leaves the other
+            // parameter for the `w` written in the call to the receiver.
+            ("was wbs ...", "w= ...", "wa wb", "wa= wb= ...", &[
+                (0, 0),
+                (1, 1),
+            ]),
+            // An empty name abbreviates nothing.
+            ("...", "w= ...", "wa ...", "= ...", &[]),
+            // Not even an argument named `...` selects the receiver's `...`.
+            ("...a ...", "...", "wa ...", "...= ...", &[]),
+            // An exact `wa` leaves `w` unused. `wb` matches no parameter.
+            ("was wbs ...", "w= ...", "wa", "wa= wb= ...", &[]),
+            // The wrapper needs only `was` to forward `wa`, but needs both
+            // `was` and `wb` to forward `w`.
+            ("wb was ...", "... w=", "w wa", "w= wa= ...", &[(1, 1)]),
+            // The receiver matches `w` exactly, even after `...`, so `w`
+            // doesn't compete with `wa`.
+            ("wb ...", "... w=", "wa ... w", "wa= w= ...", &[(0, 0)]),
+            ("wb ...", "... w=", "wab ... w", "wa= w= ...", &[(0, 0)]),
         ];
         for (wrapper, written, receiver, outer, expected) in cases {
             let (wrapper, receiver) = (signature(wrapper), signature(receiver));
@@ -496,6 +597,9 @@ mod tests {
             "wb wa ...",
             "wb ... wa",
             "wab wb x ...",
+            // An exact `w` doesn't abbreviate `wa` or `wab`.
+            "w wa",
+            "wab ... w",
         ];
         let receivers = receivers.map(signature);
         let wrappers = [
@@ -506,9 +610,11 @@ mod tests {
             "... wb",
             "wa wb ...",
             "wab wb ...",
+            // Neither `wba` nor `wac` names a parameter of any receiver.
+            "wba wac ...",
         ];
         let wrappers = wrappers.map(signature);
-        let sites = ["...", "wa= ...", "w= ...", "... ...", "1 ..."].map(arguments);
+        let sites = ["...", "wa= ...", "w= ...", "... ...", "1 ...", "... w="].map(arguments);
         let calls = [
             "w= ...",
             "w=? 1 ...",
@@ -522,12 +628,17 @@ mod tests {
             "wa= ... wab=",
             "w= x= 1 ...",
             "w= wa= wab= ...",
+            // With `wba wac ...`, each name can arrive without the other.
+            "wa= wb= ...",
+            // The wrapper may take `1` or pass it on.
+            "wa= 1 ...",
         ];
         let calls = calls.map(arguments);
         let contents: Vec<_> = ["", "wa=", "wa=?"]
             .iter()
-            .flat_map(|first| ["", "wab=", "wab=?"].map(|second| format!("{first} {second}")))
-            .flat_map(|names| ["", "wb=", "wb=?"].map(|third| format!("{names} {third}")))
+            .flat_map(|first| ["", "wab="].map(|second| format!("{first} {second}")))
+            .flat_map(|names| ["", "wb="].map(|third| format!("{names} {third}")))
+            .flat_map(|names| ["", "wba=", "wac="].map(|fourth| format!("{names} {fourth}")))
             .collect();
         let contents: Vec<_> = contents.iter().map(|names| arguments(names)).collect();
 

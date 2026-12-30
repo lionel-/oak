@@ -33,6 +33,7 @@
 
 use std::cell::OnceCell;
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use aether_syntax::RCall;
@@ -51,6 +52,7 @@ use oak_index::signature::ArgumentMatch;
 use oak_index::signature::ArgumentSource;
 use oak_index::signature::CallArguments;
 use oak_index::signature::DotsDependentNames;
+use oak_index::signature::DotsWrapper;
 use oak_index::signature::MatchKind;
 use oak_index::signature::Signature;
 use oak_index::signature::SuppliedArgument;
@@ -295,7 +297,7 @@ pub struct ReceiverMatch<'db> {
 /// See [`CallMatches::possible_names()`] and
 /// [`CallMatches::proven_names()`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SelectedName<'db> {
+pub(crate) struct NameMatch<'db> {
     /// The index of the named argument in [`CallMatches::arguments()`].
     pub(crate) argument: usize,
     /// The callee, or the receiver at one of its sites.
@@ -491,6 +493,15 @@ impl<'db> Callee<'db> {
         Self { function, sites }
     }
 
+    /// Whether `function` is this callee or a possible receiver at one of
+    /// its forwarding sites. This doesn't require an argument match.
+    fn may_run(&self, function: FunctionId<'db>) -> bool {
+        self.function == function ||
+            self.sites
+                .iter()
+                .any(|site| site.receivers.contains(&function))
+    }
+
     /// An upper bound on the size of all the matches in one [`CalleeMatch`].
     fn match_size(&self, db: &'db dyn Db, outer: ArgumentCount) -> MatchSize {
         let own = MatchSize::new(outer, self.function.signature(db));
@@ -666,11 +677,31 @@ impl<'db> CallMatches<'db> {
     /// In `relay <- function(...) h(w = 10, ...)`, `w` belongs to the call
     /// to `h()`, not to any call to `relay()`. Resolve `h(w = 10, ...)`
     /// as the outer call to find what `w` may select.
+    ///
+    /// Oak skips argument matching if none of the requested functions is a
+    /// possible callee or receiver. Otherwise, each call to a wrapper can
+    /// require matching arguments at every forwarding site, so a search takes
+    /// time proportional to the number of calls times the number of sites.
     pub(crate) fn possible_names(
         &self,
         parameters: &[(FunctionId<'db>, usize)],
-    ) -> Vec<SelectedName<'db>> {
-        let mut names = self.selected_names(HeadEvidence::Possible);
+    ) -> Vec<NameMatch<'db>> {
+        let is_reached = parameters
+            .iter()
+            .any(|(function, _)| self.callees.iter().any(|callee| callee.may_run(*function)));
+        match is_reached {
+            true => self.names_matching(parameters),
+            false => Vec::new(),
+        }
+    }
+
+    /// Like [`Self::possible_names()`], but without the preliminary check
+    /// for a possible callee or receiver.
+    pub(crate) fn names_matching(
+        &self,
+        parameters: &[(FunctionId<'db>, usize)],
+    ) -> Vec<NameMatch<'db>> {
+        let mut names = self.names_in_every_expansion(HeadEvidence::Possible);
         names.retain(|name| parameters.contains(&(name.function, name.slot)));
         names.extend(self.names_that_depend_on_dots(parameters));
         names
@@ -679,6 +710,12 @@ impl<'db> CallMatches<'db> {
     /// The argument names whose matches hold for every expansion of the
     /// outer `...` that R accepts. The outer call must identify exactly one
     /// source function. For a forwarded name, the receiving call must too.
+    ///
+    /// Oak can mistake a default for a forwarding site of the outer function.
+    /// In `function(...) function(x = h(...), ...) x`, R reads the inner
+    /// `...`, but the index binds parameters in order. So
+    /// [`FunctionId::dots_sites()`] attributes the call to `h()` to the
+    /// outer function, and Oak can report its arguments as forwarded.
     #[cfg_attr(
         not(test),
         expect(
@@ -686,24 +723,34 @@ impl<'db> CallMatches<'db> {
             reason = "a possible name isn't enough for a warning or an edit"
         )
     )]
-    pub(crate) fn proven_names(&self) -> Vec<SelectedName<'db>> {
-        self.selected_names(HeadEvidence::Only)
+    pub(crate) fn proven_names(&self) -> Vec<NameMatch<'db>> {
+        self.names_in_every_expansion(HeadEvidence::Only)
     }
 
     /// The matches that hold for every accepted expansion, for each function
     /// that meets `evidence`.
-    fn selected_names(&self, evidence: HeadEvidence) -> Vec<SelectedName<'db>> {
+    fn names_in_every_expansion(&self, evidence: HeadEvidence) -> Vec<NameMatch<'db>> {
         let mut names = Vec::new();
-        for outer in self.accepting_callees(evidence) {
+        for outer in self.matches_with(evidence) {
+            if outer.arguments.is_rejected() {
+                continue;
+            }
             let direct = outer.arguments.arguments().iter().copied().enumerate();
-            names.extend(direct.filter_map(|(argument, matched)| {
-                SelectedName::new(argument, outer.callee, matched)
-            }));
-            for inner in outer.accepting_receivers(self.db, evidence) {
+            names.extend(
+                direct.filter_map(|(argument, matched)| {
+                    NameMatch::new(argument, outer.callee, matched)
+                }),
+            );
+            for inner in &outer.receivers {
+                let head = inner.site.head;
+                let is_identified = head.identifies(self.db, inner.receiver, evidence);
+                if !is_identified || inner.arguments.is_rejected() {
+                    continue;
+                }
                 names.extend(inner.matched_sources().filter_map(
                     |(source, matched)| match source {
                         ArgumentSource::Outer(argument) => {
-                            SelectedName::new(argument, inner.receiver, matched)
+                            NameMatch::new(argument, inner.receiver, matched)
                         },
                         ArgumentSource::Receiver(_) => None,
                     },
@@ -714,11 +761,13 @@ impl<'db> CallMatches<'db> {
     }
 
     /// Possible matches that depend on the outer `...` and so aren't in
-    /// [`Self::selected_names()`].
+    /// [`Self::names_in_every_expansion()`]. [`DotsDependentNames`] checks
+    /// only necessary conditions, so a match can count even if R rejects
+    /// every expansion.
     fn names_that_depend_on_dots(
         &self,
         parameters: &[(FunctionId<'db>, usize)],
-    ) -> Vec<SelectedName<'db>> {
+    ) -> Vec<NameMatch<'db>> {
         let Some(arguments) = &self.arguments else {
             return Vec::new();
         };
@@ -727,16 +776,18 @@ impl<'db> CallMatches<'db> {
             return Vec::new();
         }
         let is_named = |(function, slot): &(FunctionId<'db>, usize)| {
-            let parameter = function.signature(self.db).formals()[*slot].name();
+            let Some(parameter) = function.signature(self.db).formals().get(*slot) else {
+                return false;
+            };
             supplied.iter().any(|argument| {
-                matches!(argument, SuppliedArgument::Named { name, .. } if parameter.starts_with(name))
+                matches!(argument, SuppliedArgument::Named { name, .. } if parameter.name().starts_with(name))
             })
         };
         let parameters: Vec<_> = parameters.iter().copied().filter(is_named).collect();
         if parameters.is_empty() {
             return Vec::new();
         }
-        let slots = |function: FunctionId<'db>| -> Vec<usize> {
+        let slots = |function: FunctionId<'db>| -> BTreeSet<usize> {
             let of_function = parameters.iter().filter(|(owner, _)| *owner == function);
             of_function.map(|(_, slot)| *slot).collect()
         };
@@ -750,40 +801,41 @@ impl<'db> CallMatches<'db> {
         };
 
         let mut names = Vec::new();
-        for outer in self.accepting_callees(HeadEvidence::Possible) {
-            let wrapper = outer.callee.signature(self.db);
-            let callee_slots = slots(outer.callee);
-            if !callee_slots.is_empty() {
-                let dependent = DotsDependentNames::of_callee(wrapper, &supplied, &outer.arguments);
-                names.extend(callee_slots.into_iter().filter_map(|slot| {
-                    SelectedName::from_source(
-                        dependent.selecting(slot, may_contain)?,
-                        outer.callee,
-                        slot,
-                    )
-                }));
+        let mut add = |dependent: &DotsDependentNames<'_, '_>, function: FunctionId<'db>| {
+            let signature = function.signature(self.db);
+            names.extend(slots(function).into_iter().filter_map(|slot| {
+                let (argument, kind) = dependent.possible_match_for(signature, slot)?;
+                Some(NameMatch {
+                    argument,
+                    function,
+                    slot,
+                    kind,
+                })
+            }));
+        };
+        let direct = DotsDependentNames::of_outer_call(&supplied, &may_contain);
+        for outer in self.matches_with(HeadEvidence::Possible) {
+            add(&direct, outer.callee);
+            let reached: Vec<_> = outer
+                .receivers
+                .iter()
+                .filter(|inner| !slots(inner.receiver).is_empty())
+                .filter(|inner| {
+                    let head = inner.site.head;
+                    head.identifies(self.db, inner.receiver, HeadEvidence::Possible)
+                })
+                .collect();
+            if reached.is_empty() {
+                continue;
             }
-            for inner in outer.accepting_receivers(self.db, HeadEvidence::Possible) {
-                let receiver_slots = slots(inner.receiver);
-                let written = inner.site.arguments.as_ref();
-                let Some(written) = written.filter(|_| !receiver_slots.is_empty()) else {
-                    continue;
-                };
-                let dependent = DotsDependentNames::of_receiver(
-                    wrapper,
-                    &supplied,
-                    &outer.arguments,
-                    inner.receiver.signature(self.db),
-                    &written.supplied(),
-                    &inner.arguments,
-                );
-                names.extend(receiver_slots.into_iter().filter_map(|slot| {
-                    SelectedName::from_source(
-                        dependent.selecting(slot, may_contain)?,
-                        inner.receiver,
-                        slot,
-                    )
-                }));
+            let signature = outer.callee.signature(self.db);
+            let Some(wrapper) = DotsWrapper::new(signature, &supplied, &may_contain) else {
+                continue;
+            };
+            for inner in reached {
+                if let Some(written) = &inner.site.arguments {
+                    add(&wrapper.names_at(&written.supplied()), inner.receiver);
+                }
             }
         }
         names
@@ -801,12 +853,11 @@ impl<'db> CallMatches<'db> {
         formals.map(|formal| formal.name()).collect()
     }
 
-    /// The matches with the functions that `evidence` allows, except those that
-    /// R is known to reject.
-    fn accepting_callees(&self, evidence: HeadEvidence) -> impl Iterator<Item = &CalleeMatch<'db>> {
-        self.matches().iter().filter(move |outer| {
-            self.head.identifies(self.db, outer.callee, evidence) && !outer.arguments.is_rejected()
-        })
+    /// The matches with the functions that `evidence` allows, including those
+    /// that R rejects.
+    fn matches_with(&self, evidence: HeadEvidence) -> impl Iterator<Item = &CalleeMatch<'db>> {
+        let matches = self.matches().iter();
+        matches.filter(move |outer| self.head.identifies(self.db, outer.callee, evidence))
     }
 
     fn matches_in(&self, view: DotsView) -> &[CalleeMatch<'db>] {
@@ -956,18 +1007,6 @@ impl<'db> DirectMatch<'_, 'db> {
 }
 
 impl<'db> CalleeMatch<'db> {
-    /// Like [`CallMatches::accepting_callees()`], for the receivers.
-    fn accepting_receivers(
-        &self,
-        db: &'db dyn Db,
-        evidence: HeadEvidence,
-    ) -> impl Iterator<Item = &ReceiverMatch<'db>> {
-        self.receivers.iter().filter(move |inner| {
-            inner.site.head.identifies(db, inner.receiver, evidence) &&
-                !inner.arguments.is_rejected()
-        })
-    }
-
     fn new(
         db: &'db dyn Db,
         callee: &Rc<Callee<'db>>,
@@ -1012,24 +1051,7 @@ impl<'db> CalleeMatch<'db> {
     }
 }
 
-impl<'db> SelectedName<'db> {
-    /// `None` for a name written at the site.
-    fn from_source(
-        (source, kind): (ArgumentSource, MatchKind),
-        function: FunctionId<'db>,
-        slot: usize,
-    ) -> Option<Self> {
-        let ArgumentSource::Outer(argument) = source else {
-            return None;
-        };
-        Some(Self {
-            argument,
-            function,
-            slot,
-            kind,
-        })
-    }
-
+impl<'db> NameMatch<'db> {
     /// `None` unless the argument matched a parameter by name.
     fn new(argument: usize, function: FunctionId<'db>, matched: ArgumentMatch) -> Option<Self> {
         let ArgumentMatch::Formal { index, kind } = matched else {

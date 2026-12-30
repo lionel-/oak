@@ -26,6 +26,7 @@ use oak_core::syntax_ext::RCallExt;
 use oak_core::syntax_ext::RIdentifierExt;
 
 pub use self::dots_dependent_names::DotsDependentNames;
+pub use self::dots_dependent_names::DotsWrapper;
 use crate::value::Value;
 use crate::value_eval::literal_value;
 use crate::value_eval::within_budget;

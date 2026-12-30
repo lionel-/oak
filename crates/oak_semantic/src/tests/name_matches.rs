@@ -15,7 +15,7 @@ use oak_index::signature::MatchKind;
 use oak_scan::DbScan;
 use url::Url;
 
-use crate::forwarding::SelectedName;
+use crate::forwarding::NameMatch;
 use crate::CallLookup;
 
 const SETUP: &str = "h <- function(width = 1, weight = 2, ...) c(width, weight)
@@ -45,8 +45,9 @@ fn names(source: &str, outer: &str) -> [Vec<String>; 2] {
             .copied()
             .collect();
         assert_eq!(answer.possible_names(&[*parameter]), expected);
+        assert_eq!(answer.names_matching(&[*parameter]), expected);
     }
-    let show = |name: SelectedName<'_>| {
+    let show = |name: NameMatch<'_>| {
         let mut definitions = file
             .scopes(&db)
             .iter()
@@ -428,6 +429,34 @@ fn possible_names_depend_on_dots() {
             &[],
             &[],
         ),
+        // `width` can arrive without `weight`, and conversely. Either leaves
+        // the other parameter of `k()` for `w`.
+        (
+            "k <- function(width, weight) 1; relay <- function(widths, weights, ...) k(w = 1, ...)",
+            "relay(width = 2, weight = 3, ...)",
+            &[
+                "0 relay widths~",
+                "1 relay weights~",
+                "0 k width=",
+                "1 k weight=",
+            ],
+            &[],
+        ),
+        // With an exact `widths` but no `weight` in `...`, `relay()` keeps
+        // `w` for `weight` and forwards `width`. Only `k()`'s own `w` remains.
+        (
+            "k <- function(w, width) 1; relay <- function(weight, widths, ...) k(..., w = 1)",
+            "relay(w = 2, width = 3, ...)",
+            &["0 relay weight~", "1 k width="],
+            &[],
+        ),
+        // `w` names a parameter of `k()`, so it doesn't compete for `width`.
+        (
+            "k <- function(width, ..., w = 0) 1; relay <- function(weight, ...) k(..., w = 1)",
+            "relay(wi = 1, w = 2, ...)",
+            &["1 relay weight~", "0 k width~"],
+            &[],
+        ),
         // Several sites.
         (
             "relay <- function(...) c(h(...), h(width = 1, ...))",
@@ -451,6 +480,12 @@ fn possible_names_depend_on_dots() {
         ("", "unknown(w = 1, ...)", &[], &[]),
         ("", "lapply(X = 1, F = 2, ...)", &[], &[]),
         ("h(1, w = 2, ...)[1] <- 3", "h(1", &[], &[]),
+        (
+            "relay <- function(...) h(1, ...)[1] <- 3",
+            "relay(wei = 2, ...)",
+            &[],
+            &[],
+        ),
     ];
     for (definitions, outer, possible, proven) in cases {
         check_names(definitions, outer, [possible, proven]);
@@ -553,6 +588,29 @@ fn possible_names_leave_out_what_the_enclosing_function_keeps() {
             .copied()
             .collect();
         check_names(source, outer, [possible, &proven]);
+    }
+}
+
+/// Asking twice for the same parameter gives one match. Asking for `...`
+/// or an index outside the signature gives none.
+#[test]
+fn only_a_named_parameter_has_a_match() {
+    let source = format!("{SETUP}relay <- function(...) h(...)\npick <- function(...) c(h(w = 1, ...), relay(w = 1, ...))");
+    let mut db = OakDatabase::new();
+    let url = Url::parse("file:///project/R/test.R").unwrap();
+    let file = db.upsert_editor(FilePath::from_url(&url), source);
+    let is_beside_dots = |call: &RCall| call.syntax().text_trimmed().to_string().contains("(w = 1");
+    let (function, _) = parameters(&db, file)[0];
+    let lookup = CallLookup::new(&db);
+    let calls: Vec<_> = file.analyzed_calls(&db, is_beside_dots).skip(1).collect();
+    assert_eq!(calls.len(), 2);
+    for (scope, call) in calls {
+        let answer = lookup.resolve(scope, &call);
+        assert_eq!(answer.possible_names(&[(function, 1); 2]).len(), 1);
+        assert_eq!(
+            answer.possible_names(&[(function, 2), (function, 3)]),
+            vec![]
+        );
     }
 }
 

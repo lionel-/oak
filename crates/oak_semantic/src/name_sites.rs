@@ -405,7 +405,7 @@ fn definition_references<'db>(
             collect_package_qualified_uses(db, file, packages, name, &mut uses);
         }
         // A parameter is local, but its callers can be in any workspace file.
-        uses.extend(caller_tags(db, &definitions));
+        uses.extend(caller_argument_names(db, &definitions));
     }
     References::Bound { uses, definitions }
 }
@@ -414,8 +414,8 @@ fn definition_references<'db>(
 /// `definitions`. See [`CallMatches::possible_names()`].
 ///
 /// [`CallMatches::possible_names()`]: crate::CallMatches::possible_names
-fn caller_tags<'db>(db: &'db dyn Db, definitions: &[Definition<'db>]) -> Vec<NameSite> {
-    let parameters = callable_parameters(db, definitions);
+fn caller_argument_names<'db>(db: &'db dyn Db, definitions: &[Definition<'db>]) -> Vec<NameSite> {
+    let parameters = searched_parameters(db, definitions);
     if parameters.is_empty() {
         return Vec::new();
     }
@@ -423,13 +423,13 @@ fn caller_tags<'db>(db: &'db dyn Db, definitions: &[Definition<'db>]) -> Vec<Nam
         .iter()
         .map(|(function, slot)| function.signature(db).formals()[*slot].name())
         .collect();
-    selecting_tags(db, &parameters, |call| may_name(call, &names))
+    argument_names_selecting(db, &parameters, |call| may_name(call, &names))
 }
 
 /// Workspace parameters to search for, each identified by its function and
 /// its index in the signature. R doesn't match `...` by name. Oak also skips
 /// parameters whose names it can't read reliably.
-fn callable_parameters<'db>(
+fn searched_parameters<'db>(
     db: &'db dyn Db,
     definitions: &[Definition<'db>],
 ) -> Vec<(FunctionId<'db>, usize)> {
@@ -450,13 +450,13 @@ fn callable_parameters<'db>(
 
 /// Argument names in workspace calls that may select one of `parameters`.
 /// `keep` can rule out a call before Oak looks up its head.
-fn selecting_tags<'db>(
+fn argument_names_selecting<'db>(
     db: &'db dyn Db,
     parameters: &[(FunctionId<'db>, usize)],
     keep: impl Fn(&RCall) -> bool,
 ) -> Vec<NameSite> {
     let lookup = CallLookup::new(db);
-    let mut tags = Vec::new();
+    let mut names = Vec::new();
     for &file in workspace_files(db) {
         for (scope, call) in file.analyzed_calls(db, &keep) {
             let answer = lookup.resolve(scope, &call);
@@ -469,7 +469,7 @@ fn selecting_tags<'db>(
                 .into_iter()
                 .map(|name| name.argument)
                 .collect();
-            tags.extend(selecting.into_iter().filter_map(|argument| {
+            names.extend(selecting.into_iter().filter_map(|argument| {
                 let name = arguments.syntax(argument)?.name_clause()?.name().ok()?;
                 Some(NameSite {
                     file,
@@ -478,7 +478,7 @@ fn selecting_tags<'db>(
             }));
         }
     }
-    tags
+    names
 }
 
 /// A call can name a parameter only with its full name or a prefix.
@@ -492,9 +492,9 @@ fn may_name(call: &RCall, names: &[&str]) -> bool {
         .items()
         .iter()
         .filter_map(|argument| argument.ok()?.name_clause()?.name().ok())
-        .any(|tag| {
-            let tag = supplied_name(&tag);
-            names.iter().any(|name| name.starts_with(&tag))
+        .any(|written| {
+            let written = supplied_name(&written);
+            names.iter().any(|name| name.starts_with(&written))
         })
 }
 
@@ -874,12 +874,12 @@ mod tests {
     use url::Url;
 
     use super::all_matching_files;
-    use super::callable_parameters;
-    use super::caller_tags;
-    use super::selecting_tags;
+    use super::argument_names_selecting;
+    use super::caller_argument_names;
+    use super::searched_parameters;
 
     #[test]
-    fn filtered_and_full_searches_find_the_same_caller_tags() {
+    fn filtered_and_full_searches_find_the_same_caller_argument_names() {
         let calls = [
             "h(width = 1); h(w = 1); h(1); h(we = 1); h(weight = 1, w = 2); h(size = 1)",
             r#"h("\x77idth" = 1); h('w' = 1); h(`wid` = 1); h(`\x77idth` = 1); h("" = 1)"#,
@@ -910,14 +910,14 @@ escaped <- function(`\\x77idth`, ...) 1
             // Neither `...` nor the escaped name can be a target.
             let mut searched = 0;
             for definition in scopes.flat_map(|scope| scope.definitions(&db)) {
-                let parameters = callable_parameters(&db, &[definition]);
+                let parameters = searched_parameters(&db, &[definition]);
                 if parameters.is_empty() {
                     continue;
                 }
                 searched += 1;
                 assert_eq!(
-                    caller_tags(&db, &[definition]),
-                    selecting_tags(&db, &parameters, |_| true)
+                    caller_argument_names(&db, &[definition]),
+                    argument_names_selecting(&db, &parameters, |_| true)
                 );
             }
             let own = usize::from(calls.starts_with("own"));

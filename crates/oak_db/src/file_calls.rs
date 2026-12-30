@@ -63,8 +63,14 @@ impl<'db> File {
 
     /// The function that supplies all the `...` spliced by `call`. In
     /// `function(...) function(i) h(i, ...)`, this is the outer function.
+    ///
     /// Returns `None` if there are no splices or Oak can't establish that
     /// they all read the same parameter.
+    ///
+    /// A later `...` in a parameter list can hide the owner the index finds
+    /// for a call in a default. In `function(...) function(x = h(...), ...) x`,
+    /// R reads the inner `...`, but the index finds the outer one. Oak
+    /// returns `None` rather than attribute the splice to the outer function.
     ///
     /// `call` must come from this file's current syntax tree.
     pub fn dots_owner(self, db: &'db dyn Db, call: &RCall) -> Option<FunctionId<'db>> {
@@ -75,8 +81,7 @@ impl<'db> File {
             return None;
         }
         // R evaluates defaults with all parameters in scope, but the index
-        // binds them in order. In `function(...) function(x = h(...), ...) x`,
-        // the index finds the outer `...` where R reads the inner one.
+        // binds them in order.
         let range = self.scope(db, owner)?.range(db);
         let may_read_later_dots = call
             .syntax()

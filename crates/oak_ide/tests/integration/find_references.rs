@@ -1033,6 +1033,83 @@ fn test_argument_names_that_pass_a_wrapper_together() {
     check_marked("h <- function(@hac@, ...) list(@hac@, ...)\nrelay <- function(hab, hit, ...) h(...)\npick <- function(...) relay(h = 1, @ha@ = 2, ...)\n");
 }
 
+/// `relay()` can forward one argument without forwarding another.
+/// Each row searches the same program from two parameters of `h()`.
+#[test]
+fn test_argument_names_that_pass_a_wrapper_alone() {
+    let programs = [
+        // `pick(widths = 0)` forwards `width`, leaving `weight` for `w`.
+        // `pick(weights = 0)` does the reverse. With both, `w = 1` is unused.
+        [
+            "h <- function(@width@, weight) c(@width@, weight)
+relay <- function(widths, weights, ...) h(@w@ = 1, ...)
+pick <- function(...) relay(@width@ = 2, weight = 3, ...)",
+            "h <- function(width, @weight@) c(width, @weight@)
+relay <- function(widths, weights, ...) h(@w@ = 1, ...)
+pick <- function(...) relay(width = 2, @weight@ = 3, ...)",
+        ],
+        // In `pick(widths = 0)`, `relay()` keeps `w = 2` and forwards
+        // `width = 3`. Forwarding `w = 2` would duplicate `w = 1` in `h()`.
+        [
+            "h <- function(w, @width@) c(w, @width@)
+relay <- function(weight, widths, ...) h(..., w = 1)
+pick <- function(...) relay(w = 2, @width@ = 3, ...)",
+            "h <- function(@w@, width) c(@w@, width)
+relay <- function(weight, widths, ...) h(..., @w@ = 1)
+pick <- function(...) relay(w = 2, width = 3, ...)",
+        ],
+        // `relay()` always forwards `wi`. It can forward `w = 2` only if
+        // `...` supplies `weight`, and then `h()` gets two exact names for `w`.
+        [
+            "h <- function(@width@, ..., w = 0) c(@width@, w)
+relay <- function(weight, ...) h(..., w = 1)
+pick <- function(...) relay(@wi@ = 1, w = 2, ...)",
+            "h <- function(width, ..., @w@ = 0) c(width, @w@)
+relay <- function(weight, ...) h(..., @w@ = 1)
+pick <- function(...) relay(wi = 1, w = 2, ...)",
+        ],
+    ];
+    for [first, second] in programs {
+        assert_eq!(unmarked(first).0, unmarked(second).0);
+        check_marked(first);
+        check_marked(second);
+    }
+}
+
+/// R rejects the call to `h()` whenever `relay()` forwards any of the
+/// named arguments written in `pick()`.
+#[test]
+fn test_argument_names_that_pass_a_wrapper_in_vain() {
+    // `wi` and `wid` both need `widths`, so they compete whenever they arrive.
+    check_marked(
+        "h <- function(@width@, weight = 0) c(@width@, weight)
+relay <- function(widths, ...) h(...)
+pick <- function(...) relay(wi = 2, wid = 3, ...)",
+    );
+    // Even if `width` arrives without `weight`, it leaves `w = 1` unused.
+    check_marked(
+        "h <- function(@width@) @width@
+relay <- function(widths, weights, ...) h(@w@ = 1, ...)
+pick <- function(...) relay(width = 2, weight = 3, ...)",
+    );
+}
+
+/// Oak can count `w` as a reference to `weight` even when the exact name
+/// needed to disambiguate `w` leaves another argument unused.
+#[test]
+fn test_two_abbreviations_beside_dots() {
+    let pick = "pick <- function(...) h(@w@ = 1, wi = 2, ...)";
+    // In `pick(width = 5)`, `w` selects `weight` and `wi` goes to `...`.
+    check_marked(&format!(
+        "h <- function(width, @weight@, ...) c(width, @weight@)\n{pick}"
+    ));
+    // Oak also counts `w` here, an accepted false positive. It needs an exact `width` to select
+    // `weight`, but then `h()` has no `...` to take `wi = 2`.
+    check_marked(&format!(
+        "h <- function(width, @weight@) c(width, @weight@)\n{pick}"
+    ));
+}
+
 #[test]
 fn test_argument_names_in_pipes() {
     check_callers("width = 0, ...", &[
@@ -1071,8 +1148,27 @@ fn test_argument_names_with_several_possible_functions() {
         "f <- if (flag) h else rev\nrelay <- function(...) f(...)\nrelay(@w@ = 1)",
         "unknown(width = 1); h(@w@ = 1)",
         "relay <- function(...) c(unknown(...), h(...))\nrelay(@w@ = 1)",
-        // The `...` may not be the parameter.
-        "relay <- function(...) { if (k) `...` <- 1; h(...) }\nrelay(width = 1); h(@w@ = 1)",
+    ]);
+}
+
+/// Known gap. Oak misses `width` in `relay(FALSE, width = 1)`. R forwards
+/// it to `h()` because the assignment doesn't run. Oak sees a possible
+/// assignment to `...` and follows no arguments through that splice.
+#[test]
+fn test_argument_names_through_dots_with_a_conditional_assignment() {
+    check_callers("width", &[
+        "relay <- function(k, ...) { if (k) `...` <- 1; h(...) }\nrelay(FALSE, width = 1); h(@w@ = 1)",
+    ]);
+}
+
+/// Known gap. Oak misses `width` in the first row. The decoded name `a\b`
+/// contains a backslash, so Oak treats it like a name with an undecoded
+/// escape and skips argument matching for the whole call.
+#[test]
+fn test_argument_names_beside_an_unreadable_name() {
+    check_callers("width, ...", &[
+        r#"h(width = 1, "a\\b" = 2)"#,
+        r#"h(@width@ = 1, "ab" = 2)"#,
     ]);
 }
 
@@ -1270,7 +1366,7 @@ fn test_one_argument_name_at_several_sites_of_a_function() {
 
 /// The same `w` selects `width` in `a()` and `weight` in `b()`.
 #[test]
-fn test_one_tag_at_two_forwarding_sites() {
+fn test_one_argument_name_at_two_forwarding_sites() {
     let both = "both <- function(...) c(a(...), b(...))\n";
     check_marked(&format!(
         "a <- function(@width@ = 2, ...) @width@\nb <- function(weight = 3, ...) weight\n{both}both(@w@ = 10); both(@width@ = 10); both(weight = 10)\n"
