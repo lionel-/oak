@@ -37,7 +37,7 @@ const SPELLINGS: [Spelling; 4] = [
 fn test_rename_refuses_the_captures_in_the_shared_programs() {
     let is_captured = |answer| matches!(answer, Answer::Captured);
     for spelling in SPELLINGS {
-        assert_eq!(check_programs(is_captured, spelling), (26, vec![]));
+        assert_eq!(check_programs(is_captured, spelling), (33, vec![]));
     }
 }
 
@@ -45,7 +45,7 @@ fn test_rename_refuses_the_captures_in_the_shared_programs() {
 fn test_rename_returns_the_edits_of_the_safe_shared_programs() {
     let is_safe = |answer| matches!(answer, Answer::Safe);
     for spelling in SPELLINGS {
-        assert_eq!(check_programs(is_safe, spelling), (9, vec![]));
+        assert_eq!(check_programs(is_safe, spelling), (14, vec![]));
     }
 }
 
@@ -55,7 +55,17 @@ fn test_rename_returns_the_edits_of_the_safe_shared_programs() {
 fn test_rename_misses_the_known_limits_in_the_shared_programs() {
     let is_limit = |answer| matches!(answer, Answer::KnownLimit(_));
     for spelling in SPELLINGS {
-        assert_eq!(check_programs(is_limit, spelling), (5, vec![]));
+        assert_eq!(check_programs(is_limit, spelling), (7, vec![]));
+    }
+}
+
+/// These renames leave the program's result alone, but Oak refuses them. Each
+/// [`Answer::NeedlessRefusal`] explains why.
+#[test]
+fn test_rename_refuses_the_needless_refusals_in_the_shared_programs() {
+    let is_needless = |answer| matches!(answer, Answer::NeedlessRefusal(_));
+    for spelling in SPELLINGS {
+        assert_eq!(check_programs(is_needless, spelling), (4, vec![]));
     }
 }
 
@@ -118,7 +128,7 @@ fn expected(
     old: &str,
     new: &str,
 ) -> Result<String, String> {
-    if row.answer != Answer::Captured {
+    if matches!(row.answer, Answer::Safe | Answer::KnownLimit(_)) {
         return Ok(program.edited.clone());
     }
     let read = program.reads[0];

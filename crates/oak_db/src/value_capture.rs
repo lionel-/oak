@@ -9,21 +9,26 @@
 //! `function(width, p) { if (p) size <- 8; width }`, renaming `width` to
 //! `size` changes the read only when `p` is true.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::cell::OnceCell;
 use std::mem::discriminant;
 use std::mem::Discriminant;
 
-use aether_syntax::RBinaryExpression;
+use aether_syntax::AnyRExpression;
+use aether_syntax::RFunctionDefinition;
 use aether_syntax::RSyntaxKind;
 use aether_syntax::RSyntaxNode;
+use aether_syntax::RSyntaxToken;
 use biome_rowan::AstNode;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
-use oak_core::syntax_ext::assignment_target_root;
-use oak_core::syntax_ext::RBinaryExpressionExt;
+use oak_index::replacement::is_modified;
+use oak_index::semantic_index::Definition;
 use oak_index::semantic_index::DefinitionKind;
 use oak_index::semantic_index::Occurrence;
 use oak_index::semantic_index::OccurrenceUses;
+use oak_index::semantic_index::ScopeKind;
 use oak_index::semantic_index::SemanticIndex;
 use oak_index::semantic_index::UseKind;
 use oak_index::use_def_map::Bindings;
@@ -86,6 +91,10 @@ impl File {
     /// file-level writes only when the file is alone in its loader
     /// environments and has no sourcing context.
     ///
+    /// If lookup in a parameter default reaches the function that declares
+    /// it, every definition of `new` in that function's scope must meet the
+    /// same test. Even a write after `return()` counts.
+    ///
     /// `Ok(None)` means Oak found no definite capture. This includes
     /// proposals with parse errors.
     ///
@@ -119,15 +128,14 @@ impl File {
     ) -> Result<Option<ValueCapture<'a>>, CaptureCheckError> {
         let (text, map) = EditMap::apply(self.source_text(db), edits);
 
-        // Parsing and searching the proposed index can run without a Salsa
-        // query to notice cancellation.
-        db.unwind_if_revision_cancelled();
         let parse = parse_text(&text);
+        cancellation_checkpoint(db);
         if parse.has_errors() {
             return Ok(None);
         }
         let parsed = OakParse::new(parse);
         let proposed = build_proposed_index(self, db, &parsed);
+        cancellation_checkpoint(db);
         if let Some(denial) = proposed.resource_denial() {
             let call = map.original_range(denial.call);
             return Err(CaptureCheckError::Denied { call });
@@ -136,7 +144,6 @@ impl File {
             let call = map.original_range(call);
             return Err(CaptureCheckError::SkippedReload { call });
         }
-        db.unwind_if_revision_cancelled();
 
         let original = self.semantic_index(db);
         let check = CaptureCheck {
@@ -145,15 +152,42 @@ impl File {
             original,
             proposed: &proposed,
             root: parsed.syntax(),
+            new_name: new,
             map,
             sites: OriginalSites::new(original, [old, new]),
-            rewritten: rewritten_ranges(&proposed, new),
+            operator_targets: operator_targets(&proposed, &parsed.syntax(), new),
             owns_top_level: OnceCell::new(),
         };
         let mut reads = proposed.occurrences_of(new);
         reads.sort_by_key(|read| read.range().start());
-        Ok(reads.into_iter().find_map(|read| check.capture(read)))
+        let capture = reads.into_iter().find_map(|read| check.capture(read));
+        cancellation_checkpoint(db);
+        Ok(capture)
     }
+}
+
+/// Salsa checks for cancellation on each query invocation. Check explicitly
+/// after parsing, indexing and searching because each can be the last step
+/// before returning.
+fn cancellation_checkpoint(db: &dyn Db) {
+    #[cfg(test)]
+    cancel_at_checkpoint(db);
+    db.unwind_if_revision_cancelled();
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many checkpoints to pass before the one that cancels the request.
+    pub(crate) static CANCEL_AT_CHECKPOINT: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+fn cancel_at_checkpoint(db: &dyn Db) {
+    let remaining = CANCEL_AT_CHECKPOINT.get();
+    if remaining == Some(0) {
+        db.cancellation_token().cancel();
+    }
+    CANCEL_AT_CHECKPOINT.set(remaining.and_then(|remaining| remaining.checked_sub(1)));
 }
 
 struct CaptureCheck<'a, 'db> {
@@ -162,9 +196,10 @@ struct CaptureCheck<'a, 'db> {
     original: &'db SemanticIndex,
     proposed: &'db SemanticIndex,
     root: RSyntaxNode,
+    new_name: &'a str,
     map: EditMap,
     sites: OriginalSites<'a>,
-    rewritten: FxHashSet<TextRange>,
+    operator_targets: FxHashSet<TextRange>,
     owns_top_level: OnceCell<bool>,
 }
 
@@ -186,7 +221,9 @@ impl<'a> CaptureCheck<'a, '_> {
             use_id,
         };
         let mut writes = self.capturing_writes(site, read_name)?;
-        if self.is_replacement_root(read.range()) {
+        if self.is_assignment_target(read.range()) ||
+            !self.is_captured_whenever_it_runs(site, read.range(), read_name)
+        {
             return None;
         }
         // If a block may run in its caller's frame, the index can record
@@ -233,18 +270,26 @@ impl<'a> CaptureCheck<'a, '_> {
     ) -> Option<()> {
         for &id in bindings.definitions() {
             let write = &self.proposed.definitions(owner)[id];
-            if !is_ordinary_write(write.kind()) {
-                return None;
-            }
-            let range = self.map.original_range(write.range())?;
-            let sites = self.sites.writes.get(&range)?;
-            let kind = Some(discriminant(write.kind()));
-            if self.original_name(sites, owner, kind)? == read_name {
-                return None;
-            }
-            writes.push(range);
+            writes.push(self.capturing_write(write, owner, read_name)?);
         }
         Some(())
+    }
+
+    /// The original range of `write`, if it is an ordinary write whose
+    /// original name differs from `read_name`.
+    fn capturing_write(
+        &self,
+        write: &Definition,
+        owner: ScopeId,
+        read_name: &str,
+    ) -> Option<TextRange> {
+        if !is_ordinary_write(write.kind()) {
+            return None;
+        }
+        let range = self.map.original_range(write.range())?;
+        let sites = self.sites.writes.get(&range)?;
+        let kind = Some(discriminant(write.kind()));
+        (self.original_name(sites, owner, kind)? != read_name).then_some(range)
     }
 
     /// The original name, if exactly one site matches the kind and scope.
@@ -281,34 +326,77 @@ impl<'a> CaptureCheck<'a, '_> {
     }
 
     /// Whether the read at `range` is of a variable that an assignment
-    /// modifies, such as `x` in `names(x) <- v`.
+    /// modifies, such as `x` in `names(x) <- v` or `x %<>% f()`.
     ///
-    /// For `names(x) <<- v`, R looks up `x` starting in the enclosing frame.
-    /// The index records a read starting in the current frame and no
-    /// replacement definition, so the check needs the syntax to exclude it.
-    fn is_replacement_root(&self, range: TextRange) -> bool {
-        if self.rewritten.contains(&range) {
+    /// For `names(x) <<- v`, R looks up `x` starting in the enclosing frame,
+    /// but the index records a read starting in the current frame.
+    fn is_assignment_target(&self, range: TextRange) -> bool {
+        self.operator_targets.contains(&range) ||
+            self.token_at(range)
+                .and_then(|token| AnyRExpression::cast(token.parent()?))
+                .is_some_and(|read| is_modified(&read))
+    }
+
+    /// For each enclosing default whose function lookup reaches, every
+    /// definition of the new name in that function must pass
+    /// [`Self::capturing_write()`]. This includes unreachable definitions.
+    /// Reads outside defaults pass without this extra check.
+    ///
+    /// R evaluates a default when it first needs the parameter's value.
+    /// Oak indexes defaults in parameter order, before the body. In
+    /// `function(width, n = size) { size <- 3; n }`, renaming `width` to
+    /// `size` makes the index resolve the default to the parameter. R still
+    /// reads 3. If the body assigns to `width` instead, both writes have the
+    /// same original name, so it doesn't matter when R forces `n`.
+    fn is_captured_whenever_it_runs(
+        &self,
+        site: ScopedUseId,
+        read: TextRange,
+        read_name: &str,
+    ) -> bool {
+        // A read can be inside more than one default, as in
+        // `function(a = function(b = x) b) a()`.
+        let functions: Vec<TextRange> = self
+            .token_at(read)
+            .into_iter()
+            .flat_map(|token| token.ancestors())
+            .filter(|node| node.kind() == RSyntaxKind::R_PARAMETER_DEFAULT)
+            .filter_map(|default| default.ancestors().find_map(RFunctionDefinition::cast))
+            .map(|function| function.syntax().text_trimmed_range())
+            .collect();
+        if functions.is_empty() {
             return true;
         }
-        let Some(token) = self.root.token_at_offset(range.start()).right_biased() else {
-            return false;
-        };
-        token
-            .ancestors()
-            .filter_map(RBinaryExpression::cast)
-            .filter(is_super_assignment)
-            .filter_map(|assignment| assignment_target_root(&assignment.assignment_target()?))
-            .any(|root| root.syntax().text_trimmed_range() == range)
-    }
-}
 
-fn is_super_assignment(assignment: &RBinaryExpression) -> bool {
-    assignment.operator().is_ok_and(|operator| {
-        matches!(
-            operator.kind(),
-            RSyntaxKind::SUPER_ASSIGN | RSyntaxKind::SUPER_ASSIGN_RIGHT
-        )
-    })
+        for scope in self.proposed.ancestor_scope_ids(site.scope) {
+            let bindings = self
+                .proposed
+                .binding_snapshots(site.scope, site.use_id)
+                .find(|(owner, _)| *owner == scope)
+                .map(|(_, bindings)| bindings);
+            let owner = self.proposed.scope(scope);
+            if owner.kind() == ScopeKind::Function && functions.contains(&owner.range()) {
+                let symbol = self.proposed.symbols(scope).id(self.new_name);
+                let is_captured = self
+                    .proposed
+                    .definitions(scope)
+                    .iter()
+                    .filter(|(_, write)| Some(write.symbol()) == symbol)
+                    .all(|(_, write)| self.capturing_write(write, scope, read_name).is_some());
+                if !is_captured {
+                    return false;
+                }
+            }
+            if bindings.is_some_and(|bindings| !bindings.may_be_unbound()) {
+                break;
+            }
+        }
+        true
+    }
+
+    fn token_at(&self, range: TextRange) -> Option<RSyntaxToken> {
+        self.root.token_at_offset(range.start()).right_biased()
+    }
 }
 
 /// Whether the capture check accepts this kind of write as evidence. The write
@@ -327,21 +415,26 @@ fn is_ordinary_write(kind: &DefinitionKind) -> bool {
     }
 }
 
-/// Ranges of nonordinary writes to `name`. A read at one of these ranges
-/// can be part of the write, as in `names(x) <- v` or `x %<>% f()`.
-fn rewritten_ranges(index: &SemanticIndex, name: &str) -> FxHashSet<TextRange> {
+/// Ranges where a binding operator writes `name`, as in `x %<>% f()`.
+/// Both binding operators and calls to `assign()` produce
+/// [`DefinitionKind::Assign`]. Only the operator's target is excluded.
+/// In `assign(nm, v)`, the read of `nm` computes the name to write.
+fn operator_targets(index: &SemanticIndex, root: &RSyntaxNode, name: &str) -> FxHashSet<TextRange> {
     let mut ranges = FxHashSet::default();
     for scope in index.scope_ids() {
         let Some(symbol) = index.symbols(scope).id(name) else {
             continue;
         };
-        ranges.extend(
-            index
-                .definitions(scope)
-                .iter()
-                .filter(|(_, write)| write.symbol() == symbol && !is_ordinary_write(write.kind()))
-                .map(|(_, write)| write.range()),
-        );
+        for (_, write) in index.definitions(scope).iter() {
+            let DefinitionKind::Assign { node, .. } = write.kind() else {
+                continue;
+            };
+            if write.symbol() == symbol &&
+                matches!(node.to_node(root), AnyRExpression::RBinaryExpression(_))
+            {
+                ranges.insert(write.range());
+            }
+        }
     }
     ranges
 }

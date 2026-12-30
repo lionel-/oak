@@ -1,4 +1,5 @@
-//! Whether R evaluates a call as part of what an assignment modifies.
+//! Which expressions an assignment modifies and which getters and setters
+//! it calls.
 
 use aether_syntax::AnyRExpression;
 use aether_syntax::RCall;
@@ -45,7 +46,23 @@ pub enum Replacement {
 
 /// How an assignment modifies the result of `call`. `None` for an ordinary
 /// call. In `x[h(1)] <- v`, `h(1)` only computes the index, so it is an ordinary
-/// call.
+/// call. See [`is_modified()`] for the assignment forms this recognizes.
+pub fn replacement(call: &RCall) -> Option<Replacement> {
+    let call = AnyRExpression::from(call.clone());
+    let modification = modification(&call)?;
+    if modification.is_operator_called_by_name {
+        return Some(Replacement::Possible);
+    }
+    Some(match assignment_target_root(&call) {
+        Some(root) if is_dots_symbol(&root) => Replacement::Fails,
+        _ if modification.is_whole_target => Replacement::Setter,
+        _ => Replacement::GetterAndSetter,
+    })
+}
+
+/// Whether `expr` is the assignment target or an expression the target
+/// modifies. In `x[i] <- v`, this is true for `x[i]` and `x`, but false for
+/// `i`. The same holds for `` `<-`(x[i], v) ``.
 ///
 /// Follow the first operand as R supplies it, which a pipe can write elsewhere.
 /// `h(x) |> names() <- v` modifies `h(x)`, and `z |> f(h(x), i = _) <- v` does
@@ -55,21 +72,27 @@ pub enum Replacement {
 /// other names for them, such as `` set <- `<-` ``, functions that assign to
 /// their argument, and targets that need an unusual replacement function, such
 /// as `(<-` for `(h(x)) <- v`.
-pub fn replacement(call: &RCall) -> Option<Replacement> {
-    let mut target = AnyRExpression::from(call.clone());
+pub fn is_modified(expr: &AnyRExpression) -> bool {
+    modification(expr).is_some()
+}
+
+struct Modification {
+    /// For `h(x)`, true in `h(x) <- v` and false in `h(x)[1] <- v`.
+    is_whole_target: bool,
+    /// Whether the assignment is a call such as `` `<-`(x, v) ``.
+    is_operator_called_by_name: bool,
+}
+
+fn modification(expr: &AnyRExpression) -> Option<Modification> {
+    let mut target = expr.clone();
     let mut is_whole_target = true;
     loop {
         // An assignment to `modified` also modifies `target`, its first operand.
         let modified = match enclosing_expression(&target)? {
             AnyRExpression::RBinaryExpression(binary) if binary.is_assignment() => {
-                if binary.assignment_target()? != target {
-                    return None;
-                }
-                let root = assignment_target_root(&call.clone().into());
-                return Some(match root {
-                    Some(root) if is_dots_symbol(&root) => Replacement::Fails,
-                    _ if is_whole_target => Replacement::Setter,
-                    _ => Replacement::GetterAndSetter,
+                return (binary.assignment_target()? == target).then_some(Modification {
+                    is_whole_target,
+                    is_operator_called_by_name: false,
                 });
             },
             AnyRExpression::RBinaryExpression(binary) => {
@@ -103,7 +126,10 @@ pub fn replacement(call: &RCall) -> Option<Replacement> {
         let is_operator = matches!(&modified, AnyRExpression::RCall(call)
             if call_head(call).assignment_operator().is_some());
         if is_operator {
-            return Some(Replacement::Possible);
+            return Some(Modification {
+                is_whole_target,
+                is_operator_called_by_name: true,
+            });
         }
         target = modified;
         is_whole_target = false;
@@ -210,6 +236,45 @@ mod tests {
                 .find(|call| call.syntax().text_trimmed().to_string().starts_with("h("))
                 .unwrap();
             assert_eq!((code, replacement(&call)), (code, expected));
+        }
+    }
+
+    #[test]
+    fn test_is_modified() {
+        for (code, expected) in [
+            ("size <- 1", true),
+            ("size[1] <- 1", true),
+            ("1 ->> names(size)$a", true),
+            ("size |> names() <- 1", true),
+            ("size |> _[1] <<- 1", true),
+            ("size |> f(x, y = _) <- 1", false),
+            ("x |> f(size, y = _) <- 1", true),
+            ("`<-`(size, 1)", true),
+            ("`<<-`(size[1], 1)", true),
+            ("'<-'(names(size), 1)", true),
+            ("base::`<-`(size[1], 1)", true),
+            ("size |> `<-`(1)", true),
+            ("x[size] <- 1", false),
+            ("x |> _[size] <- 1", false),
+            ("x |> f(size) <- 1", false),
+            ("x <- size", false),
+            ("x <- size[1]", false),
+            ("`<-`(x[size], 1)", false),
+            ("`<-`(x, size)", false),
+            ("`names<-`(size, 1)", false),
+            ("assign(size, 1)", false),
+            ("size %<>% f()", false),
+            ("size + 1", false),
+            ("size", false),
+        ] {
+            let expr = parse(code, RParserOptions::default())
+                .tree()
+                .syntax()
+                .descendants()
+                .filter_map(AnyRExpression::cast)
+                .find(|expr| expr.syntax().text_trimmed() == "size")
+                .unwrap();
+            assert_eq!((code, is_modified(&expr)), (code, expected));
         }
     }
 }

@@ -175,7 +175,21 @@ pub fn prepare_rename(
 /// when only one branch assigns `size`, when a bare call `size()` would
 /// select another function, or when lookup reaches the top level of a
 /// sourced file or a file that shares its environment with others.
-/// See [`File::value_capture_after_edits()`].
+/// If the proposed text has a parse error anywhere in the file, Oak skips
+/// the capture check for that file. See [`File::value_capture_after_edits()`].
+///
+/// Oak can miss a capture in a parameter default because it doesn't know
+/// when R forces the parameter. In
+/// `function(width, n = size) { force(n); size <- 3; n }`, `force()` makes
+/// the default read `size` before the assignment. Renaming `width` to
+/// `size` makes it read the parameter instead of the outer variable.
+/// Oak allows the rename because it also considers the later assignment.
+///
+/// Oak can also refuse a rename that leaves the result unchanged. In
+/// `function(width, df) subset(df, size > 2)`, if `df` has a `size` column,
+/// `subset()` reads that column even after `width` is renamed to `size`.
+/// Oak has no declaration for `subset()`, so it treats `size` as an ordinary
+/// variable read and refuses the rename.
 ///
 /// An analysis limit in any workspace file blocks rename. Check
 /// [`workspace_analysis_limit()`] again because an edit after
@@ -220,9 +234,11 @@ fn group_edits(
             .iter()
             .filter_map(|&definition| EditSite::from_definition(db, definition)),
     );
+    // Skip the capture check in files where only argument names change.
+    let variable_files: HashSet<File> = sites.iter().map(|edit| edit.site.file).collect();
     if let Some(parameter) = group.parameter() {
         let names = caller_argument_names(db, parameter, new_name)?;
-        sites.extend(names.into_iter().map(EditSite::from_argument_name));
+        sites.extend(names.into_iter().map(EditSite::from_use));
     }
     merge_edit_sites(&mut sites, db, file);
 
@@ -262,11 +278,6 @@ fn group_edits(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    let variable_files: HashSet<File> = sites
-        .iter()
-        .filter(|edit| !edit.is_argument_name)
-        .map(|edit| edit.site.file)
-        .collect();
     check_value_capture(db, group.name(), new_name, &edits, &variable_files)?;
     Ok(edits)
 }
@@ -277,9 +288,6 @@ struct EditSite {
     /// `assign(nm, 1)`. The text at the site can't show this: the same `nm`
     /// is an ordinary use when the rename starts from the variable `nm`.
     has_computed_name: bool,
-    /// True only if this site names a call argument and has no variable use
-    /// or definition at the same range.
-    is_argument_name: bool,
 }
 
 impl EditSite {
@@ -287,15 +295,6 @@ impl EditSite {
         Self {
             site: site.into(),
             has_computed_name: false,
-            is_argument_name: false,
-        }
-    }
-
-    fn from_argument_name(site: FileRange) -> Self {
-        Self {
-            site,
-            has_computed_name: false,
-            is_argument_name: true,
         }
     }
 
@@ -307,7 +306,6 @@ impl EditSite {
                 range: definition.name_range(db)?,
             },
             has_computed_name: definition.has_computed_name(db),
-            is_argument_name: false,
         })
     }
 }
@@ -322,7 +320,6 @@ fn merge_edit_sites(sites: &mut Vec<EditSite>, db: &dyn Db, primary: File) {
         let is_same = next.site == kept.site;
         if is_same {
             kept.has_computed_name |= next.has_computed_name;
-            kept.is_argument_name &= next.is_argument_name;
         }
         is_same
     });

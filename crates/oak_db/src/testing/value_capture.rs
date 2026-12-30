@@ -17,6 +17,11 @@ use std::ops::Range;
 /// - `^` precedes a read that can find a different binding after the edits.
 /// - `~` precedes a write that can supply that binding.
 ///
+/// Oak and R can disagree about which binding a read finds after the edits.
+/// In an [`Answer::Safe`] example, `^` marks a change that only the index
+/// sees. In an [`Answer::KnownLimit`] example without `~`, it marks a change
+/// that only occurs in R.
+///
 /// [`Program::render()`] supplies both names.
 pub struct Program {
     pub label: &'static str,
@@ -43,6 +48,8 @@ pub enum Answer {
     Safe,
     /// Refusing would be right, but Oak returns the edits for this reason.
     KnownLimit(&'static str),
+    /// The edits don't change what R does, but Oak refuses for this reason.
+    NeedlessRefusal(&'static str),
 }
 
 /// A program for one pair of names. Offsets are in bytes.
@@ -118,7 +125,7 @@ pub const PROGRAMS: &[Program] = &[
         answer: Answer::Captured,
     },
     Program {
-        label: "ignored test: size defined later",
+        label: "untouched read, outer write below",
         place: Place::Script,
         template: "h <- function(~@) @ + ^size\nsize <- 10\nh(@ = 5)\n",
         answer: Answer::Captured,
@@ -326,6 +333,126 @@ pub const PROGRAMS: &[Program] = &[
         place: Place::Script,
         template: "h <- function(@, p) {\n  if (p) size <- 8\n  a <- @\n  ~size <- 9\n  a + ^@\n}\nc(h(5, TRUE), h(5, FALSE))\n",
         answer: Answer::Captured,
+    },
+    Program {
+        label: "default reads the outer variable",
+        place: Place::Script,
+        template: "size <- 10\nh <- function(~@, n = ^size) n\nh(5)\n",
+        answer: Answer::Captured,
+    },
+    Program {
+        label: "default reads a later parameter",
+        place: Place::Script,
+        template: "h <- function(~@) {\n  f <- function(a = ^size, size = 8) a\n  f()\n}\nh(5)\n",
+        answer: Answer::Safe,
+    },
+    Program {
+        label: "default forced after a write",
+        place: Place::Script,
+        template: "size <- 10\nh <- function(~@, n = ^size) {\n  w <- @\n  size <- 3\n  n + w\n}\nh(5)\n",
+        answer: Answer::Safe,
+    },
+    Program {
+        label: "default forced before a write",
+        place: Place::Script,
+        template: "size <- 1\nh <- function(~@, n = ^size) {\n  w <- @\n  force(n)\n  size <- 3\n  n + w\n}\nh(5)\n",
+        answer: Answer::KnownLimit(
+            "Oak can't tell whether `n` is forced before the later write",
+        ),
+    },
+    Program {
+        label: "default reads a later renamed parameter",
+        place: Place::Script,
+        template: "size <- 1\nh <- function(a = ^size, @) a\nh(@ = 2)\n",
+        answer: Answer::KnownLimit(
+            "the index binds parameters in order, so the default misses later ones",
+        ),
+    },
+    Program {
+        label: "subscript of a super-assignment",
+        place: Place::Script,
+        template: "x <- 1:9\nsize <- 2\nh <- function(~@) {\n  x |> _[^size] <<- 0L\n  x\n}\nh(5)\n",
+        answer: Answer::Captured,
+    },
+    Program {
+        label: "piped target of a super-assignment",
+        place: Place::Script,
+        template: "size <- 10:11\nh <- function(~@) {\n  ^size |> _[1] <<- 1\n  @\n}\nh(5)\n",
+        answer: Answer::Safe,
+    },
+    Program {
+        label: "target of `<<-` called by name",
+        place: Place::Script,
+        template: "size <- 10:11\nh <- function(~@) {\n  `<<-`(^size[1], 1)\n  @\n}\nh(5)\n",
+        answer: Answer::Safe,
+    },
+    Program {
+        label: "computed name of an assignment",
+        place: Place::Script,
+        template: "h <- function() {\n  @ <- \"old\"\n  ~size <- \"size\"\n  assign(^@, 42)\n  exists(\"old\", inherits = FALSE)\n}\nh()\n",
+        answer: Answer::Captured,
+    },
+    Program {
+        label: "computed name of a delayed assignment",
+        place: Place::Script,
+        template: "h <- function() {\n  @ <- \"old\"\n  ~size <- \"size\"\n  delayedAssign(^@, 42)\n  exists(\"old\", inherits = FALSE)\n}\nh()\n",
+        answer: Answer::Captured,
+    },
+    Program {
+        label: "write in an argument",
+        place: Place::Script,
+        template: "h <- function(@) {\n  print(~size <- 8)\n  ^@\n}\nh(5)\n",
+        answer: Answer::Captured,
+    },
+    Program {
+        label: "write in one alternative of `switch()`",
+        place: Place::Script,
+        template: "h <- function(@, type) {\n  switch(type, a = { ~size <- 8 })\n  ^@\n}\nc(h(5, \"a\"), h(5, \"b\"))\n",
+        answer: Answer::Captured,
+    },
+    Program {
+        label: "write in one alternative of `ifelse()`",
+        place: Place::Script,
+        template: "h <- function(@, p) {\n  ifelse(p, ~size <- 8, 0)\n  ^@\n}\nc(h(5, TRUE), h(5, FALSE))\n",
+        answer: Answer::Captured,
+    },
+    Program {
+        label: "write interrupted by an error",
+        place: Place::Script,
+        template: "h <- function(@) {\n  tryCatch(~size <- stop(\"no\"), error = function(e) NULL)\n  ^@\n}\nh(5)\n",
+        answer: Answer::NeedlessRefusal(
+            "Oak assumes that a call without a declaration evaluates its arguments",
+        ),
+    },
+    Program {
+        label: "write in captured code",
+        place: Place::Script,
+        template: "h <- function(@) {\n  expression(~size <- 8)\n  ^@\n}\nh(5)\n",
+        answer: Answer::NeedlessRefusal(
+            "Oak assumes that a call without a declaration evaluates its arguments",
+        ),
+    },
+    Program {
+        label: "column in `subset()`",
+        place: Place::Script,
+        template: "h <- function(~@, df) subset(df, ^size > 2)\nh(5, data.frame(size = 1:3, check.names = FALSE))\n",
+        answer: Answer::NeedlessRefusal(
+            "Oak doesn't know that the function looks up names in its data",
+        ),
+    },
+    Program {
+        label: "column in `transform()`",
+        place: Place::Script,
+        template: "h <- function(~@, df) transform(df, size = ^size * 2)\nh(5, data.frame(size = 1:3, check.names = FALSE))\n",
+        answer: Answer::NeedlessRefusal(
+            "Oak doesn't know that the function looks up names in its data",
+        ),
+    },
+    Program {
+        label: "column in `with()`",
+        place: Place::Script,
+        template: "h <- function(~@, df) with(df, ^size)\nh(5, data.frame(size = 1:3, check.names = FALSE))\n",
+        answer: Answer::Safe,
     },
     Program {
         label: "package, local conflict",

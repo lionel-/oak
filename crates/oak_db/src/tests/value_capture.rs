@@ -13,6 +13,7 @@ use oak_package_metadata::namespace::Namespace;
 use salsa::Database;
 use salsa::Setter;
 
+use crate::testing::install_packages;
 use crate::testing::make_package;
 use crate::testing::value_capture::render;
 use crate::testing::value_capture::Answer;
@@ -24,6 +25,7 @@ use crate::testing::workspace_scripts;
 use crate::testing::TestDb;
 use crate::tests::helper_invocation::padded_body;
 use crate::tests::helper_invocation::ALLOWANCE;
+use crate::value_capture::CANCEL_AT_CHECKPOINT;
 use crate::CaptureCheckError;
 use crate::DbInputs;
 use crate::File;
@@ -150,7 +152,7 @@ fn supplying_writes(db: &TestDb, file: File, offset: usize) -> Vec<usize> {
 }
 
 /// Reads of `new` that can reach at least one write with a different
-/// original name. One such write rules out a safe example, even if another
+/// original name. A safe example must mark every such read, even if another
 /// path still reaches the original binding.
 fn changed_reads(db: &TestDb, file: File, program: &RenderedProgram, new: &str) -> Vec<usize> {
     let new = RName::parse(new).unwrap();
@@ -191,14 +193,20 @@ fn mismatches(old: &str, new: &str, prefix: &str, newline: &str) -> Vec<String> 
             .iter()
             .map(|&read| supplying_writes(&edited_db, edited, read))
             .collect();
+        let changed = changed_reads(&edited_db, edited, &program, new);
         let (expected, agrees) = match row.answer {
-            Answer::Captured => (
+            Answer::Captured | Answer::NeedlessRefusal(_) => (
                 marked(&program, old, new),
                 !supplied.is_empty() &&
                     supplied
                         .iter()
                         .all(|writes| *writes == program.edited_writes),
             ),
+            // Neither the capture check nor lookup in the edited file
+            // detects the change of binding.
+            Answer::KnownLimit(_) if program.edited_writes.is_empty() => {
+                (None, !supplied.is_empty() && changed.is_empty())
+            },
             Answer::KnownLimit(_) => (
                 None,
                 !supplied.is_empty() &&
@@ -209,10 +217,7 @@ fn mismatches(old: &str, new: &str, prefix: &str, newline: &str) -> Vec<String> 
                             .all(|write| writes.contains(write))
                     }),
             ),
-            Answer::Safe => (
-                None,
-                changed_reads(&edited_db, edited, &program, new).is_empty(),
-            ),
+            Answer::Safe => (None, changed == program.edited_reads),
         };
         if actual != Ok(expected.clone()) || !agrees {
             mismatches.push(format!(
@@ -370,15 +375,104 @@ fn test_the_root_of_a_replacement_is_not_an_ordinary_read() {
         "h <- function(@) { names(size) <<- 'a'; @ }",
         "h <- function(@) { size$a[1] <<- 'a'; @ }",
         "h <- function(@) { 'a' ->> size[1]; @ }",
+        "h <- function(@) { size |> names() <<- 'a'; @ }",
+        "h <- function(@) { size |> _[1] <<- 1; @ }",
+        "h <- function(@) { size |> f(y = _) <<- 1; @ }",
+        "h <- function(@) { `<<-`(size[1], 1); @ }",
+        "h <- function(@) { '<<-'(size[1], 1); @ }",
+        "h <- function(@) { base::`<<-`(names(size), 'a'); @ }",
+        "h <- function(@) { `<-`(size[1], 1); 1 }",
         "h <- function(~@) { x[^size] <- 1 }",
         "h <- function(~@) { x[^size] <<- 1 }",
         "h <- function(~@) { size[^size] <- 1 }",
         "h <- function(~@) { names(x) <<- ^size }",
         "h <- function(~@) { x[f({ y <- ^size })] <<- 1 }",
+        "h <- function(~@) { size[^size] <<- 1 }",
+        "h <- function(~@) { x |> _[^size] <<- 1 }",
+        "h <- function(~@) { x |> f(^size) <<- 1 }",
+        "h <- function(~@) { `<<-`(x[^size], 1) }",
+        "h <- function(~@) { `<<-`(x, ^size) }",
+        // Calling `` `names<-`() `` directly reads `size` without rebinding it.
+        "h <- function(~@) { `names<-`(^size, 'a') }",
     ] {
         let (actual, expected) = script_answers(template);
         assert_eq!((template, actual), (template, expected));
     }
+}
+
+/// The check skips `x` in `x %<>% f()` but counts `nm` in `assign(nm, v)`.
+/// Both reads can share a range with a write, but `nm` supplies the name
+/// of the variable to write.
+#[test]
+fn test_the_left_side_of_a_binding_operator_is_not_an_ordinary_read() {
+    for template in [
+        "h <- function(@) { size %<>% f(); 1 }",
+        "h <- function(~@) { x %<>% f(^size) }",
+        "h <- function(~@) ^size %in% 1",
+        "h <- function() { @ <- 'old'; ~size <- 'size'; assign(^@, 1) }",
+        "h <- function() { @ <- 'old'; ~size <- 'size'; delayedAssign(^@, 1) }",
+        "h <- function() { size <- 'old'; ~@ <- 'size'; assign(^size, 1) }",
+    ] {
+        let program = render(&format!("library(magrittr)\n{template}"), "width", "size");
+        let (mut db, file) = script(&program.source);
+        install_packages(&mut db, &["magrittr"]);
+        let actual = check_program(&db, file, &program, "width", "size");
+        let expected = marked(&program, "width", "size");
+        assert_eq!((template, actual), (template, Ok(expected)));
+    }
+}
+
+/// When lookup in a default reaches the function that declares it, Oak
+/// checks every definition of `size` in that scope after the rename.
+#[test]
+fn test_a_read_in_a_default_considers_every_write_of_its_function() {
+    let mut mismatches = Vec::new();
+    for template in [
+        "h <- function(~@, n = ^size) n",
+        "h <- function(@, n = size) { size <- 3; n }",
+        "h <- function(@, n = size) { if (p()) size <- 3; n }",
+        "h <- function(@, n = size) { assign('size', 3); n }",
+        "h <- function(@, n = size) { for (size in 1:3) NULL; n }",
+        "h <- function(@, n = size) { g <- function() size <<- 3; g(); n }",
+        "h <- function(@) { f <- function(a = size, size = 8) a; f() }",
+        // Both the parameter and the assignments originally named `@`.
+        "h <- function(~@, n = ^size) { @ <- 3; n }",
+        "h <- function(~@, n = ^size) { if (p()) @ <- 3; n }",
+        "h <- function(@, a = { ~@ <- 1 }, n = ^size) n",
+        // The assignment to `@` would capture the read of `size`, but
+        // the assignment to `size` wouldn't.
+        "h <- function(@, n = size) { @ <- 3; size <- 4; n }",
+        // The index keeps a write that never runs.
+        "h <- function(@, n = size) { return(n); size <- 3 }",
+        // A local `size` in a separate function doesn't affect the default.
+        "h <- function(~@, n = ^size) { f <- function() { size <- 3; size }; n }",
+        "h <- function(~@, n = ^size) { f <- function(size) size; n }",
+        "f <- function() { size <- 3; size }; h <- function(~@, n = ^size) n",
+        "h <- function(~@) { f <- function(n = ^size) n; f() }",
+        // `local()` runs when R evaluates the default.
+        "h <- function(~@, n = local(^size)) n",
+        "h <- function(@, n = local(size)) { size <- 3; n }",
+        // The binding in `local()` or the inner function hides the
+        // assignment in the outer function.
+        "h <- function(@, n = local({ ~size <- 2; ^@ })) { size <- 3; n }",
+        "h <- function(@, n = function(~size) ^@) { size <- 3; n(2) }",
+        // A closure in a default can run after any write in the body.
+        "h <- function(~@, n = function() ^size) n()",
+        "h <- function(~@, n = function() ^size) { ~@ <- 3; n() }",
+        "h <- function(@, n = function() size) { size <- 3; n() }",
+        // The body never forces `a`, so its assignment doesn't hide the
+        // parameter from the closure.
+        "h <- function(size, a = { @ <- 1 }, n = function() size) n()",
+        "h <- function(size, a = { @ <- 1 }, n = function(m = size) m) n()",
+        // For a read in the body, only the writes that reach it count.
+        "h <- function(size, n = 1) { ~@ <- 2; ^size }",
+    ] {
+        let (actual, expected) = script_answers(template);
+        if actual != expected {
+            mismatches.push((template, actual, expected));
+        }
+    }
+    assert_eq!(mismatches, Vec::new());
 }
 
 /// `with()` can find any name in its data, even if the block writes nothing.
@@ -661,4 +755,45 @@ fn test_cancellation_unwinds() {
         check_program(&db, file, &program, "width", "size")
     }));
     assert!(matches!(outcome, Err(salsa::Cancelled::Local)));
+}
+
+/// Cancellation must unwind before the check returns a capture, no capture
+/// or an error, even if no further query runs.
+#[test]
+fn test_cancellation_between_queries_unwinds() {
+    let capture = "h <- function(@) size\n";
+    let denied = oversized("@") + capture;
+    let reload = "size\nf <- function() { size <- 'a.R'; @ <- 'test.R'; @; source(size) }";
+    let malformed = format!("{capture}x <- (");
+    for (template, old, checkpoint) in [
+        (malformed.as_str(), "width", 0),
+        (capture, "width", 0),
+        (denied.as_str(), "w", 1),
+        (reload, "width", 1),
+        (capture, "width", 1),
+        (capture, "width", 2),
+        ("h <- function(@) @; size", "width", 2),
+    ] {
+        let program = render(template, old, "size");
+        let (db, file) = script(&program.source);
+        let edits: Vec<_> = program
+            .edits
+            .iter()
+            .map(|range| ProposedEdit {
+                range: byte_range(range.clone()),
+                text: "size",
+            })
+            .collect();
+        CANCEL_AT_CHECKPOINT.set(Some(checkpoint));
+        // `check()` would run a second check, which could notice a cancellation
+        // that the first one missed.
+        let outcome = salsa::Cancelled::catch(AssertUnwindSafe(|| {
+            file.value_capture_after_edits(&db, old, "size", &edits)
+        }));
+        let is_cancelled = matches!(outcome, Err(salsa::Cancelled::Local));
+        assert_eq!(
+            (template, checkpoint, is_cancelled),
+            (template, checkpoint, true)
+        );
+    }
 }
