@@ -20,9 +20,12 @@ use oak_semantic::RenameGroup;
 use oak_semantic::SemanticModel;
 
 use crate::find_references::file_range_key;
-use crate::parameter_callers::ParameterRename;
 use crate::FileRange;
 use crate::RenameEdit;
+
+mod parameter_callers;
+
+use parameter_callers::ParameterRename;
 
 /// Identify the renamable identifier at `offset`, returning its range and
 /// current (unquoted) name.
@@ -509,13 +512,13 @@ fn conflict_error(db: &dyn Db, conflict: RenameConflict) -> anyhow::Error {
     }
 }
 
-pub(crate) fn write_location(db: &dyn Db, write: Definition) -> String {
+fn write_location(db: &dyn Db, write: Definition) -> String {
     site_location(db, write.file(db), write.name_range(db))
 }
 
 /// One-based line and column. The column counts UTF-16 code units, as
 /// in editor positions, rather than bytes in the file.
-pub(crate) fn site_location(db: &dyn Db, file: File, range: Option<TextRange>) -> String {
+fn site_location(db: &dyn Db, file: File, range: Option<TextRange>) -> String {
     let path = file.path(db);
     let relative = file
         .root(db)

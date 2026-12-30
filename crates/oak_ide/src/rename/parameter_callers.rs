@@ -40,9 +40,9 @@ use oak_semantic::Substitution;
 use oak_semantic::Type;
 use oak_semantic::Unresolved;
 
+use super::site_location;
+use super::write_location;
 use crate::name_resolution::candidate_functions;
-use crate::rename::site_location;
-use crate::rename::write_location;
 use crate::FileRange;
 
 /// The signatures before and after renaming one parameter. Oak checks calls
@@ -53,7 +53,7 @@ use crate::FileRange;
 ///
 /// When a call forwards `...`, Oak refuses the rename if a name written
 /// alongside `...` could match differently, directly or through a wrapper.
-pub(crate) struct ParameterRename<'a, 'db> {
+pub(super) struct ParameterRename<'a, 'db> {
     db: &'db dyn Db,
     owner: FunctionId<'db>,
     old: &'db str,
@@ -74,7 +74,7 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
     /// `None` when the parameter keeps its name. An error when the definition
     /// alone, whatever its callers, shows that the new name fails or can't be
     /// checked.
-    pub(crate) fn new(
+    pub(super) fn new(
         db: &'db dyn Db,
         parameter: Definition<'db>,
         new_name: &'a RName,
@@ -175,7 +175,7 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
     ///
     /// This skips `h(1, ...)` even if `...` could supply a named argument
     /// that matches differently after the rename.
-    pub(crate) fn may_affect(&self, call: &RCall) -> bool {
+    pub(super) fn may_affect(&self, call: &RCall) -> bool {
         let Some(arguments) = CallArguments::new(call) else {
             return true;
         };
@@ -202,7 +202,7 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
     ///
     /// Only calls accepted by `keep` need a head lookup. Stopping at the first
     /// reason skips the remaining lookups.
-    pub(crate) fn affected_calls<'s>(
+    pub(super) fn affected_calls<'s>(
         &'s self,
         keep: &'s dyn Fn(&RCall) -> bool,
     ) -> impl Iterator<Item = Result<FileRange, String>> + use<'s, 'a, 'db> {

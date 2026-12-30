@@ -9,7 +9,6 @@ mod goto_definition;
 mod help_topic;
 mod name_resolution;
 mod namespace_completions;
-mod parameter_callers;
 mod pipe_stage;
 mod rename;
 mod signature_help;
