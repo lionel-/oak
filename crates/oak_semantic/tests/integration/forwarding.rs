@@ -1021,6 +1021,24 @@ fn test_comparison_pairs_the_arguments_by_source() {
             "    o1 Dots -> Dots",
         ])
     );
+    // `size` doesn't match the wrapper's parameter, so both splices gain it
+    // before the argument that they already had.
+    assert_eq!(
+        compared(
+            "relay <- function(width, ...) h(..., weight = 3, ...)",
+            "relay(width = 10, other = 2)",
+            &[0]
+        ),
+        lines(&[
+            "relay: rejected [false, false]",
+            "  h",
+            "    o0 absent -> #0",
+            "    o1 Dots -> Dots",
+            "    r1 #1 -> #1",
+            "    o0 absent -> Duplicate { index: 0 }",
+            "    o1 Dots -> Dots",
+        ])
+    );
     // Both arguments name `size` after the rename.
     assert_eq!(
         compared(

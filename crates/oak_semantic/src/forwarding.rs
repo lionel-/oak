@@ -111,10 +111,12 @@ pub enum Unresolved {
     PossibleReplacement,
     /// Oak can't read all the written arguments, so none are matched.
     UnreadableArguments,
-    /// The outer call passes on a `...` of its own. Only the matches of written
-    /// names that hold for every expansion are kept (see
-    /// [`match_every_expansion()`]). If Oak can't tell whether the wrapper
-    /// passes an argument on, the receiver's arguments leave it out.
+    /// The outer call passes on a `...` of its own. [`CallMatches::matches()`]
+    /// keeps only the matches of written names that hold for every expansion
+    /// (see [`match_every_expansion()`]). If Oak can't tell whether the wrapper
+    /// passes an argument on, the receiver's arguments leave it out. Only
+    /// [`CallComparison::with_open_dots()`] includes such an argument, as a
+    /// possibility.
     ForwardedDots,
     /// The `...` may not be the parameter of the wrapper (see
     /// [`DotsSite::is_bound`]), so the arguments aren't expanded.
@@ -637,6 +639,12 @@ impl<'db> CallMatches<'db> {
     /// How the call matches `function` if the call's own `...` is empty. `None`
     /// if the call can't run `function`, or if Oak can't read the signature or
     /// tell which arguments the call supplies.
+    ///
+    /// An empty `...` determines where each argument goes, but
+    /// [`ArgumentMap::is_rejected()`] allows for what `...` could settle. In
+    /// `h(w = 1, ...)`, `w` can abbreviate both `width` and `weight`. R rejects
+    /// the call if `...` is empty, but not if it supplies `weight`, so this
+    /// match isn't rejected.
     ///
     /// This match doesn't expand arguments at forwarding sites, so
     /// [`Unresolved::TooManyArguments`] doesn't prevent it.
