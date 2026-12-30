@@ -266,6 +266,11 @@ pub struct CalleeMatch<'db> {
 }
 
 /// The expanded arguments of one site matched to one function it may run.
+///
+/// [`CallComparison::with_open_dots()`] includes every argument the wrapper
+/// might forward, even if no expansion of `...` forwards them all together.
+/// [`CallMatches::matches()`] and [`CallComparison::for_every_expansion()`]
+/// keep only matches that hold for every expansion R accepts.
 pub struct ReceiverMatch<'db> {
     pub site: Rc<ForwardingSite<'db>>,
     pub receiver: FunctionId<'db>,
@@ -646,13 +651,23 @@ impl<'db> CallMatches<'db> {
         })
     }
 
+    /// With [`Unresolved::PossibleReplacement`], the arguments that
+    /// [`Self::possible_match()`] indexes. [`Self::arguments()`] returns
+    /// `None` because `h<-()` may receive them instead of `h()`.
+    ///
+    /// Returns `None` for other calls or when Oak can't determine which
+    /// arguments the call supplies.
+    pub fn possible_arguments(&self) -> Option<&CallArguments> {
+        self.possible_arguments.as_ref()
+    }
+
     /// For [`Unresolved::PossibleReplacement`], how the written arguments
     /// would match `function` in an ordinary call.
     ///
     /// Returns `None` for other calls, if `function` isn't a candidate, or
     /// if Oak can't read the signature or determine the supplied arguments.
     pub fn possible_match(&self, function: FunctionId<'db>) -> Option<ArgumentMap> {
-        let supplied = self.possible_arguments.as_ref()?.supplied();
+        let supplied = self.possible_arguments()?.supplied();
         let signature = self.readable_signature(function)?;
         Some(match_every_expansion(signature, &supplied))
     }
@@ -753,8 +768,9 @@ impl<'db> CalleeMatch<'db> {
                 continue;
             };
             let mut matched = site.matched_receivers(db).peekable();
-            // `match_size()` counts nothing for a site without receivers, so its
-            // expansion has no limit.
+            // Skip expansion unless a receiver has a readable signature.
+            // With no receivers at all, `match_size()` counts no entries
+            // for the site, however large the expansion.
             if matched.peek().is_none() {
                 continue;
             }
@@ -936,8 +952,7 @@ struct CallFacts<'db> {
     callees: Vec<FunctionId<'db>>,
     arguments: Option<CallArguments>,
     /// With [`Unresolved::PossibleReplacement`], the written arguments may
-    /// go to `h<-()` instead of `h()`. Only [`CallMatches::possible_match()`]
-    /// uses them.
+    /// go to `h<-()` instead of `h()`. See [`CallMatches::possible_arguments()`].
     possible_arguments: Option<CallArguments>,
     unresolved: Vec<Unresolved>,
 }

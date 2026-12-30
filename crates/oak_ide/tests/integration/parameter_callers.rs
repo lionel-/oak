@@ -2061,8 +2061,9 @@ fn test_rename_checks_the_owner_and_its_wrapper_in_one_call() {
     ]);
 }
 
-/// The call to the wrapper passes on a `...` too. Only what holds whatever it
-/// contains can prevent the rename, and Oak never edits a name beside it.
+/// When the call to `relay()` forwards `...`, Oak refuses a rename that
+/// changes an established match or could change how a name written alongside
+/// `...` matches. Oak never edits that name.
 #[test]
 fn test_rename_checks_a_wrapper_called_with_dots() {
     let user =
@@ -4166,6 +4167,29 @@ fn test_rename_checks_a_wrapper_that_an_assignment_may_call() {
         Calls::Same,
     )]);
 
+    // Oak can't read the escaped parameter name in `relay()`, so `width`
+    // may reach `h()`. Forwarding `height` wouldn't affect the rename.
+    check_forwarding(&[
+        (
+            EXAMPLE,
+            "relay <- function(`\\x78` = 1, ...) h(...)\n`<-`(relay(width = 10), 1)",
+            "size",
+            Calls::Refused(&reason("3:12")),
+        ),
+        (
+            EXAMPLE,
+            "relay <- function(`\\x78` = 1, ...) h(...)\n`<-`(relay(height = 10), 1)",
+            "size",
+            Calls::Same,
+        ),
+        (
+            EXAMPLE,
+            &outer("`<-`(relay(x, width = 10, `\\x77` = 1), 1)"),
+            "size",
+            Calls::Refused("Oak can't tell how R reads the argument name `\\x77` at test.R:3:27."),
+        ),
+    ]);
+
     // Inside the wrapper.
     let inner = |formals: &str, body: &str, call: &str| {
         format!("relay <- function({formals}) {body}\n{call}")
@@ -4243,15 +4267,17 @@ fn test_rename_checks_a_wrapper_that_an_assignment_may_call() {
     ]);
 }
 
-/// With R's assignment operator, the first two rows call only `relay<-()`.
-/// Oak treats the operator as unresolved and refuses both renames because
-/// `relay()` might forward `w` to `h()`. In the ordinary call in the last
-/// row, the duplicate `x` prevents `relay()` from running.
+/// Known limitation in the first row, where Oak should allow the rename as in
+/// the last row. `relay()` rejects the two arguments named `x`, even if R drops
+/// the name of the first argument, so it never passes `w` on. Oak refuses
+/// because it can't resolve the assignment operator.
 ///
-/// A duplicate in the written call need not survive an assignment. In
-/// `relay(x = z, x = 1, w = 10, ...)[1] <- 1`, R calls `relay()` and drops
-/// the first argument's name. If `...` supplies `widths` by its full name,
-/// `relay()` forwards `w` to `h()`.
+/// The refusal of the second row avoids relying on a rejection that may not
+/// hold. R's assignment operator calls only `relay<-()` there. But a nested
+/// target such as `relay(x = z, x = 1, w = 10, ...)[1] <- 1` also calls
+/// `relay()` and drops the name of `x = z`. With only one argument named `x`,
+/// `relay()` can forward `w` to `h()` if `...` supplies `widths` by its full
+/// name.
 #[test]
 fn test_rename_refuses_a_rejected_call_that_an_assignment_may_modify() {
     let user = |call: &str| {

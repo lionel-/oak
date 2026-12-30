@@ -12,6 +12,7 @@ use oak_index::signature::ArgumentMatch;
 use oak_index::signature::ArgumentSource;
 use oak_index::signature::MatchKind;
 use oak_index::signature::Signature;
+use oak_index::signature::SuppliedArgument;
 use oak_semantic::CallLookup;
 use oak_semantic::CallMatches;
 use oak_semantic::CalleeMatch;
@@ -1318,6 +1319,76 @@ relay(w = 1) <- 2"
     assert_eq!(first("relay(w = 1, 1"), changed);
     // Only `relay<-` runs.
     assert_eq!(first("relay(w = 1)"), None);
+}
+
+/// With `Unresolved::PossibleReplacement`, `possible_match()` can return
+/// one entry per argument in `possible_arguments()`, including `...`.
+/// `matches()` returns no matches and `match_with_empty_dots()` returns
+/// `None`.
+#[test]
+fn test_possible_match_of_an_assignment_target() {
+    let source = format!(
+        "{H}relay <- function(x, widths = 0, ...) h(...)
+unreadable <- function(`\\x77idth` = 1, ...) h(...)
+other <- function(x, widths = 0, ...) h(...)
+other(1)
+user <- function(...) {{
+  `<-`(relay(z, w = 1, size = 2, x = 3, ...), 1)
+  `<-`(unreadable(w = 1), 1)
+  `<-`(relay(`\\x77` = 1), 1)
+  relay(w = 1)
+  relay(w = 2) <- 1
+  relay(w = 3)[1] <- 1
+}}"
+    );
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "test.R", &source);
+    let resolve = |text: &str| {
+        let (scope, call) = call_at(&db, file, text);
+        CallLookup::new(&db).resolve(scope, &call)
+    };
+    let function = |text: &str| match resolve(text).head() {
+        Type::Function(function) => function,
+        _ => panic!("no function"),
+    };
+    // Look up the function separately so we can try one the call can't run.
+    let possible = |text: &str, callee: &str| {
+        let answer = resolve(text);
+        let function = function(callee);
+        let sources = answer.possible_arguments().map(|arguments| {
+            assert!(answer.arguments().is_none());
+            assert!(answer.matches().is_empty());
+            assert!(answer.match_with_empty_dots(function).is_none());
+            let source = |argument: &SuppliedArgument| match argument {
+                SuppliedArgument::Named { name, .. } => format!("{name}:"),
+                SuppliedArgument::Positional => "_:".to_string(),
+                SuppliedArgument::ForwardedDots => "...:".to_string(),
+                _ => panic!("unexpected argument"),
+            };
+            arguments.supplied().iter().map(source).collect::<Vec<_>>()
+        });
+        let shown = answer.possible_match(function).map(|matched| {
+            let sources = sources.as_ref().unwrap();
+            shown_map("", function.signature(&db), &matched, sources)
+        });
+        (sources.is_some(), shown)
+    };
+
+    let matched = "(_: unknown, w: unknown, size: dots, x: x=, ...: dots)";
+    assert_eq!(
+        possible("relay(z,", "relay("),
+        (true, Some(matched.to_string()))
+    );
+    // This call doesn't run `other()`.
+    assert_eq!(possible("relay(z,", "other("), (true, None));
+    // Oak can't read the parameters of `unreadable()`.
+    assert_eq!(possible("unreadable(", "unreadable("), (true, None));
+    // Oak can't read the name of the argument.
+    assert_eq!(possible("relay(`", "relay("), (false, None));
+    // An ordinary call, a setter alone, and a getter followed by a setter.
+    assert_eq!(possible("relay(w = 1", "relay("), (false, None));
+    assert_eq!(possible("relay(w = 2", "relay("), (false, None));
+    assert_eq!(possible("relay(w = 3", "relay("), (false, None));
 }
 
 /// A backslash in a substituted name is a character of the name, so its function

@@ -428,7 +428,8 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
             .unresolved()
             .contains(&Unresolved::PossibleReplacement)
         {
-            let supplied = written.supplied();
+            let arguments = answer.possible_arguments().unwrap_or(&written);
+            let supplied = arguments.supplied();
             let mut wrappers: Vec<_> = sites.iter().map(|site| site.wrapper()).collect();
             wrappers.dedup();
             let relevant = wrappers
@@ -437,7 +438,7 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
                     let matched = answer.possible_match(*wrapper);
                     self.possibly_forwarded(matched.as_ref(), &supplied)
                 })
-                .and_then(|index| self.describe_name(file, &written, &supplied, index));
+                .and_then(|index| self.describe_name(file, arguments, &supplied, index));
             return match relevant {
                 Some(argument) => Err(possible_replacement(&argument)),
                 None => Ok(None),

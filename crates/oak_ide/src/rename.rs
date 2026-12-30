@@ -117,11 +117,14 @@ pub fn prepare_rename(
 /// `relay<-` that `relay(x, width = 10) <- v` calls. It can miss a change in
 /// how those arguments match.
 ///
-/// In `relay(w = 10, ...)`, Oak relies only on matches that hold for every
-/// expansion of `...`. If `h()` has parameters `width` and `...`, a forwarded
-/// `width = 5` already sends `w` to `...`. Renaming `width` to `size` need not
-/// change that match, so Oak stays silent. Without `...` in `h()`, R rejects
-/// `w` after the rename, so Oak refuses.
+/// Oak refuses a rename if it could change how a name written alongside
+/// `...` matches. It never edits that name.
+///
+/// For example, suppose `h()` has parameters `width` and `...`. In
+/// `relay(w = 10, ...)`, `w` abbreviates `width` if `...` is empty. If
+/// `...` supplies `width = 5`, `w` goes to the `...` of `h()` instead.
+/// Oak refuses to rename `width` to `size` because the match changes
+/// when `...` is empty.
 ///
 /// Oak searches only workspace files for calls. If an installed wrapper calls
 /// `h(w = 3, ...)`, Oak can miss a change in what `w` matches. For example, it
