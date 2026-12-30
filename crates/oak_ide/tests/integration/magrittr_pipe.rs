@@ -1,6 +1,7 @@
 //! IDE answers in `x %>% f()`, which magrittr runs as `f(.)` once a lookup
 //! shows that `%>%` is its operator.
 
+use aether_path::FilePath;
 use aether_syntax::RBinaryExpression;
 use biome_rowan::AstNode;
 use biome_rowan::TextRange;
@@ -511,6 +512,16 @@ fn test_which_operators_supply_a_dot() {
             &["? Possible, magrittr EndsPath", "uncertain attach"],
             false,
         ),
+        // The lookup treats `library(magrittr)` as uncertain too, although it
+        // always runs.
+        (
+            "if (flag) library(other)\nlibrary(magrittr)\n10 %>% h(<|>3)",
+            &[
+                "magrittr Possible, ? Possible, ? Possible, ? NonBinding",
+                "uncertain attach",
+            ],
+            false,
+        ),
         // Another package's operator, or one that Oak can't identify.
         ("library(unknown)\n10 %>% h(<|>3)", &["? EndsPath"], false),
         ("library(own)\n10 %>% h(<|>3)", &["? EndsPath"], false),
@@ -727,6 +738,122 @@ fn test_unreadable_exports_rule_the_operator_out() {
             (attach, formal_in(&mut db, &code).as_deref()),
             (attach, Some("height"))
         );
+    }
+}
+
+/// The formal highlighted in `10 %>% h(3)` after attaching magrittr and then
+/// `own`, which defines `%>%`. `exports` lists the names that R reports for
+/// `own`, if known.
+fn formal_below_own(namespace: &str, exports: Option<&[&str]>) -> Option<String> {
+    let mut db = library();
+    let own = package(&db, "own");
+    let parsed = Namespace::parse(namespace).unwrap();
+    own.set_namespace_override(&mut db).to(Some(parsed));
+    let exports = exports.map(|names| names.iter().map(|name| name.to_string()).collect());
+    own.set_export_names(&mut db, exports);
+    let code = format!("library(magrittr)\nlibrary(own)\n{FUNCTIONS}10 %>% h(<|>3)");
+    formal_in(&mut db, &code)
+}
+
+const CONDITIONAL_PATTERN: &str = "if (TRUE) exportPattern(\"^%\")\n";
+
+/// Oak can't tell whether `own` exports `%>%` through a conditional
+/// `exportPattern()`. Lookup skips `own` and finds magrittr's operator.
+#[test]
+#[ignore = "known gap: lookup skips a possible export from a conditional `exportPattern()`"]
+fn test_an_undecoded_export_pattern_rules_the_operator_out() {
+    assert_eq!(
+        formal_below_own(CONDITIONAL_PATTERN, None).as_deref(),
+        Some("width")
+    );
+}
+
+#[test]
+fn test_export_names_and_readable_patterns_settle_the_operator() {
+    let rows: [(&str, Option<&[&str]>, &str); 4] = [
+        (CONDITIONAL_PATTERN, Some(&["%>%"]), "width"),
+        (CONDITIONAL_PATTERN, Some(&["other"]), "height"),
+        ("exportPattern(\"^%\")\n", None, "width"),
+        ("exportPattern(\"^[a-z]\")\n", None, "height"),
+    ];
+    for (namespace, exports, expected) in rows {
+        assert_eq!(
+            (
+                namespace,
+                exports,
+                formal_below_own(namespace, exports).as_deref()
+            ),
+            (namespace, exports, Some(expected))
+        );
+    }
+}
+
+/// The workspace package `mine` defines `%>%` and attaches after magrittr.
+/// For each version of its `NAMESPACE`, return whether Oak can read it,
+/// the formal highlighted in `10 %>% h(3)`, and the installed packages
+/// that the operator lookup consults.
+fn edited_workspace_namespace(versions: &[&str]) -> Vec<(bool, Option<String>, Vec<String>)> {
+    let mut db = library();
+    let own = "`%>%` <- function(lhs, rhs) lhs\n";
+    let file = add_workspace_package(&mut db, "mine", "", &[("mine.R", own)])[0];
+    let mine = file.package(&db).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let description = FilePath::from_path_buf(dir.path().join("DESCRIPTION")).unwrap();
+    mine.set_description_path(&mut db).to(description);
+    mine.set_namespace_override(&mut db).to(None);
+
+    let code = format!("library(magrittr)\nlibrary(mine)\n{FUNCTIONS}10 %>% h(<|>3)");
+    let mut answers = Vec::new();
+    for (index, namespace) in versions.iter().enumerate() {
+        std::fs::write(dir.path().join("NAMESPACE"), namespace).unwrap();
+        let revision = FileRevision::from(index as u128 + 1);
+        mine.set_namespace_revision(&mut db).to(revision);
+        answers.push((
+            mine.read_namespace(&db).is_ok(),
+            formal_in(&mut db, &code),
+            consulted(&mut db, &code),
+        ));
+    }
+    answers
+}
+
+const EXPORT_PIPE: &str = "export(\"%>%\")\n";
+const MALFORMED_EXPORT: &str = "export(\"%>%\"\n";
+
+/// While the `NAMESPACE` doesn't parse, lookup ignores `mine` and finds
+/// magrittr's `%>%`.
+#[test]
+#[ignore = "known gap: an unreadable workspace `NAMESPACE` doesn't rule out magrittr's pipe"]
+fn test_a_malformed_workspace_namespace_rules_the_operator_out() {
+    let answers = edited_workspace_namespace(&[EXPORT_PIPE, MALFORMED_EXPORT, EXPORT_PIPE]);
+    let formals: Vec<_> = answers
+        .iter()
+        .map(|(is_readable, formal, _)| (*is_readable, formal.as_deref()))
+        .collect();
+    assert_eq!(formals, [
+        (true, Some("width")),
+        (false, Some("width")),
+        (true, Some("width"))
+    ]);
+}
+
+/// Restoring the export masks magrittr's `%>%` again. As a workspace
+/// package, `mine` never appears among the installed packages to wait for.
+#[test]
+fn test_a_restored_workspace_namespace_masks_the_operator() {
+    let answers = edited_workspace_namespace(&[
+        EXPORT_PIPE,
+        MALFORMED_EXPORT,
+        EXPORT_PIPE,
+        "export(other)\n",
+    ]);
+    let formal = |index: usize| (answers[index].0, answers[index].1.as_deref());
+    assert_eq!(formal(0), (true, Some("width")));
+    assert!(!answers[1].0);
+    assert_eq!(formal(2), (true, Some("width")));
+    assert_eq!(formal(3), (true, Some("height")));
+    for (_, _, packages) in &answers {
+        assert!(!packages.contains(&String::from("mine")));
     }
 }
 
@@ -1035,6 +1162,134 @@ fn test_no_adjustment_when_the_input_attaches_a_package() {
     for code in [INPUT_ATTACHES_MAGRITTR, INPUT_ATTACHES_MINE] {
         let (_, _, placement) = workspace_operator(code);
         assert_eq!((code, placement), (code, PipePlacement::None));
+    }
+}
+
+/// On the second iteration, R finds `%>%` in `own`. Oak misses the attach
+/// from the first iteration because it follows the operator in source order.
+#[test]
+#[ignore = "known gap: the lookup of `%>%` misses an attach later in a loop body"]
+fn test_an_attach_later_in_a_loop_masks_the_operator() {
+    assert_eq!(
+        placement("for (i in 1:2) { 10 %>% h(<|>3); library(own) }"),
+        Some(PipePlacement::None)
+    );
+}
+
+#[test]
+fn test_loops_that_settle_the_operator() {
+    for (code, expected) in [
+        (
+            "for (i in 1:2) { 10 %>% h(<|>3) }",
+            PipePlacement::PrependedDot,
+        ),
+        (
+            "for (i in 1:2) { library(own); 10 %>% h(<|>3) }",
+            PipePlacement::None,
+        ),
+        (
+            "for (i in 1:2) { 10 %>% h(<|>3); `%>%` <- function(l, r) l }",
+            PipePlacement::None,
+        ),
+    ] {
+        assert_eq!((code, placement(code)), (code, Some(expected)));
+    }
+}
+
+/// Rename `%>%` to `%p%` in the workspace package `mine`. The script
+/// attaches `mine` and then magrittr, whose `NAMESPACE` and known exports
+/// determine whether it masks `mine`'s operator. On success, return the
+/// edited package file and script.
+fn renamed_below_magrittr(
+    namespace: &str,
+    exports: Option<&[&str]>,
+) -> Result<(String, String), String> {
+    let mut db = library();
+    let magrittr = package(&db, "magrittr");
+    let parsed = Namespace::parse(namespace).unwrap();
+    magrittr.set_namespace_override(&mut db).to(Some(parsed));
+    let exports = exports.map(|names| names.iter().map(|name| name.to_string()).collect());
+    magrittr.set_export_names(&mut db, exports);
+
+    let script = upsert(&mut db, "test.R", BELOW_MAGRITTR);
+    place_in_workspace_scripts(&mut db, vec![script]);
+    let mine = add_workspace_package(&mut db, "mine", "exportPattern(\"^%\")\n", &[(
+        "mine.R",
+        "`%>%` <- function(l, r) r\n",
+    )])[0];
+    let edits = rename(&db, mine, offset(1), "%p%").map_err(|error| error.to_string())?;
+    Ok((
+        edited_text(&db, mine, &edits),
+        edited_text(&db, script, &edits),
+    ))
+}
+
+const BELOW_MAGRITTR: &str = "library(mine)\nlibrary(magrittr)\n`%>%`(1, 2)\n";
+const CONDITIONAL_EXPORT: &str = "if (FALSE) export(\"%>%\")\n";
+const OTHER_PATTERN: &str = "exportPattern(\"^[a-z]\")\n";
+
+/// The expected result of a successful rename. The definition always
+/// changes, but the script's call changes only if it resolves to `mine`.
+fn edit_below_magrittr(script: &str) -> Result<(String, String), String> {
+    Ok((
+        String::from("`%p%` <- function(l, r) r\n"),
+        script.to_string(),
+    ))
+}
+
+/// Oak can't tell whether magrittr exports `%>%`, so Rename should refuse
+/// rather than risk leaving a call to `mine`'s operator unchanged.
+#[test]
+#[ignore = "known bug: Oak treats magrittr's shipped declaration as proof of a conditional export"]
+fn test_rename_refuses_below_a_conditional_export() {
+    assert_eq!(
+        renamed_below_magrittr(CONDITIONAL_EXPORT, None),
+        Err(String::from(
+            "Can't rename: symbol is defined in an installed package."
+        ))
+    );
+}
+
+/// Magrittr's export pattern doesn't match `%>%`, so the script calls
+/// `mine`'s operator. Rename should edit both the definition and the call.
+#[test]
+#[ignore = "known bug: magrittr's shipped declaration masks `mine` despite the nonmatching export pattern"]
+fn test_rename_edits_a_call_below_an_unrelated_export_pattern() {
+    assert_eq!(
+        renamed_below_magrittr(OTHER_PATTERN, None),
+        edit_below_magrittr(&BELOW_MAGRITTR.replace("%>%", "%p%"))
+    );
+}
+
+#[test]
+fn test_rename_when_the_exports_of_magrittr_are_settled() {
+    // From the `NAMESPACE` of magrittr 2.0.5.
+    let released = "export(\"%$%\")\nexport(\"%<>%\")\nexport(\"%>%\")\nexport(add)\n\
+        useDynLib(magrittr, .registration = TRUE)\n";
+    let left_as_written = BELOW_MAGRITTR.to_string();
+    let edited = BELOW_MAGRITTR.replace("%>%", "%p%");
+    let rows: [(&str, Option<&[&str]>, &String); 7] = [
+        ("export(\"%>%\")\n", None, &left_as_written),
+        (released, None, &left_as_written),
+        (
+            released,
+            Some(&["%$%", "%<>%", "%>%", "add"]),
+            &left_as_written,
+        ),
+        (CONDITIONAL_EXPORT, Some(&["%>%"]), &left_as_written),
+        (CONDITIONAL_EXPORT, Some(&["add"]), &edited),
+        (OTHER_PATTERN, Some(&["add"]), &edited),
+        ("export(add)\n", None, &edited),
+    ];
+    for (namespace, exports, script) in rows {
+        assert_eq!(
+            (
+                namespace,
+                exports,
+                renamed_below_magrittr(namespace, exports)
+            ),
+            (namespace, exports, edit_below_magrittr(script))
+        );
     }
 }
 
