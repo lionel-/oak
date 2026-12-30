@@ -31,8 +31,8 @@ use oak_semantic::CallLookup;
 use oak_semantic::CallMatches;
 use oak_semantic::CalleeMatch;
 use oak_semantic::ComparedArgument;
+use oak_semantic::DirectMatch;
 use oak_semantic::ForwardingSite;
-use oak_semantic::MatchComparison;
 use oak_semantic::ReceiverComparison;
 use oak_semantic::ReceiverMatch;
 use oak_semantic::SemanticModel;
@@ -302,31 +302,30 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
             true => "could",
             false => "would",
         };
-        let edited = self.argument_to_edit(answer, &supplied);
-        let names = edited.map(|index| (index, self.new));
-        let comparison = answer.compare(self.change(names.as_slice()));
-        let Some(matches) = comparison.with_empty_dots(self.owner) else {
-            return Err(format!("Oak can't check {argument}."));
+        let Some(direct) = answer.match_with_empty_dots(self.owner) else {
+            return Err(format!(
+                "Oak can't tell which parameter {argument} matches."
+            ));
         };
+        let edited = self.argument_to_edit(answer, &direct, &supplied);
+        let names = edited.map(|index| (index, self.new));
+        let after = direct.after(self.change(names.as_slice()));
         // `ArgumentMap` counts the formals an ambiguous name could match.
         // Without an edit, only the renamed formal can enter or leave that
         // set, so the count suffices. We never edit an ambiguous call.
-        let is_rejected = matches.before.is_rejected();
+        let is_rejected = direct.arguments.is_rejected();
         let expected = match edited {
-            Some(index) => matches.before.with_exact_match(index),
-            None => matches.before.clone(),
+            Some(index) => direct.arguments.with_exact_match(index),
+            None => direct.arguments,
         };
-        let matches = MatchComparison {
-            before: expected,
-            ..matches
-        };
-        if matches.before != matches.after {
-            let changed =
-                self.changed_name(matches.arguments(), &supplied)
-                    .and_then(|(index, change)| {
-                        let argument = self.describe_name(file, &arguments, &supplied, index)?;
-                        Some(format!("{argument} {modal} {change}."))
-                    });
+        if expected != after {
+            let compared = ComparedArgument::in_outer_call(&expected, &after);
+            let changed = self
+                .changed_name(compared, &supplied)
+                .and_then(|(index, change)| {
+                    let argument = self.describe_name(file, &arguments, &supplied, index)?;
+                    Some(format!("{argument} {modal} {change}."))
+                });
             return Err(changed.unwrap_or_else(|| {
                 format!(
                     "the call at {} {modal} match its arguments differently.",
@@ -514,7 +513,7 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
                 return Err(reason);
             }
         }
-        match self.possible_change(file, answer, &comparison, arguments, &supplied) {
+        match self.possible_change(file, &comparison, arguments, &supplied) {
             Some(reason) => Err(reason),
             None => Ok(None),
         }
@@ -532,25 +531,11 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
     fn possible_change(
         &self,
         file: File,
-        answer: &CallMatches<'db>,
         comparison: &CallComparison<'_, 'db>,
         arguments: &CallArguments,
         supplied: &[SuppliedArgument],
     ) -> Option<String> {
         if !supplied.contains(&SuppliedArgument::ForwardedDots) {
-            return None;
-        }
-        // Skip the open comparison unless a wrapper might pass a relevant
-        // name to the owner.
-        let may_reach_owner = answer.matches().iter().any(|callee| {
-            let calls_owner = |matched: &ReceiverMatch| matched.receiver == self.owner;
-            callee.receivers.iter().any(calls_owner) &&
-                supplied.iter().enumerate().any(|(index, argument)| {
-                    self.may_name_parameter(argument) &&
-                        callee.arguments.arguments()[index].may_be_dots()
-                })
-        });
-        if !may_reach_owner {
             return None;
         }
         comparison.with_open_dots().iter().find_map(|callee| {
@@ -809,6 +794,7 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
     fn argument_to_edit(
         &self,
         answer: &CallMatches<'db>,
+        direct: &DirectMatch<'_, 'db>,
         supplied: &[SuppliedArgument],
     ) -> Option<usize> {
         if answer.head() != Type::Function(self.owner) ||
@@ -816,11 +802,10 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
         {
             return None;
         }
-        let matched = answer.match_with_empty_dots(self.owner)?;
-        if matched.is_rejected() {
+        if direct.arguments.is_rejected() {
             return None;
         }
-        let index = self.renamed_argument(&matched)?;
+        let index = self.renamed_argument(&direct.arguments)?;
         (!self.forwards_caller_arguments()).then_some(index)
     }
 
@@ -845,7 +830,12 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
     }
 
     /// The index and description of the first changed match for a relevant
-    /// name in the outer call. Use complete matches or the open view.
+    /// name in the outer call.
+    ///
+    /// Compare direct matches with an empty outer `...`, or receiver matches
+    /// in the open view. For matches that hold for every expansion, use
+    /// [`has_changed()`] instead. For example, a change from `Unknown` to
+    /// `Dots` doesn't establish that the argument went somewhere else.
     ///
     /// A positional argument can move because a name written inside the
     /// wrapper changes its match. That name belongs to the wrapper's call.
@@ -865,7 +855,11 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
                 }
                 let change = match (argument.before, argument.after) {
                     (Some(before), Some(after)) => self.describe_change(before, after),
-                    _ => "go to a different function".to_string(),
+                    // With an outer `...`, Oak edits no argument names.
+                    // Only a wrapper that owns the renamed parameter could
+                    // start or stop forwarding this argument. `check_call()`
+                    // refuses a change to that wrapper's match first.
+                    _ => "match differently".to_string(),
                 };
                 Some((index, change))
             })

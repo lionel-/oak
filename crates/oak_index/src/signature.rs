@@ -376,12 +376,13 @@ pub enum ArgumentMatch {
 }
 
 impl ArgumentMatch {
-    /// Whether [`match_every_expansion()`] gives the argument a `Dots` or
-    /// `Unknown` match. Treat both as candidates for forwarding.
+    /// Whether to consider the argument for forwarding. This includes every
+    /// `Unknown` match, even when the signature is incomplete.
     ///
     /// With parameters `width` and `...`, the `w` in `f(w = 1, ...)`
     /// matches `width` when `...` is empty. If `...` supplies `width = 2`,
-    /// `w` goes to the function's `...` instead.
+    /// `w` goes to the function's `...` instead, so
+    /// [`match_every_expansion()`] gives `Unknown`.
     pub fn may_be_dots(self) -> bool {
         matches!(self, Self::Dots | Self::Unknown)
     }
@@ -648,10 +649,10 @@ pub fn match_every_expansion(
     map
 }
 
-/// Where an argument from [`expand_dots()`] comes from. Both indices count a
-/// pipe input that Oak can place. [`CallArguments::syntax()`] returns `None`
-/// for a prepended input and the argument containing `_` for a substituted
-/// input.
+/// Where an argument from [`expand_dots_where()`] comes from. Both indices
+/// count a pipe input that Oak can place. [`CallArguments::syntax()`] returns
+/// `None` for a prepended input and the argument containing `_` for a
+/// substituted input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArgumentSource {
     /// At this index in the arguments that R supplies to the function that has
@@ -668,23 +669,13 @@ pub enum ArgumentSource {
 /// holds `3, ...`, `outer` holds `width = 10`, and `outer_map` is the match of
 /// `outer` to the parameters of `relay()`.
 ///
-/// Every splice in `receiver` expands to the arguments that matched `...`, so
-/// `h(..., ...)` supplies each of them twice. An outer argument that is a
-/// `...` itself stays a [`SuppliedArgument::ForwardedDots`]. An outer argument
-/// whose match is [`ArgumentMatch::Unknown`] is left out, even though R may
-/// forward it.
-pub fn expand_dots<'a>(
-    outer: &[SuppliedArgument<'a>],
-    outer_map: &ArgumentMap,
-    receiver: &[SuppliedArgument<'a>],
-) -> Vec<(ArgumentSource, SuppliedArgument<'a>)> {
-    expand_dots_where(outer, outer_map, receiver, |matched| {
-        matched == ArgumentMatch::Dots
-    })
-}
-
-/// Like [`expand_dots()`], but each splice includes the outer arguments
-/// whose match in `outer_map` satisfies `passes`.
+/// Each `...` in `receiver` expands to the outer arguments whose matches
+/// in `outer_map` satisfy `passes`. In `h(..., ...)`, each selected argument
+/// appears twice. An outer `...` stays a [`SuppliedArgument::ForwardedDots`].
+///
+/// Accept only [`ArgumentMatch::Dots`] to exclude uncertain matches. Use
+/// [`ArgumentMatch::may_be_dots()`] to include [`ArgumentMatch::Unknown`]
+/// too, because R may forward those arguments.
 pub fn expand_dots_where<'a>(
     outer: &[SuppliedArgument<'a>],
     outer_map: &ArgumentMap,
@@ -1233,7 +1224,7 @@ mod tests {
     use aether_syntax::RSyntaxNode;
     use biome_rowan::AstNode;
 
-    use super::expand_dots;
+    use super::expand_dots_where;
     use super::match_arguments;
     use super::match_every_expansion;
     use super::match_supplied;
@@ -1662,6 +1653,10 @@ mod tests {
         }
     }
 
+    fn is_dots(matched: ArgumentMatch) -> bool {
+        matched == Dots
+    }
+
     /// The matches of the call `outer` at `wrapper`, then the source and match
     /// of each argument that the call in `wrapper` supplies to `receiver`.
     fn forwarded(
@@ -1675,7 +1670,7 @@ mod tests {
         let outer = outer.supplied();
         let outer_map = match_supplied(&Signature::from_function(&wrapper_function), &outer);
         let (sources, supplied): (Vec<_>, Vec<_>) =
-            expand_dots(&outer, &outer_map, &inner.supplied())
+            expand_dots_where(&outer, &outer_map, &inner.supplied(), is_dots)
                 .into_iter()
                 .unzip();
         let map = match_supplied(&Signature::from_function(&function(receiver)), &supplied);
@@ -1687,7 +1682,7 @@ mod tests {
     }
 
     #[test]
-    fn test_expand_dots() {
+    fn test_expand_dots_where() {
         use ArgumentSource::Outer;
         use ArgumentSource::Receiver;
 
@@ -1791,15 +1786,19 @@ mod tests {
     /// The value of `width` in `relay(w = , 42)` comes from the second
     /// argument, though the first one names it.
     #[test]
-    fn test_expand_dots_supplier() {
+    fn test_expand_dots_where_supplier() {
         let arguments = CallArguments::new(&call("relay(w = , 42)")).unwrap();
         let outer = arguments.supplied();
         let wrapper = Signature::from_names(["..."]);
         let outer_map = match_supplied(&wrapper, &outer);
-        let (sources, supplied): (Vec<_>, Vec<_>) =
-            expand_dots(&outer, &outer_map, &[SuppliedArgument::ForwardedDots])
-                .into_iter()
-                .unzip();
+        let (sources, supplied): (Vec<_>, Vec<_>) = expand_dots_where(
+            &outer,
+            &outer_map,
+            &[SuppliedArgument::ForwardedDots],
+            is_dots,
+        )
+        .into_iter()
+        .unzip();
         let map = match_supplied(&Signature::from_names(["width", "height"]), &supplied);
         assert_eq!(
             map.formal_argument(0).map(|index| sources[index]),
@@ -1810,7 +1809,7 @@ mod tests {
 
     /// An outer `...` keeps its place and stays unresolved.
     #[test]
-    fn test_expand_dots_keeps_an_outer_splice() {
+    fn test_expand_dots_where_keeps_an_outer_splice() {
         let arguments = CallArguments::new(&call("relay(1, ...)")).unwrap();
         let outer = arguments.supplied();
         let outer_map = match_supplied(&Signature::from_names(["..."]), &outer);
@@ -1818,7 +1817,8 @@ mod tests {
             SuppliedArgument::ForwardedDots,
             SuppliedArgument::Positional,
         ];
-        assert_eq!(expand_dots(&outer, &outer_map, &receiver), vec![
+        let expanded = expand_dots_where(&outer, &outer_map, &receiver, is_dots);
+        assert_eq!(expanded, vec![
             (ArgumentSource::Outer(0), SuppliedArgument::Positional),
             (ArgumentSource::Outer(1), SuppliedArgument::ForwardedDots),
             (ArgumentSource::Receiver(1), SuppliedArgument::Positional),

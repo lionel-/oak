@@ -2977,6 +2977,38 @@ fn test_rename_edits_callers_of_a_wrapper_in_another_file() {
     );
 }
 
+/// Known gap. Oak should refuse the first two renames. With no arguments
+/// in `user()`'s `...`, both `user()` and `relay(width = 10)` return
+/// `1` instead of `10` after the rename.
+///
+/// In R, a default can read a later parameter. The index walks the default
+/// of `x` before it records the `...` parameter, so Oak misses the arguments
+/// forwarded to `h()`. With `...` before `x`, Oak refuses both renames.
+#[test]
+fn test_rename_ignores_dots_in_an_earlier_default_is_a_known_gap() {
+    let earlier = "relay <- function(x = h(...), ...) x";
+    let later = "relay <- function(..., x = h(...)) x";
+    let dots = "user <- function(...) relay(w = 10, ...)";
+    let plain = "relay(width = 10)";
+    let calls = |relay: &str, call: &str| format!("{relay}\n{call}");
+    check_beside_dots(&[
+        ("width = 1, ...", &calls(earlier, dots), "size", None),
+        ("width = 1, ...", &calls(earlier, plain), "size", None),
+        (
+            "width = 1, ...",
+            &calls(later, dots),
+            "size",
+            Some("`w =` at test.R:3:29 could supply `...` instead of the renamed parameter when the call at test.R:2:28 passes it on."),
+        ),
+        (
+            "width = 1, ...",
+            &calls(later, plain),
+            "size",
+            Some("`width =` at test.R:3:7 would supply `...` instead of the renamed parameter when the call at test.R:2:28 passes it on."),
+        ),
+    ]);
+}
+
 /// Known gap. Oak should refuse these renames. It doesn't follow the arguments
 /// when the call to `relay()` or the call to `h()` takes an input from
 /// magrittr's `%>%`. In the first two rows, R gives `width` the value 10 and
@@ -4207,6 +4239,45 @@ fn test_rename_checks_a_wrapper_that_an_assignment_may_call() {
             &inner("x, ...", "`<-`(0 |> h(...), 1)", "relay(2, width = 10)"),
             "size",
             Calls::Refused(&reason("10", "37")),
+        ),
+    ]);
+}
+
+/// With R's assignment operator, the first two rows call only `relay<-()`.
+/// Oak treats the operator as unresolved and refuses both renames because
+/// `relay()` might forward `w` to `h()`. In the ordinary call in the last
+/// row, the duplicate `x` prevents `relay()` from running.
+///
+/// A duplicate in the written call need not survive an assignment. In
+/// `relay(x = z, x = 1, w = 10, ...)[1] <- 1`, R calls `relay()` and drops
+/// the first argument's name. If `...` supplies `widths` by its full name,
+/// `relay()` forwards `w` to `h()`.
+#[test]
+fn test_rename_refuses_a_rejected_call_that_an_assignment_may_modify() {
+    let user = |call: &str| {
+        format!("relay <- function(x, widths = 0, ...) h(...)\n`relay<-` <- function(obj, ..., value) value\nuser <- function(...) {{ z <- 9; {call} }}")
+    };
+    let reason = |column: usize| {
+        format!("`w =` at test.R:4:{column} may be in the target of an assignment, which Oak doesn't check.")
+    };
+    check_beside_dots(&[
+        (
+            "width = 1, ...",
+            &user("`<-`(relay(z, x = 1, x = 2, w = 10, ...), 1)"),
+            "size",
+            Some(&reason(61)),
+        ),
+        (
+            "width = 1, ...",
+            &user("`<-`(relay(x = z, x = 1, w = 10, ...), 1)"),
+            "size",
+            Some(&reason(58)),
+        ),
+        (
+            "width = 1, ...",
+            &user("relay(z, x = 1, x = 2, w = 10, ...)"),
+            "size",
+            None,
         ),
     ]);
 }

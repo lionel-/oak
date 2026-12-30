@@ -15,6 +15,7 @@ use oak_index::signature::Signature;
 use oak_semantic::CallLookup;
 use oak_semantic::CallMatches;
 use oak_semantic::CalleeMatch;
+use oak_semantic::ComparedArgument;
 use oak_semantic::Substitution;
 use oak_semantic::Type;
 use oak_semantic::Unresolved;
@@ -1056,6 +1057,57 @@ fn test_comparison_pairs_the_arguments_by_source() {
     );
 }
 
+/// If `relay()` rejects the call on one side, its receivers still appear in
+/// source order, without a match on that side. `g()` has an unreadable
+/// parameter, so it never appears.
+#[test]
+fn test_comparison_lists_the_receivers_of_a_rejected_call() {
+    let compared = |formals: &str, outer: &str| {
+        let source = format!(
+            "{H}other <- function(...) 1
+g <- function(`\\x77idth` = 1, ...) 1
+r <- if (k) other else h
+relay <- function({formals}) {{ h(...); g(...); r(3, ...); h(...) }}
+{outer}"
+        );
+        compared(&source, "relay(", &[1])
+    };
+    // Renaming `width` to `size` gives `relay()` two arguments named `size`.
+    assert_eq!(
+        compared("size, ...", "relay(size = 1, width = 10)"),
+        lines(&[
+            "relay: rejected [false, true]",
+            "  h",
+            "    o1 #0 -> absent",
+            "  other",
+            "    r0 Dots -> absent",
+            "    o1 Dots -> absent",
+            "  h",
+            "    r0 #1 -> absent",
+            "    o1 #0 -> absent",
+            "  h",
+            "    o1 #0 -> absent",
+        ])
+    );
+    // Renaming the second `x` to `size` removes the duplicate.
+    assert_eq!(
+        compared("x, ...", "relay(x = 1, x = 10)"),
+        lines(&[
+            "relay: rejected [true, false]",
+            "  h",
+            "    o1 absent -> #0",
+            "  other",
+            "    r0 absent -> Dots",
+            "    o1 absent -> Dots",
+            "  h",
+            "    r0 absent -> #1",
+            "    o1 absent -> #0",
+            "  h",
+            "    o1 absent -> #0",
+        ])
+    );
+}
+
 /// Each row gives the wrapper's parameters and body, the outer call's
 /// arguments and the expected open comparison when `h()` renames `width`
 /// to `size`.
@@ -1221,7 +1273,7 @@ user <- function(...) relay({arguments}, ...)"
 
 /// The limit on expansions doesn't apply to the match of the written call.
 #[test]
-fn test_comparison_with_empty_dots() {
+fn test_direct_match_after_a_change() {
     let splices = vec!["..."; 2000].join(", ");
     let arguments = vec!["1"; 1000].join(", ");
     let source = format!(
@@ -1245,16 +1297,23 @@ relay(w = 1) <- 2"
             names: &[],
             signature: Some((relay, &signature)),
         };
-        let compared = answer.compare(change).with_empty_dots(relay)?;
-        let original = answer.match_with_empty_dots(relay);
-        assert_eq!(original.as_ref(), Some(&compared.before));
-        Some([compared.before, compared.after].map(|map| map.arguments()[0]))
+        let direct = answer.match_with_empty_dots(relay)?;
+        let names = &[(0, "size")];
+        let edited = direct.after(Substitution { names, ..change });
+        assert_eq!(edited, direct.arguments.with_exact_match(0));
+        let after = direct.after(change);
+        let compared: Vec<_> = ComparedArgument::in_outer_call(&direct.arguments, &after).collect();
+        assert_eq!(compared.len(), direct.arguments.arguments().len());
+        Some(compared[0])
     };
-    let width = ArgumentMatch::Formal {
-        index: 0,
-        kind: MatchKind::Partial,
-    };
-    let changed = Some([width, ArgumentMatch::Dots]);
+    let changed = Some(ComparedArgument {
+        source: ArgumentSource::Outer(0),
+        before: Some(ArgumentMatch::Formal {
+            index: 0,
+            kind: MatchKind::Partial,
+        }),
+        after: Some(ArgumentMatch::Dots),
+    });
     assert_eq!(first("relay(w = 1, ...)"), changed);
     assert_eq!(first("relay(w = 1, 1"), changed);
     // Only `relay<-` runs.

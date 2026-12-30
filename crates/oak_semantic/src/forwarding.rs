@@ -17,7 +17,8 @@
 //! - Whether the arguments have only one place to go:
 //!   [`CallMatches::complete_route()`].
 //! - What a new parameter or argument name would change:
-//!   [`CallMatches::compare()`].
+//!   [`CallMatches::compare()`] for the callee and its receivers, or
+//!   [`DirectMatch::after()`] for the callee alone.
 //!
 //! Oak matches arguments as a closure does. It skips functions whose
 //! declaration specifies positional matching
@@ -261,8 +262,6 @@ pub struct CalleeMatch<'db> {
     /// call, because no site then runs. A receiver that rejects its arguments
     /// is included.
     pub receivers: Vec<ReceiverMatch<'db>>,
-    /// When the callee accepts the call, `receivers` has the same length and
-    /// order as [`Callee::receivers()`].
     facts: Rc<Callee<'db>>,
 }
 
@@ -278,8 +277,19 @@ pub struct ReceiverMatch<'db> {
     pub sources: Rc<[ArgumentSource]>,
 }
 
+/// How the outer call matches one possible callee if the call's own `...` is
+/// empty. See [`CallMatches::match_with_empty_dots()`].
+pub struct DirectMatch<'a, 'db> {
+    db: &'db dyn Db,
+    callee: FunctionId<'db>,
+    supplied: Vec<SuppliedArgument<'a>>,
+    /// Indexed like [`CalleeMatch::arguments`]. R can reject this match.
+    pub arguments: ArgumentMap,
+}
+
 /// A change to the argument names of the outer call, to one function's
-/// signature, or to both, for [`CallMatches::compare()`].
+/// signature, or to both, for [`CallMatches::compare()`] and
+/// [`DirectMatch::after()`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Substitution<'a, 'db> {
     /// The new names of named arguments, by index in the arguments that R
@@ -303,25 +313,16 @@ pub struct Substitution<'a, 'db> {
 ///
 /// - [`Self::for_every_expansion()`] compares the matches Oak can establish
 ///   for every expansion.
-/// - [`Self::with_empty_dots()`] compares the outer call's matches assuming
-///   its `...` is empty.
 /// - [`Self::with_open_dots()`] compares receiver matches including every
-///   argument the wrapper might pass on, as if `...` added nothing else.
+///   argument the wrapper might pass on, as if `...` added nothing else. It can
+///   show a possible change even when R rejects every expansion.
 ///
-/// The last two methods can show a possible change even when R rejects
-/// every expansion. Without a forwarded `...`, the two views agree.
+/// Without a forwarded `...`, both methods give the same matches if the
+/// wrapper's signature is complete before and after the change.
 #[derive(Clone, Copy)]
 pub struct CallComparison<'a, 'db> {
     call: &'a CallMatches<'db>,
     change: Substitution<'a, 'db>,
-}
-
-/// The outer call's matches with one callee before and after a change,
-/// assuming empty `...` (see [`CallComparison::with_empty_dots()`]).
-/// Both use the indexing of [`CalleeMatch::arguments`]. Either can be rejected.
-pub struct MatchComparison {
-    pub before: ArgumentMap,
-    pub after: ArgumentMap,
 }
 
 /// The matches with one callee and its receivers before and after a change.
@@ -330,7 +331,6 @@ pub struct MatchComparison {
 /// Only the receiver matches depend on the view. [`CalleeMatch::arguments`]
 /// always records what holds for every expansion.
 pub struct CalleeComparison<'a, 'db> {
-    db: &'db dyn Db,
     view: DotsView,
     pub before: &'a CalleeMatch<'db>,
     pub after: CalleeMatch<'db>,
@@ -458,19 +458,6 @@ impl<'db> Callee<'db> {
             .map(|site| Rc::new(ForwardingSite::new(db, function, site)))
             .collect();
         Self { function, sites }
-    }
-
-    /// The receivers Oak can match, in source order of the sites.
-    /// Substitutions preserve this order, so [`CalleeComparison::receivers()`]
-    /// can pair the matches by index.
-    fn receivers<'a>(
-        &'a self,
-        db: &'db dyn Db,
-    ) -> impl Iterator<Item = (&'a Rc<ForwardingSite<'db>>, FunctionId<'db>)> {
-        self.sites.iter().flat_map(move |site| {
-            site.matched_receivers(db)
-                .map(move |receiver| (site, receiver))
-        })
     }
 
     /// An upper bound on the size of all the matches in one [`CalleeMatch`].
@@ -629,10 +616,11 @@ impl<'db> CallMatches<'db> {
             if self.unresolved.contains(&Unresolved::TooManyArguments) {
                 return Vec::new();
             }
-            let change = Substitution::default();
-            let Some(outer) = self.supplied(change) else {
+            let Some(arguments) = &self.arguments else {
                 return Vec::new();
             };
+            let change = Substitution::default();
+            let outer = arguments.supplied();
             self.callees
                 .iter()
                 .filter(|callee| callee.function.signature(self.db).is_readable())
@@ -647,54 +635,41 @@ impl<'db> CallMatches<'db> {
     ///
     /// This match doesn't expand arguments at forwarding sites, so
     /// [`Unresolved::TooManyArguments`] doesn't prevent it.
-    pub fn match_with_empty_dots(&self, function: FunctionId<'db>) -> Option<ArgumentMap> {
-        self.match_after(function, Substitution::default())
+    pub fn match_with_empty_dots(&self, function: FunctionId<'db>) -> Option<DirectMatch<'_, 'db>> {
+        let supplied = self.arguments.as_ref()?.supplied();
+        let arguments = match_supplied(self.readable_signature(function)?, &supplied);
+        Some(DirectMatch {
+            db: self.db,
+            callee: function,
+            supplied,
+            arguments,
+        })
     }
 
-    /// How the call would match `function` if it's an ordinary call despite
-    /// [`Unresolved::PossibleReplacement`]. `None` without that reason, or if
-    /// Oak can't read the signature or tell which arguments are supplied.
+    /// For [`Unresolved::PossibleReplacement`], how the written arguments
+    /// would match `function` in an ordinary call.
+    ///
+    /// Returns `None` for other calls, if `function` isn't a candidate, or
+    /// if Oak can't read the signature or determine the supplied arguments.
     pub fn possible_match(&self, function: FunctionId<'db>) -> Option<ArgumentMap> {
         let supplied = self.possible_arguments.as_ref()?.supplied();
+        let signature = self.readable_signature(function)?;
+        Some(match_every_expansion(signature, &supplied))
+    }
+
+    /// The signature of `function` if the call may run it and Oak can read it.
+    fn readable_signature(&self, function: FunctionId<'db>) -> Option<&'db Signature> {
+        let is_callee = self
+            .callees
+            .iter()
+            .any(|callee| callee.function == function);
         let signature = function.signature(self.db);
-        signature
-            .is_readable()
-            .then(|| match_every_expansion(signature, &supplied))
+        (is_callee && signature.is_readable()).then_some(signature)
     }
 
     /// Compare the matches of this call with those after `change`.
     pub fn compare<'a>(&'a self, change: Substitution<'a, 'db>) -> CallComparison<'a, 'db> {
         CallComparison { call: self, change }
-    }
-
-    fn match_after(
-        &self,
-        function: FunctionId<'db>,
-        change: Substitution<'_, 'db>,
-    ) -> Option<ArgumentMap> {
-        if !self
-            .callees
-            .iter()
-            .any(|callee| callee.function == function) ||
-            !function.signature(self.db).is_readable()
-        {
-            return None;
-        }
-        let supplied = self.supplied(change)?;
-        Some(match_supplied(
-            change.signature_of(self.db, function),
-            &supplied,
-        ))
-    }
-
-    fn supplied<'a>(&'a self, change: Substitution<'a, 'db>) -> Option<Vec<SuppliedArgument<'a>>> {
-        let mut supplied = self.arguments.as_ref()?.supplied();
-        for (index, new_name) in change.names {
-            if let Some(SuppliedArgument::Named { name, .. }) = supplied.get_mut(*index) {
-                *name = new_name;
-            }
-        }
-        Some(supplied)
     }
 
     /// The route of the arguments when Oak can show there is no other one.
@@ -742,6 +717,23 @@ impl<'a, 'db> Substitution<'a, 'db> {
             Some((changed, signature)) if changed == function => signature,
             _ => function.signature(db),
         }
+    }
+
+    fn rename(&self, mut supplied: Vec<SuppliedArgument<'a>>) -> Vec<SuppliedArgument<'a>> {
+        for (index, new_name) in self.names {
+            if let Some(SuppliedArgument::Named { name, .. }) = supplied.get_mut(*index) {
+                *name = new_name;
+            }
+        }
+        supplied
+    }
+}
+
+impl<'db> DirectMatch<'_, 'db> {
+    /// How the same call would match after `change`.
+    pub fn after(&self, change: Substitution<'_, 'db>) -> ArgumentMap {
+        let supplied = change.rename(self.supplied.clone());
+        match_supplied(change.signature_of(self.db, self.callee), &supplied)
     }
 }
 
@@ -797,19 +789,6 @@ impl<'db> ReceiverMatch<'db> {
 }
 
 impl<'a, 'db> CallComparison<'a, 'db> {
-    /// Compare the outer call's matches with `function` assuming its `...`
-    /// is empty. Returns `None` in the same cases as
-    /// [`CallMatches::match_with_empty_dots()`].
-    ///
-    /// Unlike [`Self::with_open_dots()`], this needs no expansion at a
-    /// forwarding site, so [`Unresolved::TooManyArguments`] doesn't prevent it.
-    pub fn with_empty_dots(&self, function: FunctionId<'db>) -> Option<MatchComparison> {
-        Some(MatchComparison {
-            before: self.call.match_with_empty_dots(function)?,
-            after: self.call.match_after(function, self.change)?,
-        })
-    }
-
     /// Compare receiver matches in the open view. Include every argument
     /// the wrapper might pass on ([`ArgumentMatch::may_be_dots()`]), even
     /// when no single expansion would pass them all together.
@@ -831,13 +810,13 @@ impl<'a, 'db> CallComparison<'a, 'db> {
 
     fn callees(&self, view: DotsView) -> Vec<CalleeComparison<'a, 'db>> {
         let before = self.call.matches_in(view);
-        let Some(outer) = self.call.supplied(self.change) else {
+        let Some(arguments) = &self.call.arguments else {
             return Vec::new();
         };
+        let outer = self.change.rename(arguments.supplied());
         before
             .iter()
             .map(|before| CalleeComparison {
-                db: self.call.db,
                 view,
                 before,
                 after: CalleeMatch::new(self.call.db, &before.facts, &outer, self.change, view),
@@ -846,17 +825,19 @@ impl<'a, 'db> CallComparison<'a, 'db> {
     }
 }
 
-impl MatchComparison {
-    /// Each argument of the outer call, in the order R supplies them.
-    pub fn arguments(&self) -> impl Iterator<Item = ComparedArgument> + '_ {
-        let sides = self.before.arguments().iter().zip(self.after.arguments());
-        sides
-            .enumerate()
-            .map(|(index, (before, after))| ComparedArgument {
-                source: ArgumentSource::Outer(index),
-                before: Some(*before),
-                after: Some(*after),
-            })
+impl ComparedArgument {
+    /// Pair two matches of the outer call with one callee, in the order R
+    /// supplies the arguments.
+    pub fn in_outer_call<'a>(
+        before: &'a ArgumentMap,
+        after: &'a ArgumentMap,
+    ) -> impl Iterator<Item = Self> + 'a {
+        let sides = before.arguments().iter().zip(after.arguments());
+        sides.enumerate().map(|(index, (before, after))| Self {
+            source: ArgumentSource::Outer(index),
+            before: Some(*before),
+            after: Some(*after),
+        })
     }
 }
 
@@ -864,20 +845,35 @@ impl<'db> CalleeComparison<'_, 'db> {
     /// The functions to which the callee passes its `...`, in source order of
     /// the sites. Empty if the callee rejects both versions of the outer call.
     pub fn receivers(&self) -> impl Iterator<Item = ReceiverComparison<'_, 'db>> {
-        let receivers = self.before.facts.receivers(self.db).enumerate();
-        receivers.filter_map(|(index, (site, receiver))| {
-            let before = self.before.receivers.get(index);
-            let after = self.after.receivers.get(index);
-            (before.is_some() || after.is_some()).then_some(ReceiverComparison {
-                site,
-                receiver,
-                before,
-                after,
+        let before = &self.before.receivers;
+        let after = &self.after.receivers;
+        // Both matches use the same sites and check the original signatures
+        // for readability, so the receivers stay in the same order. If the
+        // wrapper rejects either call, that call has no receivers.
+        stdext::soft_assert!(before.is_empty() || after.is_empty() || are_aligned(before, after));
+        let known = match before.is_empty() {
+            true => after,
+            false => before,
+        };
+        known
+            .iter()
+            .enumerate()
+            .map(|(index, matched)| ReceiverComparison {
+                site: &matched.site,
+                receiver: matched.receiver,
+                before: before.get(index),
+                after: after.get(index),
                 wrapper_after: &self.after.arguments,
                 view: self.view,
             })
-        })
     }
+}
+
+fn are_aligned(before: &[ReceiverMatch<'_>], after: &[ReceiverMatch<'_>]) -> bool {
+    let is_same = |(before, after): (&ReceiverMatch<'_>, &ReceiverMatch<'_>)| {
+        Rc::ptr_eq(&before.site, &after.site) && before.receiver == after.receiver
+    };
+    before.len() == after.len() && before.iter().zip(after).all(is_same)
 }
 
 impl<'a> ReceiverComparison<'a, '_> {
