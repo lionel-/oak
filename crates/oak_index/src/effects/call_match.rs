@@ -25,7 +25,7 @@ use crate::effects::operand::SyntaxReader;
 use crate::effects::CallEnv;
 use crate::effects::DeclarationTable;
 use crate::effects::ResolvedArgumentEffect;
-use crate::replacement::is_modified;
+use crate::replacement::may_lose_argument;
 use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
 use crate::semantic_index::UseKind;
@@ -43,9 +43,9 @@ pub struct CallMatch<'a> {
     pub(crate) declaration: &'a Declaration,
     pub(crate) matched: MatchedArguments<'a>,
     placement: Placement,
-    /// Whether Oak can rely on exact names before checking individual
-    /// arguments. Forwarded `...` alone doesn't rule them out.
-    exact_names_hold: bool,
+    /// Whether the match places every pipe input and argument name without
+    /// rejecting the call. Oak matches a forwarded `...` as empty.
+    inputs_placed: bool,
 }
 
 /// How far the match places the arguments as R does.
@@ -445,11 +445,11 @@ impl<'a> CallMatch<'a> {
         // as `c()`, evaluates every argument of a call that a closure with
         // its signature would reject, and then fails.
         let rejected = matched.is_rejected();
-        let exact_names_hold =
+        let inputs_placed =
             !rejected && !matched.has_unplaced_input() && !matched.has_unplaced_name();
         let placement = if rejected && !declaration.matches_after_evaluation() {
             Placement::Rejected
-        } else if !exact_names_hold || matched.forwards_dots() {
+        } else if !inputs_placed || matched.forwards_dots() {
             Placement::Uncertain
         } else {
             Placement::Certain
@@ -459,7 +459,7 @@ impl<'a> CallMatch<'a> {
             declaration,
             matched,
             placement,
-            exact_names_hold,
+            inputs_placed,
         }
     }
 
@@ -508,7 +508,8 @@ impl<'a> CallMatch<'a> {
                 .lookup_operations()
                 .map(|(formal, lookup)| {
                     let is_proven = frames.reads_caller(self, lookup) && self.settles_envir(lookup);
-                    (formal, lookup.kind(), is_proven)
+                    let supplier = is_proven.then(|| self.settled_argument(formal)).flatten();
+                    (formal, lookup.kind(), supplier)
                 })
                 .collect(),
         };
@@ -521,14 +522,14 @@ impl<'a> CallMatch<'a> {
                 let Some(value) = argument.value else {
                     return uses;
                 };
-                for &(formal, lookup, is_proven) in &lookups {
+                for &(formal, lookup, supplier) in &lookups {
                     if !self.could_reach(argument, *matched, formal) {
                         continue;
                     }
                     let Some(usage) = argument_use(value, lookup) else {
                         continue;
                     };
-                    let proven = is_proven && self.settles(index, formal);
+                    let proven = supplier == Some(index) && self.reaches_callee(index);
                     match uses.iter_mut().find(|(known, _)| *known == usage) {
                         Some((_, known_proven)) => *known_proven |= proven,
                         None => uses.push((usage, proven)),
@@ -538,16 +539,25 @@ impl<'a> CallMatch<'a> {
             })
     }
 
-    /// Whether Oak can rely on the argument at `index` to supply `formal` for
-    /// every expansion of `...` that R accepts.
-    fn settles(&self, index: usize, formal: FormalRef) -> bool {
-        // In `h(FUN = f, ...)[2] <- v`, R drops the name `FUN` when it
-        // calls the getter `h()`, so `f` matches by position.
-        self.exact_names_hold &&
-            self.matched.settled_argument(formal.index()) == Some(index) &&
-            !(index == 0 &&
-                self.matched.forwards_dots() &&
-                is_modified(&AnyRExpression::from(self.call.clone())))
+    /// The index of the argument that supplies `formal` in the call as written.
+    /// With forwarded `...`, Oak requires an exact name and a value. In
+    /// `h(FUN = , ...)`, a positional argument in the dots can supply `FUN`.
+    ///
+    /// An assignment can change the match. See [`Self::reaches_callee()`].
+    fn settled_argument(&self, formal: FormalRef) -> Option<usize> {
+        self.inputs_placed
+            .then(|| self.matched.settled_argument(formal.index()))
+            .flatten()
+    }
+
+    /// With forwarded `...`, Oak rules out two cases where an assignment
+    /// changes the call. In `h(FUN = f, ...)[2] <- v`, R drops the name `FUN`.
+    /// In `h(x, FUN = f, ...) <- v`, R calls only the setter.
+    ///
+    /// Without forwarded `...`, this check accepts the match as written,
+    /// even in those two cases.
+    fn reaches_callee(&self, index: usize) -> bool {
+        !self.matched.forwards_dots() || !may_lose_argument(self.call, index)
     }
 
     /// Whether the environment that [`LookupFrames::reads_caller()`] finds
@@ -566,9 +576,8 @@ impl<'a> CallMatch<'a> {
         }
         match envir {
             Operand::Hole(Hole::Force(formal)) => self
-                .matched
-                .settled_argument(formal.index())
-                .is_some_and(|index| self.settles(index, *formal)),
+                .settled_argument(*formal)
+                .is_some_and(|index| self.reaches_callee(index)),
             Operand::Hole(Hole::Environment(EnvOperand::Operation(_))) => true,
             _ => false,
         }
@@ -1003,6 +1012,30 @@ mod tests {
                 string,
                 published,
             ),
+            // When `h()` is the whole target, Oak probes `"f"` for the
+            // writer check but publishes no lookup from the getter.
+            (apply, r#"h(x, FUN = "f", ...) <- 1"#, string, &[]),
+            (apply, r#"`<-`(h(x, FUN = "f", ...), 1)"#, string, &[]),
+            (apply, r#"base::`<-`(h(x, FUN = "f", ...), 1)"#, string, &[]),
+            (
+                apply,
+                r#"x |> h(FUN = "f", ...) |> base::`<-`(1)"#,
+                string,
+                &[],
+            ),
+            (
+                apply,
+                r#"`<-`(names(h(x, FUN = "f", ...)), 1)"#,
+                string,
+                published,
+            ),
+            (
+                apply,
+                r#"`<-`(x[h(1, FUN = "f", ...)], 1)"#,
+                string,
+                published,
+            ),
+            (apply, r#"`<-`(x, h(1, FUN = "f", ...))"#, string, published),
             // `h()` computes the index, so R keeps its first argument's name.
             (apply, r#"x[h(FUN = "f", ...)] <- 1"#, string, published),
             // Oak can place these `|>` inputs, but not the inputs to `%>%`.

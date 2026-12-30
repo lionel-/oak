@@ -37,9 +37,14 @@ use self::KnownGap::DirectMatchFun;
 use self::KnownGap::DirectMatchFunString;
 use self::KnownGap::DoCallEnvir;
 use self::KnownGap::GetterFirstName;
+use self::KnownGap::InheritedFrameFunction;
 use self::KnownGap::KroneckerFrame;
+use self::KnownGap::NullFunction;
 use self::KnownGap::OuterProduct;
+use self::KnownGap::ParenthesizedGetter;
+use self::KnownGap::ReboundOperator;
 use self::KnownGap::RejectedPartialNames;
+use self::KnownGap::SetterOnly;
 use self::KnownGap::UncoveredSkipOverRefusal;
 use self::KnownGap::VectorizeFrame;
 use crate::support::default_package;
@@ -88,6 +93,7 @@ const BASE_EXPORTS: &[&str] = &[
     "kronecker",
     "Vectorize",
     "outer",
+    "tapply",
     "vapply",
 ];
 
@@ -128,8 +134,31 @@ enum KnownGap {
     /// Oak keeps the name and links the local value of `g` to an unrelated
     /// outer function `g()`.
     GetterFirstName,
-    /// In `do.call("g", list(), q = TRUE, qu = FALSE, ...)`, `q` and `qu` both
-    /// abbreviate `quote`. If the dots contain `quote`, both are unused. R
+    /// In `(lapply(FUN = g, h))[2] <- 1`, R drops the name `FUN` when it
+    /// calls `lapply()`, before it needs the setter `` `(<-`() ``, which
+    /// base doesn't define. Oak misses the assignment through parentheses
+    /// and links `g` to the outer `g()` even with forwarded `...`.
+    ParenthesizedGetter,
+    /// In `` `<-`(lapply(x, FUN = "g"), 1) ``, base assignment calls the
+    /// setter `` `lapply<-`() ``, not `lapply()`. Without forwarded `...`,
+    /// Oak applies the declaration for `lapply()` and links `"g"` to `g()`.
+    SetterOnly,
+    /// The user's `` `<-`() `` returns its first argument, so
+    /// `` `<-`(lapply(x, FUN = "g", ...), 1) `` calls `lapply()`.
+    /// With forwarded `...`, Oak treats the call as an assignment and
+    /// leaves `"g"` unlinked.
+    ReboundOperator,
+    /// `base::tapply()` skips `match.fun()` when `FUN` is `NULL`. Its
+    /// declaration applies `MatchFun()` unconditionally, so Oak looks past
+    /// the local `width <- NULL` and links `width` to the outer `width()`.
+    NullFunction,
+    /// The sourcing file defines `environment()` to return `globalenv()`,
+    /// so `do.call()` can't find the local `target()`. The scan doesn't
+    /// inherit that definition and links `"target"` to the local function.
+    InheritedFrameFunction,
+    /// In `do.call(what = "g", args = list(), envir = environment(),
+    /// q = TRUE, qu = FALSE, ...)`, both `q` and `qu` abbreviate `quote`.
+    /// If `...` supplies `quote` by its full name, both are unused. R
     /// rejects the call either way, but Oak detects this only without dots
     /// (see `ArgumentMap::is_rejected()`).
     RejectedPartialNames,
@@ -897,6 +926,13 @@ fn the_first_argument_of_a_replacement_beside_dots() {
     check_getter("lapply(FUN = ^width, identity)[2] <- 1", |probe, today| {
         probe.today(GetterFirstName, today)
     });
+    for call in [
+        "(lapply(FUN = ^width, ...))[2] <- 1",
+        "(lapply(FUN = ^width, identity))[2] <- 1",
+        "(^width |> lapply(FUN = _, ...))[2] <- 1",
+    ] {
+        check_getter(call, |probe, today| probe.today(ParenthesizedGetter, today));
+    }
 }
 
 fn check_getter(call: &str, adjust: impl Fn(Probe, &'static [&'static str]) -> Probe) {
@@ -953,6 +989,103 @@ fn other_function_arguments_near_an_assignment() {
         for (context, main, loader) in contexts(&code) {
             check(&main, loader, &probes, &format!("{code} [{context}]"));
         }
+    }
+}
+
+/// When `lapply()` is the whole assignment target, base assignment needs
+/// only the setter `` `lapply<-`() ``. When the target is `lapply(...)[2]`,
+/// R also calls `lapply()` to get the value to modify.
+#[test]
+fn function_arguments_in_an_assignment_by_name() {
+    let code =
+        |call: &str| format!("^target <- function(x) x; f <- function(...) {{ x <- 1; {call} }}");
+    let unlinked = [
+        (goto(Mark(1), &[]), &["^0"][..]),
+        (refs(Mark(0), &["^0"]), &["^0", "^1"]),
+        (rename_to(Mark(0), "g", &["^0=>g"]), &["^0=>g", "^1=>'g'"]),
+        (rename_to(Mark(1), "g", REFUSED), &["^0=>g", "^1=>'g'"]),
+    ];
+    for operator in ["`<-`", "'<-'", "base::`<-`"] {
+        for dots in ["", ", ...", ", `...`"] {
+            for call in [
+                format!("{operator}(lapply(x, FUN = ^'target'{dots}), 9)"),
+                format!("x |> lapply(FUN = ^'target'{dots}) |> {operator}(9)"),
+            ] {
+                // R doesn't parse `` x |> `<-`(9) ``.
+                if operator != "base::`<-`" && call.contains("|>") {
+                    continue;
+                }
+                let code = code(&call);
+                let setup = Setup::new(&code, None);
+                for (probe, today) in &unlinked {
+                    let gap = dots.is_empty().then_some((SetterOnly, *today));
+                    setup.check(&Probe { gap, ..*probe }, &code);
+                }
+            }
+            for call in [
+                format!("{operator}(names(lapply(x, FUN = ^'target'{dots})), 9)"),
+                format!("{operator}(lapply(x, FUN = ^'target'{dots})[2], 9)"),
+                format!("{operator}(x[lapply(1, FUN = ^'target'{dots})], 9)"),
+                format!("{operator}(x, lapply(1, FUN = ^'target'{dots}))"),
+            ] {
+                let code = code(&call);
+                check(&code, None, &helper_lookup(), &code);
+            }
+        }
+    }
+    let rebound = code("`<-` <- function(x, value) x; `<-`(lapply(x, FUN = ^'target', ...), 9)");
+    let probes = [
+        goto(Mark(1), &["^0"]).today(ReboundOperator, &[]),
+        rename_to(Mark(0), "g", &["^0=>g", "^1=>'g'"]).today(ReboundOperator, &["^0=>g"]),
+    ];
+    check(&rebound, None, &probes, &rebound);
+}
+
+/// With `envir = environment()`, `do.call()` finds the local `target()`
+/// when `environment()` resolves to base, but not when it returns
+/// `globalenv()`.
+#[test]
+fn a_rebound_environment_near_a_function_lookup() {
+    for dots in ["", ", ...", ", `...`"] {
+        let code = format!(
+            "f <- function(...) {{ ^target <- function() 1; do.call(what = ^'target', args = list(), envir = environment(){dots}) }}"
+        );
+        check(
+            &code,
+            Some(String::from("other <- 1; source('main.R')")),
+            &helper_lookup(),
+            &code,
+        );
+        let unlinked = || [refs(Mark(0), &["^0"]), rename_to(Mark(0), "g", &["^0=>g"])];
+        let [references, edits] = unlinked();
+        let inherited = [
+            references.today(InheritedFrameFunction, &["^0", "^1"]),
+            edits.today(InheritedFrameFunction, &["^0=>g", "^1=>'g'"]),
+        ];
+        let rebound = "environment <- function() globalenv()";
+        check(
+            &code,
+            Some(format!("{rebound}; source('main.R')")),
+            &inherited,
+            &code,
+        );
+        // The scan sees the same definition of `environment()` in `main.R`.
+        check(&format!("{rebound}; {code}"), None, &unlinked(), &code);
+    }
+}
+
+#[test]
+fn a_null_function_argument() {
+    for dots in ["", ", ...", ", `...`"] {
+        let code = format!(
+            "^width <- function(x) x; f <- function(...) {{ ^width <- NULL; tapply(1, 1, FUN = ^width{dots}) }}"
+        );
+        let all = &["^0=>g", "^1=>g", "^2=>g"];
+        let probes = [
+            rename_to(Mark(0), "g", &["^0=>g"]).today(NullFunction, all),
+            rename_to(Mark(1), "g", &["^1=>g", "^2=>g"]).today(NullFunction, all),
+        ];
+        check(&code, None, &probes, &code);
     }
 }
 

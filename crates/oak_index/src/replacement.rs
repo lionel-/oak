@@ -49,7 +49,7 @@ pub enum Replacement {
 /// call. See [`is_modified()`] for the assignment forms this recognizes.
 pub fn replacement(call: &RCall) -> Option<Replacement> {
     let call = AnyRExpression::from(call.clone());
-    let modification = modification(&call)?;
+    let modification = modification(&call, Reach::AnyPart)?;
     if modification.is_operator_called_by_name {
         return Some(Replacement::Possible);
     }
@@ -73,7 +73,34 @@ pub fn replacement(call: &RCall) -> Option<Replacement> {
 /// their argument, and targets that need an unusual replacement function, such
 /// as `(<-` for `(h(x)) <- v`.
 pub fn is_modified(expr: &AnyRExpression) -> bool {
-    modification(expr).is_some()
+    modification(expr, Reach::AnyPart).is_some()
+}
+
+/// Whether an assignment can skip the getter or drop the name of the
+/// argument at `index`. Count arguments in call order, including any pipe
+/// input Oak can place, before expanding `...`.
+///
+/// In `h(x, FUN = f) <- v`, R calls only the setter. In
+/// `h(FUN = f, x)[1] <- v`, R calls `h()` without the name `FUN`.
+///
+/// Only the first argument can lose its name. For later arguments, checking
+/// whether the call is the whole target avoids walking up the chain for
+/// each `FUN` in `h(h(x, FUN = f), FUN = f) <- v`.
+pub(crate) fn may_lose_argument(call: &RCall, index: usize) -> bool {
+    let reach = match index {
+        0 => Reach::AnyPart,
+        _ => Reach::WholeTarget,
+    };
+    modification(&AnyRExpression::from(call.clone()), reach).is_some()
+}
+
+/// How far to follow the first operand through an assignment target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// `h(x) <- v` and `h(x)[1] <- v`.
+    AnyPart,
+    /// Only `h(x) <- v`.
+    WholeTarget,
 }
 
 struct Modification {
@@ -83,7 +110,7 @@ struct Modification {
     is_operator_called_by_name: bool,
 }
 
-fn modification(expr: &AnyRExpression) -> Option<Modification> {
+fn modification(expr: &AnyRExpression, reach: Reach) -> Option<Modification> {
     let mut target = expr.clone();
     let mut is_whole_target = true;
     loop {
@@ -115,6 +142,15 @@ fn modification(expr: &AnyRExpression) -> Option<Modification> {
                 stage
             },
             outer => {
+                // Skip later arguments before searching a pipe stage for `_`.
+                // Repeating that search for every argument would take
+                // quadratic time.
+                if let AnyRExpression::RCall(call) = &outer {
+                    let first = call.arguments().ok()?.items().iter().next()?.ok()?;
+                    if first.value()? != target {
+                        return None;
+                    }
+                }
                 let has_other_operand = matches!(&outer, AnyRExpression::RCall(call)
                     if call.pipe() == Some(Pipe::Native) && placeholder(&outer).is_none());
                 if has_other_operand || modified_expression(&outer)?? != target {
@@ -130,6 +166,9 @@ fn modification(expr: &AnyRExpression) -> Option<Modification> {
                 is_whole_target,
                 is_operator_called_by_name: true,
             });
+        }
+        if reach == Reach::WholeTarget {
+            return None;
         }
         target = modified;
         is_whole_target = false;
@@ -257,6 +296,10 @@ mod tests {
             ("x[size] <- 1", false),
             ("x |> _[size] <- 1", false),
             ("x |> f(size) <- 1", false),
+            ("x |> f(1, size, y = _) <- 1", false),
+            ("x |> names(size) |> f(1, y = _) <- 1", false),
+            ("x |> f(names(size), y = _) <- 1", true),
+            ("x |> f(1, _[size]) <- 1", false),
             ("x <- size", false),
             ("x <- size[1]", false),
             ("`<-`(x[size], 1)", false),
