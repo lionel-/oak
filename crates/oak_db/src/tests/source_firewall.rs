@@ -8,6 +8,8 @@
 //! Per-file execution counts distinguish the target's necessary rebuild from
 //! an unnecessary importer rebuild caused by reading the target's full index.
 
+use biome_rowan::TextSize;
+use oak_index::semantic_index::OccurrenceUses;
 use salsa::Setter;
 
 use crate::test_path::file_path;
@@ -125,4 +127,37 @@ fn test_adding_an_attach_to_a_sourced_file_rebuilds_the_importer_index() {
     let _ = main.semantic_index(&db);
 
     assert_eq!(db.executions_for(INDEX, main), before + 1);
+}
+
+/// Changing the calls to `g()` in `main.R` doesn't rebuild the index of
+/// `helpers.R`. Oak records lookups for the two exact `FUN` arguments
+/// but not for the positional string, regardless of what `g()` forwards.
+#[test]
+fn test_callers_of_a_wrapper_leave_its_function_lookups_alone() {
+    let wrapper = "target <- function(x) x\ng <- function(...) {\n  lapply(1, FUN = 'target', ...)\n  lapply(1, FUN = target, ...)\n  lapply(1, 'target', ...)\n}\n";
+    let (mut db, main, helpers) = source_pair(wrapper);
+    warm(&db, main);
+
+    for calls in [
+        "g()",
+        "g(FUN = list)",
+        "g(2, FUN = list); g(target); g(X = 1)",
+    ] {
+        main.set_source_text_override(&mut db)
+            .to(Some(format!("source(\"helpers.R\")\n{calls}\n")));
+        let _ = main.semantic_index(&db);
+        assert_eq!(db.executions_for(INDEX, helpers), 1);
+
+        let looked_up: Vec<_> = wrapper
+            .match_indices("target")
+            .skip(1)
+            .map(|(start, _)| {
+                helpers
+                    .semantic_index(&db)
+                    .occurrence_at(TextSize::from(start as u32))
+                    .is_some_and(|found| !matches!(found.uses(), OccurrenceUses::Expression { .. }))
+            })
+            .collect();
+        assert_eq!(looked_up, [true, true, false]);
+    }
 }

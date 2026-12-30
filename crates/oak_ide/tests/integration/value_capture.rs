@@ -549,6 +549,69 @@ fn test_rename_needlessly_refuses_a_column_in_a_formula() {
     );
 }
 
+/// The capture check considers `FUN = (width)`, which has only a value
+/// read. It skips `FUN = width`, which also has a fallback function
+/// lookup, and `FUN = "width"`, which has only a function lookup.
+/// Forwarding `...` doesn't change these results.
+/// Before the rename, `f()` returns `list(2)` in R 4.5.2.
+#[test]
+fn test_rename_of_a_function_argument_beside_dots() {
+    let program = |local: &str, argument: &str, dots: &str| {
+        format!("@ <- function(x, ...) x + 1\nf <- function(...) {{ {local}; lapply(1, FUN = {argument}{dots}) }}\nf()\n")
+    };
+    let mut mismatches = Vec::new();
+    for (local, argument, answer) in [
+        // Known gap: the edited argument reads the local variable, and `f()`
+        // gives `list(1)`. Rename should refuse.
+        ("size <- \"identity\"", "@", CAPTURE_GAP),
+        ("size <- identity", "@", CAPTURE_GAP),
+        // Known gap: the edited string finds the local function, and `f()`
+        // gives `list(1)`. Rename should refuse.
+        ("size <- identity", "\"@\"", CAPTURE_GAP),
+        // A lookup by function name skips non-functions. A bare argument
+        // that evaluates to a string instead names the function to find.
+        ("size <- 4", "@", Answer::Safe),
+        ("size <- \"identity\"", "\"@\"", Answer::Safe),
+        ("size <- 4", "\"@\"", Answer::Safe),
+        ("@ <- 4", "@", Answer::Safe),
+        ("width <- 4", "\"@\"", Answer::Safe),
+        ("~size <- \"identity\"", "(^@)", Answer::Captured),
+        ("~size <- identity", "(^@)", Answer::Captured),
+        ("~size <- 4", "(^@)", Answer::Captured),
+    ] {
+        for dots in ["", ", ...", ", `...`", ", `\\x2e..`"] {
+            let program = render(&program(local, argument, dots), "width", "size");
+            let expected = match answer {
+                Answer::Captured => {
+                    let read = location("test.R", &program.source, program.reads[0]);
+                    let write = location("test.R", &program.source, program.writes[0]);
+                    Err(format!(
+                        "Can't rename `width` to `size`: `width` at {read} would refer to `size` at {write}."
+                    ))
+                },
+                _ => Ok(program.edited.clone()),
+            };
+            let mut db = OakDatabase::new();
+            let file = upsert(&mut db, "test.R", &program.source);
+            place_in_workspace_scripts(&mut db, vec![file]);
+            for edit in &program.edits {
+                let start = TextSize::from(edit.start as u32);
+                let actual = renamed(&db, &[file], file, start, "size").map(|texts| texts.concat());
+                if actual != expected {
+                    let source = &program.source;
+                    mismatches.push(format!(
+                        "{source}from {start:?}: {actual:?}, expected {expected:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n\n"));
+}
+
+const CAPTURE_GAP: Answer =
+    Answer::KnownLimit("the capture check skips every argument with a function lookup");
+
 /// Maximum total bytes of trimmed helper bodies for one outer call,
 /// including nested calls.
 const HELPER_LIMIT: usize = 32 * 1024;

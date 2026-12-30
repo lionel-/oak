@@ -132,9 +132,31 @@ fn declared_lookups_at_argument_occurrences() {
         row("^\"f\" |> lapply(xs, FUN = _)", &[(E::None, L::Function)]),
         row("^f |> lapply(xs, FUN = _)", &[(E::Value, L::Fallback)]),
         row("^\"f\" |> do.call(args)", &[(E::None, L::Function)]),
+        // An exact, nonempty argument keeps `FUN` for every expansion
+        // of `...` that R accepts.
+        row(
+            "run <- function(...) { lapply(1, FUN = ^\"f\", ...); lapply(`...`, FUN = ^\"f\"); lapply(1, FUN = ^\"f\", `\\x2e..`) }",
+            &[
+                (E::None, L::Function),
+                (E::None, L::Function),
+                (E::None, L::Function),
+            ],
+        ),
+        row(
+            "run <- function(...) { lapply(1, FUN = ^f, ...); lapply(1, FUN = (^f), ...) }",
+            &[(E::Value, L::Fallback), (E::Value, L::None)],
+        ),
+        row(
+            "if (k) lapply <- function(X, FUN) NULL; run <- function(...) lapply(1, FUN = ^\"f\", ...)",
+            &[(E::None, L::PossibleFunction)],
+        ),
         // Placement is unproven: magrittr's pipe or forwarded dots can shift
         // the positions. The writer check stays cautious, but the index
         // records no added lookup, for a string or a symbol.
+        row("run <- function(...) xs %>% lapply(FUN = ^\"f\", ...)", &[(
+            E::None,
+            L::None,
+        )]),
         row("files %>% lapply(^\"f\")", &[(E::None, L::None)]),
         row("xs %>% lapply(attr, ^\"f\")", &[(E::None, L::None)]),
         row("xs %>% lapply(^f)", &[(E::Value, L::None)]),
@@ -248,6 +270,50 @@ fn get_function_publishes_only_from_the_caller_frame() {
                 (&code, (E::None, expected))
             );
         }
+    }
+}
+
+/// In `do.call(what = "g", args = list(), ...)`, the dots can override
+/// the default `envir`. Oak requires an exact `envir` argument that it
+/// can identify as the caller's frame. Rebinding `environment()` prevents
+/// Oak from identifying that frame, with or without `...`.
+#[test]
+fn get_function_beside_dots_needs_an_exact_environment() {
+    for (setup, arguments, expected) in [
+        ("", "what = ^\"g\", args = list(), ...", L::None),
+        (
+            "",
+            "what = ^\"g\", args = list(), envir = environment(), ...",
+            L::Function,
+        ),
+        (
+            "e <- environment()",
+            "what = ^\"g\", args = list(), envir = e, ...",
+            L::Function,
+        ),
+        (
+            "",
+            "what = ^\"g\", args = list(), envir = globalenv(), ...",
+            L::None,
+        ),
+        (
+            "environment <- function() outer",
+            "what = ^\"g\", args = list(), envir = environment()",
+            L::None,
+        ),
+        (
+            "environment <- function() outer",
+            "what = ^\"g\", args = list(), envir = environment(), ...",
+            L::None,
+        ),
+    ] {
+        let code = format!("run <- function(...) {{ {setup}\ndo.call({arguments}) }}");
+        let (text, marks) = strip_markers(&code);
+        let index = build_with(&text, TestImportsResolver::with_base());
+        assert_eq!(
+            (&code, occurrence(&index, &text, marks[0])),
+            (&code, (E::None, expected))
+        );
     }
 }
 

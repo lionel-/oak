@@ -139,6 +139,37 @@ fn add_package(db: &mut TestDb, namespace: &str, source: &str) -> File {
     file
 }
 
+/// Adding `...` after an exact `FUN` argument leaves its suppliers,
+/// visible bindings and unknown-name check unchanged. An unbound `typo`
+/// is unknown in both calls.
+#[test]
+fn test_unknown_names_in_a_function_argument_beside_dots() {
+    for (setup, argument, warning) in [
+        ("", "typo", Warning::Unknown),
+        ("typo <- function(x) x", "typo", Warning::Known),
+        ("", "median", Warning::Known),
+        ("median <- 4", "median", Warning::Known),
+    ] {
+        let answers = ["", ", ..."].map(|dots| {
+            let mut db = TestDb::new();
+            for package in install(&mut db, &[BASE, STATS]) {
+                if package.name(&db) == "base" {
+                    let names = ["library", "source", "lapply"].map(String::from).to_vec();
+                    package.set_export_names(&mut db, Some(names));
+                }
+            }
+            let source = format!(
+                "f <- function(...) {{\n  {setup}\n  lapply(1, FUN = {argument}{dots})\n}}\n"
+            );
+            let files = workspace_scripts(&mut db, &[("a.R", &source)]);
+            assert_eq!(files[0].diagnostics(&db), &Vec::new());
+            answer(&db, files[0], argument)
+        });
+        assert_eq!(answers[0].2, warning);
+        assert_eq!(answers[0], answers[1]);
+    }
+}
+
 #[test]
 fn test_missing_search_path_packages() {
     // The unknown-name check treats `Meta/package.rds` as evidence that

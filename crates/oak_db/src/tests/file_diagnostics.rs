@@ -53,19 +53,23 @@ fn inherited_shadows(db: &TestDb, file: File) -> usize {
 /// the call reaches `other::mapper()`, declared by `other`. The report
 /// compares what each declaration looks up at this call's arguments.
 fn mapper_lookup_shadows(other: &str) -> usize {
+    mapper_shadows(
+        "mapper <- function(f, g) declare(oak({ MatchFun(.(f)) }))",
+        other,
+        "mapper(a, b)",
+    )
+}
+
+fn mapper_shadows(stats: &str, other: &str, call: &str) -> usize {
     let mut db = TestDb::new();
     install_package_binding(&mut db, "base", &["source", "library"]);
     install_package_binding(&mut db, "stats", &["mapper"]);
     install_package_binding(&mut db, "other", &["mapper"]);
-    add_stub(
-        &mut db,
-        "stats",
-        "mapper <- function(f, g) declare(oak({ MatchFun(.(f)) }))",
-    );
+    add_stub(&mut db, "stats", stats);
     add_stub(&mut db, "other", other);
     let root = workspace_root(&db, "w");
     let main = new_file(&db, "w/main.R", "library(other)\nsource(\"helpers.R\")\n");
-    let helpers = new_file(&db, "w/helpers.R", "mapper(a, b)\n");
+    let helpers = new_file(&db, "w/helpers.R", &format!("{call}\n"));
     root.set_scripts(&mut db).to(vec![main, helpers]);
     db.workspace_roots().set_roots(&mut db).to(vec![root]);
     inherited_shadows(&db, helpers)
@@ -179,6 +183,55 @@ fn test_diagnostic_inherited_shadow_for_a_do_call_environment() {
         ),
     ] {
         assert_eq!((helpers, do_call_shadows(helpers)), (helpers, shadows));
+    }
+}
+
+/// Forwarded dots don't change the report when exact names supply the function
+/// and any environment the lookup reads.
+#[test]
+fn test_diagnostic_inherited_shadow_beside_dots() {
+    let run = |call: &str, dots: &str| {
+        format!("g <- function() 1\nrun <- function(...) {{\n  {call}{dots})\n}}\n")
+    };
+    for (call, shadows) in [
+        (
+            "do.call(what = \"g\", args = list(), envir = environment()",
+            1,
+        ),
+        (
+            "do.call(what = \"g\", args = list(), envir = globalenv()",
+            0,
+        ),
+        ("do.call(what = \"g\", args = list(), envir = e", 0),
+        ("do.call(what = g, args = list(), envir = environment()", 0),
+    ] {
+        for dots in ["", ", ..."] {
+            let helpers = run(call, dots);
+            assert_eq!((&helpers, do_call_shadows(&helpers)), (&helpers, shadows));
+        }
+    }
+    let mapper = |formals: &str, looked_up: &str| {
+        format!("mapper <- function({formals}, ...) declare(oak({{ MatchFun(.({looked_up})) }}))")
+    };
+    for (other, shadows) in [
+        (mapper("f, g", "f"), 0),
+        (mapper("f, g", "g"), 1),
+        (mapper("f, g, h = 1", "f"), 0),
+        ("mapper <- function(f, g, ...) NULL".to_string(), 1),
+    ] {
+        for argument in ["a", "\"a\""] {
+            for dots in ["", ", ..."] {
+                let call = format!("mapper(f = {argument}, g = 1{dots})");
+                assert_eq!(
+                    (
+                        &other,
+                        &call,
+                        mapper_shadows(&mapper("f, g", "f"), &other, &call)
+                    ),
+                    (&other, &call, shadows)
+                );
+            }
+        }
     }
 }
 

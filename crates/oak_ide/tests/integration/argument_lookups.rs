@@ -35,7 +35,6 @@ use self::From::Pkg;
 use self::KnownGap::CharacterOnlyAttach;
 use self::KnownGap::DirectMatchFun;
 use self::KnownGap::DoCallEnvir;
-use self::KnownGap::ExactNameBesideDots;
 use self::KnownGap::KroneckerFrame;
 use self::KnownGap::UncoveredSkipOverRefusal;
 use self::KnownGap::VectorizeFrame;
@@ -129,11 +128,6 @@ enum KnownGap {
     /// global lookup walk, so it records no lookup: the string links to
     /// nothing, and renaming the global `g` leaves the string behind.
     DoCallEnvir,
-    /// In `lapply(xs, FUN = "g", ...)`, R looks up `g` in every call that
-    /// succeeds. If the dots contain `FUN` too, R rejects the call. Oak can't
-    /// place all the arguments beside dots, so it records no lookup for any of
-    /// them: the string links to nothing, and renaming `g` leaves it behind.
-    ExactNameBesideDots,
     /// `library(nm, character.only = TRUE)` and its `require()` form attach a
     /// package Oak can't name. Neither the value walk nor the function walk
     /// records a gap for it: only the file-level checks do
@@ -779,9 +773,12 @@ fn declared_lookups_at_arguments_for_navigation_and_rename() {
     }
 }
 
+/// Three spellings of `...` that R expands in a call to a closure.
+const DOTS: [&str; 3] = ["...", "`...`", "`\\x2e..`"];
+
 /// In `lapply(xs, FUN = "target", ...)`, the string names the function
-/// whenever the call succeeds. In `lapply(xs, "target", ...)`, the dots can
-/// supply `FUN`, in which case `lapply()` passes the string to that function.
+/// whenever the call succeeds. If the dots contain `FUN` too, R rejects the
+/// call.
 #[test]
 fn function_lookups_beside_forwarded_dots() {
     let program =
@@ -791,34 +788,105 @@ fn function_lookups_beside_forwarded_dots() {
             check(&main, loader, &probes, &format!("{call} [{context}]"));
         }
     };
+    let bare_lookup = || {
+        vec![
+            goto(Mark(1), &["^0"]),
+            refs(Mark(0), &["^0", "^1"]),
+            refs(Mark(1), &["^0", "^1"]),
+            rename_to(Mark(0), "g", &["^0=>g", "^1=>g"]),
+            rename_to(Mark(1), "g", &["^0=>g", "^1=>g"]),
+        ]
+    };
     check_all("FUN = ^'target'", helper_lookup());
-    for dots in ["...", "`...`"] {
-        check_all(&format!("FUN = ^'target', {dots}"), vec![
-            goto(Mark(1), &["^0"]).today(ExactNameBesideDots, &[]),
-            refs(Mark(0), &["^0", "^1"]).today(ExactNameBesideDots, &["^0"]),
-            rename_to(Mark(0), "g", &["^0=>g", "^1=>'g'"]).today(ExactNameBesideDots, &["^0=>g"]),
-        ]);
-        check_all(&format!("^'target', {dots}"), vec![
-            goto(Mark(1), &[]),
-            refs(Mark(0), &["^0"]),
-            rename_to(Mark(0), "g", &["^0=>g"]),
-        ]);
+    check_all("FUN = ^target", bare_lookup());
+    for dots in DOTS {
+        check_all(&format!("FUN = ^'target', {dots}"), helper_lookup());
+        check_all(&format!("{dots}, FUN = ^'target'"), helper_lookup());
+        check_all(&format!("FUN = ^target, {dots}"), bare_lookup());
     }
 }
 
-/// The parameter version of [`KnownGap::ExactNameBesideDots`]. Without the edit
-/// of the string, R doesn't find the function.
+/// Evaluating `target` reads the local `4`. The subsequent function
+/// lookup skips that binding and finds the outer `target()`.
 #[test]
-#[ignore = "known gap: a rename leaves the string in `lapply(xs, FUN = \"width\", ...)` behind"]
+fn a_function_lookup_past_a_local_value_beside_dots() {
+    for dots in ["", ", ...", ", `...`", ", `\\x2e..`"] {
+        let code = format!(
+            "^target <- function(x) x; f <- function(...) {{ ^target <- 4; lapply(xs, FUN = ^target{dots}) }}"
+        );
+        let all = &["^0=>g", "^1=>g", "^2=>g"];
+        let probes = [
+            goto(Mark(2), &["^0"]),
+            refs(Mark(0), &["^0", "^2"]),
+            refs(Mark(1), &["^1", "^2"]),
+            rename_to(Mark(0), "g", all),
+            rename_to(Mark(1), "g", all),
+            rename_to(Mark(2), "g", all),
+        ];
+        for (context, main, loader) in contexts(&code) {
+            check(&main, loader, &probes, &format!("{code} [{context}]"));
+        }
+    }
+}
+
+/// In `f <- function(...) lapply(xs, "target", ...)`, the string supplies
+/// `FUN` in `f()` but goes to `list()` as data in `f(FUN = list)`.
+/// Renaming only the definition loses the function lookup in the first
+/// call. Renaming the string too changes the data in the second.
+///
+/// Oak doesn't check what the callers supply. It leaves the string
+/// unlinked and renames only the definition.
+#[test]
+fn a_positional_string_beside_dots_is_a_known_gap() {
+    for dots in DOTS {
+        for calls in ["", "; f()", "; f(FUN = list)", "; f(); f(FUN = list)"] {
+            let code = format!(
+                "^target <- function(x) x; f <- function(...) lapply(xs, ^'target', {dots}){calls}"
+            );
+            let probes = [
+                goto(Mark(1), &[]),
+                refs(Mark(0), &["^0"]),
+                rename_to(Mark(0), "g", &["^0=>g"]),
+                rename_to(Mark(1), "g", REFUSED),
+            ];
+            for (context, main, loader) in contexts(&code) {
+                check(&main, loader, &probes, &format!("{code} [{context}]"));
+            }
+        }
+    }
+}
+
+/// Renaming the parameter `width` must also edit the argument name in
+/// `h(width = ...)` and the reference in `FUN = width` or `FUN = "width"`.
+#[test]
 fn a_parameter_named_in_a_string_beside_dots() {
-    for dots in ["...", "`...`"] {
-        let source = |name: &str| {
-            format!("h <- function({name}, ...) lapply(1, FUN = \"{name}\", {dots})\nh({name} = function(x) x + 1)\n")
-        };
-        let mut db = OakDatabase::new();
-        let file = upsert(&mut db, "test.R", &source("width"));
-        let edits = rename(&db, file, TextSize::from(14), "size").unwrap();
-        assert_eq!(edited_text(&db, file, &edits), source("size"));
+    for quote in ["\"", ""] {
+        for dots in DOTS {
+            let source = |name: &str| {
+                format!("h <- function({name}, ...) lapply(1, FUN = {quote}{name}{quote}, {dots})\nh({name} = function(x) x + 1)\n")
+            };
+            let mut db = OakDatabase::new();
+            let text = source("width");
+            let file = upsert(&mut db, "test.R", &text);
+            let argument = text.find("FUN = ").unwrap() + "FUN = ".len();
+            let sites = [14, argument as u32].map(TextSize::from);
+            assert_eq!(
+                goto_definition(&db, file, sites[1])
+                    .iter()
+                    .map(|target| target.focus_range.start())
+                    .collect::<Vec<_>>(),
+                [sites[0]]
+            );
+            for site in sites {
+                let references: Vec<_> = find_references(&db, file, site, true)
+                    .iter()
+                    .map(|reference| reference.range.start())
+                    .collect();
+                assert_eq!(references, sites);
+                let edits = rename(&db, file, site, "size").unwrap();
+                assert_eq!(edited_text(&db, file, &edits), source("size"));
+            }
+        }
     }
 }
 

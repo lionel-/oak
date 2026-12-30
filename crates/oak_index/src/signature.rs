@@ -2,6 +2,8 @@
 //! arguments to them.
 
 use std::borrow::Cow;
+#[cfg(test)]
+use std::cell::Cell;
 
 use aether_syntax::AnyRArgumentName;
 use aether_syntax::AnyRExpression;
@@ -792,6 +794,13 @@ impl ArgumentEntry {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Number of calls to [`MatchedArguments::matches_every_expansion()`]
+    /// that recompute the match rather than borrow it.
+    pub(crate) static EXPANSION_MATCHES: Cell<usize> = const { Cell::new(0) };
+}
+
 /// A matched call argument, including whether it was supplied with a name.
 #[derive(Debug, Clone, Copy)]
 pub struct MatchedArgument<'a> {
@@ -1100,6 +1109,19 @@ impl<'s> MatchedArguments<'s> {
     /// How each call argument matched, in call order.
     pub fn matches(&self) -> &[ArgumentMatch] {
         self.matches.arguments()
+    }
+
+    /// The matches Oak can establish for every expansion of `...` that R
+    /// accepts (see [`match_every_expansion()`]). Without forwarded `...`,
+    /// reuse the original match.
+    pub(crate) fn matches_every_expansion(&self) -> Cow<'_, ArgumentMap> {
+        if !self.forwards_dots() {
+            return Cow::Borrowed(&self.matches);
+        }
+        #[cfg(test)]
+        EXPANSION_MATCHES.set(EXPANSION_MATCHES.get() + 1);
+        let supplied: Vec<_> = self.entries.iter().map(ArgumentEntry::supplied).collect();
+        Cow::Owned(match_every_expansion(self.signature, &supplied))
     }
 
     /// Whether a named argument may match a formal other than the one this
