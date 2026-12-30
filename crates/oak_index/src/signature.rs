@@ -2,8 +2,6 @@
 //! arguments to them.
 
 use std::borrow::Cow;
-#[cfg(test)]
-use std::cell::Cell;
 
 use aether_syntax::AnyRArgumentName;
 use aether_syntax::AnyRExpression;
@@ -641,14 +639,26 @@ pub fn match_every_expansion(
     }
     for formal in &mut map.formals {
         *formal = formal.filter(|&argument| {
-            map.arguments[argument] != ArgumentMatch::Unknown &&
-                matches!(supplied[argument], SuppliedArgument::Named {
-                    empty: false,
-                    ..
-                })
+            let has_value = !matches!(supplied[argument], SuppliedArgument::Named {
+                empty: true,
+                ..
+            });
+            holds_for_every_expansion(map.arguments[argument], has_value)
         });
     }
     map
+}
+
+/// Only an exact name with a value establishes which argument supplies
+/// the formal for every expansion Oak considers. In `f(x = 1, ...)`, a
+/// second `x` makes R reject the call. In `f(x = , ...)`, a positional
+/// argument in the dots can supply `x`.
+fn holds_for_every_expansion(matched: ArgumentMatch, has_value: bool) -> bool {
+    has_value &&
+        matches!(matched, ArgumentMatch::Formal {
+            kind: MatchKind::Exact,
+            ..
+        })
 }
 
 /// Where an argument from [`expand_dots_where()`] comes from. Both indices
@@ -792,13 +802,6 @@ impl ArgumentEntry {
             ArgumentName::Unreadable => SuppliedArgument::UnreadableName,
         }
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Number of calls to [`MatchedArguments::matches_every_expansion()`]
-    /// that recompute the match rather than borrow it.
-    pub(crate) static EXPANSION_MATCHES: Cell<usize> = const { Cell::new(0) };
 }
 
 /// A matched call argument, including whether it was supplied with a name.
@@ -1111,17 +1114,15 @@ impl<'s> MatchedArguments<'s> {
         self.matches.arguments()
     }
 
-    /// The matches Oak can establish for every expansion of `...` that R
-    /// accepts (see [`match_every_expansion()`]). Without forwarded `...`,
-    /// reuse the original match.
-    pub(crate) fn matches_every_expansion(&self) -> Cow<'_, ArgumentMap> {
-        if !self.forwards_dots() {
-            return Cow::Borrowed(&self.matches);
-        }
-        #[cfg(test)]
-        EXPANSION_MATCHES.set(EXPANSION_MATCHES.get() + 1);
-        let supplied: Vec<_> = self.entries.iter().map(ArgumentEntry::supplied).collect();
-        Cow::Owned(match_every_expansion(self.signature, &supplied))
+    /// The index of the argument that supplies the formal at `index`.
+    /// With forwarded `...`, keep only nonempty exact matches, as in
+    /// [`match_every_expansion()`]. Otherwise use the original match.
+    pub(crate) fn settled_argument(&self, index: usize) -> Option<usize> {
+        let argument = self.matches.formal_argument(index)?;
+        let has_value = self.entries[argument].value().is_some();
+        (!self.forwards_dots() ||
+            holds_for_every_expansion(self.matches.arguments[argument], has_value))
+        .then_some(argument)
     }
 
     /// Whether a named argument may match a formal other than the one this
@@ -1930,6 +1931,14 @@ mod tests {
                 ),
                 (*function_source, *call_source, *expected, *rejected, *first)
             );
+
+            let matched = match_arguments(&signature, &call(call_source));
+            for index in 0..signature.formals().len() {
+                assert_eq!(
+                    (*call_source, index, matched.settled_argument(index)),
+                    (*call_source, index, map.formal_argument(index))
+                );
+            }
         }
     }
 

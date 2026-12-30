@@ -296,6 +296,13 @@ fn get_function_beside_dots_needs_an_exact_environment() {
             "what = ^\"g\", args = list(), envir = globalenv(), ...",
             L::None,
         ),
+        // R drops the name `envir` when it calls the getter `do.call()`,
+        // so the dots can supply a different environment.
+        (
+            "e <- environment()",
+            "envir = e, what = ^\"g\", args = list(), ...)[2] <- c(1",
+            L::None,
+        ),
         (
             "environment <- function() outer",
             "what = ^\"g\", args = list(), envir = environment()",

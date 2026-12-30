@@ -3,8 +3,6 @@
 //! the arguments go. Each operation of the declaration reads its operands through
 //! it (see `operations.rs`).
 
-use std::borrow::Cow;
-
 use aether_syntax::AnyRExpression;
 use aether_syntax::AnyRValue;
 use aether_syntax::RCall;
@@ -27,12 +25,12 @@ use crate::effects::operand::SyntaxReader;
 use crate::effects::CallEnv;
 use crate::effects::DeclarationTable;
 use crate::effects::ResolvedArgumentEffect;
+use crate::replacement::is_modified;
 use crate::semantic_index::EvalEnv;
 use crate::semantic_index::EvalTiming;
 use crate::semantic_index::UseKind;
 use crate::signature::match_arguments;
 use crate::signature::match_arguments_by_position;
-use crate::signature::ArgumentMap;
 use crate::signature::ArgumentMatch;
 use crate::signature::MatchKind;
 use crate::signature::MatchedArgument;
@@ -45,6 +43,9 @@ pub struct CallMatch<'a> {
     pub(crate) declaration: &'a Declaration,
     pub(crate) matched: MatchedArguments<'a>,
     placement: Placement,
+    /// Whether Oak can rely on exact names before checking individual
+    /// arguments. Forwarded `...` alone doesn't rule them out.
+    exact_names_hold: bool,
 }
 
 /// How far the match places the arguments as R does.
@@ -444,13 +445,11 @@ impl<'a> CallMatch<'a> {
         // as `c()`, evaluates every argument of a call that a closure with
         // its signature would reject, and then fails.
         let rejected = matched.is_rejected();
+        let exact_names_hold =
+            !rejected && !matched.has_unplaced_input() && !matched.has_unplaced_name();
         let placement = if rejected && !declaration.matches_after_evaluation() {
             Placement::Rejected
-        } else if rejected ||
-            matched.has_unplaced_input() ||
-            matched.forwards_dots() ||
-            matched.has_unplaced_name()
-        {
+        } else if !exact_names_hold || matched.forwards_dots() {
             Placement::Uncertain
         } else {
             Placement::Certain
@@ -460,6 +459,7 @@ impl<'a> CallMatch<'a> {
             declaration,
             matched,
             placement,
+            exact_names_hold,
         }
     }
 
@@ -503,20 +503,14 @@ impl<'a> CallMatch<'a> {
     ) -> impl Iterator<Item = ArgumentUses> + '_ {
         let lookups: SmallVec<[_; 2]> = match self.is_rejected() {
             true => SmallVec::new(),
-            false => {
-                let settled = self.settled_matches();
-                self.declaration
-                    .lookup_operations()
-                    .map(|(formal, lookup)| {
-                        let reads_caller = frames.reads_caller(self, lookup);
-                        let supplier = settled
-                            .as_deref()
-                            .filter(|settled| reads_caller && self.settles_envir(lookup, settled))
-                            .and_then(|settled| settled.formal_argument(formal.index()));
-                        (formal, lookup.kind(), supplier)
-                    })
-                    .collect()
-            },
+            false => self
+                .declaration
+                .lookup_operations()
+                .map(|(formal, lookup)| {
+                    let is_proven = frames.reads_caller(self, lookup) && self.settles_envir(lookup);
+                    (formal, lookup.kind(), is_proven)
+                })
+                .collect(),
         };
         self.matched
             .arguments()
@@ -527,14 +521,14 @@ impl<'a> CallMatch<'a> {
                 let Some(value) = argument.value else {
                     return uses;
                 };
-                for &(formal, lookup, supplier) in &lookups {
+                for &(formal, lookup, is_proven) in &lookups {
                     if !self.could_reach(argument, *matched, formal) {
                         continue;
                     }
                     let Some(usage) = argument_use(value, lookup) else {
                         continue;
                     };
-                    let proven = supplier == Some(index);
+                    let proven = is_proven && self.settles(index, formal);
                     match uses.iter_mut().find(|(known, _)| *known == usage) {
                         Some((_, known_proven)) => *known_proven |= proven,
                         None => uses.push((usage, proven)),
@@ -544,24 +538,23 @@ impl<'a> CallMatch<'a> {
             })
     }
 
-    /// The matches Oak can establish for every expansion of `...` that R
-    /// accepts. Return `None` if the match rejects the call or leaves a
-    /// pipe input or argument name unplaced.
-    fn settled_matches(&self) -> Option<Cow<'_, ArgumentMap>> {
-        let matched = &self.matched;
-        let settled = self.placement == Placement::Certain ||
-            (matched.forwards_dots() &&
-                !matched.is_rejected() &&
-                !matched.has_unplaced_input() &&
-                !matched.has_unplaced_name());
-        settled.then(|| matched.matches_every_expansion())
+    /// Whether Oak can rely on the argument at `index` to supply `formal` for
+    /// every expansion of `...` that R accepts.
+    fn settles(&self, index: usize, formal: FormalRef) -> bool {
+        // In `h(FUN = f, ...)[2] <- v`, R drops the name `FUN` when it
+        // calls the getter `h()`, so `f` matches by position.
+        self.exact_names_hold &&
+            self.matched.settled_argument(formal.index()) == Some(index) &&
+            !(index == 0 &&
+                self.matched.forwards_dots() &&
+                is_modified(&AnyRExpression::from(self.call.clone())))
     }
 
     /// Whether the environment that [`LookupFrames::reads_caller()`] finds
     /// holds for every expansion. In `do.call(what = "g", args = list(), ...)`,
     /// that check reads the default `parent.frame()`, but the dots can supply
     /// another `envir`.
-    fn settles_envir(&self, lookup: &LookupOperation, settled: &ArgumentMap) -> bool {
+    fn settles_envir(&self, lookup: &LookupOperation) -> bool {
         let LookupOperation::GetFunction {
             envir: Some(LookupEnvir::Operand(envir)),
         } = lookup
@@ -572,7 +565,10 @@ impl<'a> CallMatch<'a> {
             return true;
         }
         match envir {
-            Operand::Hole(Hole::Force(formal)) => settled.formal_argument(formal.index()).is_some(),
+            Operand::Hole(Hole::Force(formal)) => self
+                .matched
+                .settled_argument(formal.index())
+                .is_some_and(|index| self.settles(index, *formal)),
             Operand::Hole(Hole::Environment(EnvOperand::Operation(_))) => true,
             _ => false,
         }
@@ -658,7 +654,6 @@ mod tests {
     use crate::semantic_index::UseKind;
     use crate::semantic_index::UseKind::Function;
     use crate::semantic_index::UseKind::Value;
-    use crate::signature::EXPANSION_MATCHES;
     use crate::stubs::bundled_declarations;
     use crate::stubs::parse_stub;
 
@@ -889,6 +884,9 @@ mod tests {
         let apply = &[Some(APPLY)][..];
         let no_dots = &[Some("function(X, FUN) declare(oak({ MatchFun(.(FUN)) }))")][..];
         let do_call = &[Some(DO_CALL)][..];
+        let vapply = &[Some(
+            "function(X, FUN, FUN.VALUE, ...) declare(oak({ MatchFun(.(FUN)) }))",
+        )][..];
         let kronecker = &[Some(
             "function(X, Y, FUN, ...) declare(oak({ if (.(is.character(FUN))) GetFunction(.(FUN), envir = .(asNamespace(\"base\"))) }))",
         )][..];
@@ -948,11 +946,65 @@ mod tests {
             // R rejects the call for every expansion.
             (apply, r#"h(1, FUN = "f", FUN = paste, ...)"#, &[], &[]),
             (no_dots, r#"h(FUN = "f", size = 1, ...)"#, &[], &[]),
-            // Oak can't place a name on the splice itself, so it relies on
-            // no other match in the call.
+            // R ignores the name `FUN` on `FUN = ...`.
             (apply, r#"h(1, "f", FUN = ...)"#, string, &[]),
             (apply, "h(1, FUN = `...`)", &[], &[]),
+            (apply, r#"h(1, FUN = "f", FUN = ...)"#, string, published),
+            // Without a `...` formal, Oak treats `X = ...` as an unplaced
+            // name and withholds the lookup. R ignores `X`, so `"f"` still
+            // supplies `FUN` whenever R accepts the call.
             (no_dots, r#"h(FUN = "f", X = ...)"#, string, &[]),
+            // R rejects the first call even if the dots supply `quote`,
+            // because `q` and `qu` are then unused. Oak misses the rejection.
+            // In the second call, an exact `FUN.VALUE` in the dots lets
+            // `FUN.V` and `FUN.VA` go to the `...` formal.
+            (
+                do_call,
+                r#"h(what = "f", args = list(), envir = environment(), q = TRUE, qu = FALSE, ...)"#,
+                string,
+                published,
+            ),
+            (
+                vapply,
+                r#"h(1, FUN = "f", FUN.V = 1, FUN.VA = 2, ...)"#,
+                string,
+                published,
+            ),
+            // R drops the first argument's name when it calls the getter.
+            // Oak withholds the lookup if that name is `FUN` or `envir`.
+            (apply, "h(FUN = f, ...)[2] <- 1", &[("f", Function)], &[]),
+            (apply, "names(h(FUN = f, ...)) <- 1", &[("f", Function)], &[
+            ]),
+            (apply, "`<-`(h(FUN = f, ...)[2], 1)", &[("f", Function)], &[
+            ]),
+            (
+                apply,
+                "f |> h(FUN = _, ...) |> names() <- 1",
+                &[("f", Function)],
+                &[],
+            ),
+            (
+                do_call,
+                r#"h(envir = environment(), what = "f", args = list(), ...)[2] <- 1"#,
+                string,
+                &[],
+            ),
+            // The other exact names still hold.
+            (apply, r#"h(x, FUN = "f", ...)[2] <- 1"#, string, published),
+            (
+                apply,
+                r#"x |> h(FUN = "f", ...) |> names() <- 1"#,
+                string,
+                published,
+            ),
+            (
+                do_call,
+                r#"h(x, what = "f", envir = environment(), ...)[2] <- 1"#,
+                string,
+                published,
+            ),
+            // `h()` computes the index, so R keeps its first argument's name.
+            (apply, r#"x[h(FUN = "f", ...)] <- 1"#, string, published),
             // Oak can place these `|>` inputs, but not the inputs to `%>%`.
             (apply, r#"xs |> h(FUN = "f", ...)"#, string, published),
             (apply, r#""f" |> h(1, FUN = _, ...)"#, string, published),
@@ -1092,30 +1144,6 @@ mod tests {
         assert_eq!(mismatches, Vec::<String>::new());
     }
 
-    /// When forwarded `...` is the only uncertainty in argument placement,
-    /// Oak matches each candidate with declared lookups a second time,
-    /// once per candidate rather than once per lookup.
-    #[test]
-    fn dots_alone_match_a_candidate_with_lookups_again() {
-        let two_lookups = "function(f, g, ...) declare(oak({ MatchFun(.(f)); MatchFun(.(g)) }))";
-        let none = "function(FUN, ...) declare(oak({ Attach(.(FUN)) }))";
-        for (declarations, source, expected) in [
-            (&[Some(APPLY)][..], r#"h(1, FUN = "f", ...)"#, 1),
-            (&[Some(two_lookups)], r#"h(f = "f", g = "g", ..., ...)"#, 1),
-            (&[Some(APPLY), Some(two_lookups)], r#"h(f = "f", ...)"#, 2),
-            (&[Some(APPLY), None], r#"h(1, FUN = "f", ...)"#, 1),
-            (&[Some(APPLY)], r#"h(1, FUN = "f")"#, 0),
-            (&[Some(APPLY)], r#"h(1, FUN = "f", FUN = "g", ...)"#, 0),
-            (&[Some(APPLY)], r#"xs %>% h(FUN = "f", ...)"#, 0),
-            (&[Some(none)], r#"h(FUN = "f", ...)"#, 0),
-            (&[None], r#"h(FUN = "f", ...)"#, 0),
-        ] {
-            EXPANSION_MATCHES.set(0);
-            joined_uses(declarations, source);
-            assert_eq!((source, EXPANSION_MATCHES.get()), (source, expected));
-        }
-    }
-
     /// The probed names and their use kinds, then the published sites.
     /// A site's flag is `true` if only some candidates prove the lookup.
     type Uses = (Vec<(String, UseKind)>, Vec<(String, bool)>);
@@ -1203,6 +1231,27 @@ mod tests {
                 })
                 .collect();
             assert_eq!(actual, *expected);
+        }
+    }
+
+    /// `c()` evaluates its arguments before it rejects the call, so its match
+    /// is uncertain where that of a closure is rejected.
+    #[test]
+    fn a_primitive_rejects_a_call_after_evaluating_it() {
+        for (name, source, expected) in [
+            ("c", "h(1, recursive = TRUE)", Placement::Certain),
+            (
+                "c",
+                "h(1, recursive = TRUE, recursive = TRUE)",
+                Placement::Uncertain,
+            ),
+            ("lapply", "h(1, FUN = f, FUN = f)", Placement::Rejected),
+        ] {
+            let Some(declaration) = bundled_declarations().lookup_declaration("base", name) else {
+                panic!("Missing declaration for {name}")
+            };
+            let placement = CallMatch::new(declaration, &call_to_h(source)).placement();
+            assert_eq!((source, placement), (source, expected));
         }
     }
 

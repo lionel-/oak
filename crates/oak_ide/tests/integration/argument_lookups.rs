@@ -34,8 +34,12 @@ use self::From::Mark;
 use self::From::Pkg;
 use self::KnownGap::CharacterOnlyAttach;
 use self::KnownGap::DirectMatchFun;
+use self::KnownGap::DirectMatchFunString;
 use self::KnownGap::DoCallEnvir;
+use self::KnownGap::GetterFirstName;
 use self::KnownGap::KroneckerFrame;
+use self::KnownGap::OuterProduct;
+use self::KnownGap::RejectedPartialNames;
 use self::KnownGap::UncoveredSkipOverRefusal;
 use self::KnownGap::VectorizeFrame;
 use crate::support::default_package;
@@ -83,6 +87,8 @@ const BASE_EXPORTS: &[&str] = &[
     "environment",
     "kronecker",
     "Vectorize",
+    "outer",
+    "vapply",
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -109,6 +115,24 @@ enum KnownGap {
     /// searches any frame. `MatchFun` describes `match.fun()` as called by a
     /// mapper such as `lapply()`, so Oak looks the function up anyway.
     DirectMatchFun,
+    /// In `f()`, a direct call to `match.fun("g")` starts the lookup in
+    /// the caller of `f()`. Oak starts in `f()`, as `lapply(1, "g")` does,
+    /// so renaming a local `g` also changes the string.
+    DirectMatchFunString,
+    /// `base::outer(2, 3, FUN = "*")` multiplies without looking up `"*"`.
+    /// Oak links the string to the user's `*` function. Renaming it to `g`
+    /// changes the string to `"g"`, so `outer()` calls `g()` instead.
+    OuterProduct,
+    /// In `lapply(FUN = g, h)[2] <- 1`, R drops the name `FUN` when it
+    /// calls `lapply()`, so `g` supplies `X` and `h` supplies `FUN`.
+    /// Oak keeps the name and links the local value of `g` to an unrelated
+    /// outer function `g()`.
+    GetterFirstName,
+    /// In `do.call("g", list(), q = TRUE, qu = FALSE, ...)`, `q` and `qu` both
+    /// abbreviate `quote`. If the dots contain `quote`, both are unused. R
+    /// rejects the call either way, but Oak detects this only without dots
+    /// (see `ArgumentMap::is_rejected()`).
+    RejectedPartialNames,
     /// `base::kronecker()` calls `.kronecker()`, which passes `FUN` to
     /// `outer()`, whose `match.fun()` looks a string up from `.kronecker()`'s
     /// frame, enclosed by namespace:base and then the global environment.
@@ -854,6 +878,130 @@ fn a_positional_string_beside_dots_is_a_known_gap() {
             }
         }
     }
+}
+
+/// In `lapply(FUN = width, ...)[2] <- 1`, R drops the name `FUN` when
+/// it calls `lapply()`. The assignment modifies the local `width`, so
+/// renaming it must leave the outer `width()` alone.
+#[test]
+fn the_first_argument_of_a_replacement_beside_dots() {
+    for dots in DOTS {
+        for call in [
+            format!("lapply(FUN = ^width, {dots})[2] <- 1"),
+            format!("names(lapply(FUN = ^width, {dots})) <- 1"),
+            format!("^width |> lapply(FUN = _, {dots}) |> names() <- 1"),
+        ] {
+            check_getter(&call, |probe, _| probe);
+        }
+    }
+    check_getter("lapply(FUN = ^width, identity)[2] <- 1", |probe, today| {
+        probe.today(GetterFirstName, today)
+    });
+}
+
+fn check_getter(call: &str, adjust: impl Fn(Probe, &'static [&'static str]) -> Probe) {
+    let code =
+        format!("^width <- function(x) x; f <- function(...) {{ ^width <- 4; {call}; ^width }}");
+    let all = &["^0=>g", "^1=>g", "^2=>g", "^3=>g"];
+    let local = &["^1=>g", "^2=>g", "^3=>g"];
+    let probes = [
+        adjust(rename_to(Mark(0), "g", &["^0=>g"]), all),
+        adjust(rename_to(Mark(1), "g", local), all),
+        adjust(rename_to(Mark(3), "g", local), all),
+    ];
+    for (context, main, loader) in contexts(&code) {
+        check(&main, loader, &probes, &format!("{code} [{context}]"));
+    }
+}
+
+/// The getter keeps the name `FUN` after the first argument. In
+/// `lapply(x, FUN = 'target') <- 9`, R calls only the setter
+/// `` `lapply<-`() ``, so the declaration for `lapply()` doesn't apply.
+#[test]
+fn other_function_arguments_near_an_assignment() {
+    for dots in ["", ", ...", ", `...`"] {
+        for (call, is_looked_up) in [
+            (format!("lapply(x, FUN = ^'target'{dots})[2] <- 1"), true),
+            (
+                format!("x |> lapply(FUN = ^'target'{dots}) |> names() <- 1"),
+                true,
+            ),
+            (format!("x[lapply(FUN = ^'target', 1{dots})] <- 1"), true),
+            (format!("lapply(x, FUN = ^'target'{dots}) <- 9"), false),
+        ] {
+            let code = format!("^target <- function(x) x; f <- function(...) {{ x <- 1; {call} }}");
+            let probes = match is_looked_up {
+                true => helper_lookup(),
+                false => vec![
+                    goto(Mark(1), &[]),
+                    refs(Mark(0), &["^0"]),
+                    rename_to(Mark(0), "g", &["^0=>g"]),
+                ],
+            };
+            for (context, main, loader) in contexts(&code) {
+                check(&main, loader, &probes, &format!("{code} [{context}]"));
+            }
+        }
+        let code = format!(
+            "^target <- function(x) x; f <- function(...) {{ x <- 1; ^target <- 4; lapply(x, FUN = ^target{dots}) <- 9 }}"
+        );
+        let probes = [
+            goto(Mark(2), &["^1"]),
+            rename_to(Mark(0), "g", &["^0=>g"]),
+            rename_to(Mark(1), "g", &["^1=>g", "^2=>g"]),
+        ];
+        for (context, main, loader) in contexts(&code) {
+            check(&main, loader, &probes, &format!("{code} [{context}]"));
+        }
+    }
+}
+
+/// The declarations for `match.fun()` and `outer()` both use `MatchFun()`.
+/// In these calls, R starts the lookup in a different frame or skips it.
+#[test]
+fn strings_that_a_declaration_describes_wrongly() {
+    for dots in ["", ", ...", ", `...`"] {
+        for (code, gap, binding) in [
+            (
+                format!("f <- function(...) {{ ^target <- function(x) x; match.fun(FUN = ^'target'{dots})(1) }}"),
+                DirectMatchFunString,
+                "target",
+            ),
+            (
+                format!("^`*` <- function(a, b) 999; f <- function(...) outer(2, 3, FUN = ^'*'{dots})"),
+                OuterProduct,
+                "`*`",
+            ),
+        ] {
+            let probes = [
+                goto(Mark(1), &[]).today(gap, &["^0"]),
+                refs(Mark(0), &["^0"]).today(gap, &["^0", "^1"]),
+                rename_to(Mark(0), "g", &["^0=>g"]).today(gap, &["^0=>g", "^1=>'g'"]),
+                rename_to(Mark(1), "g", REFUSED).today(gap, &["^0=>g", "^1=>'g'"]),
+            ];
+            check(&code, None, &probes, &format!("{code} [{binding}]"));
+        }
+    }
+}
+
+/// `do.call()` rejects every expansion. In `vapply()`, an exact
+/// `FUN.VALUE` in the dots sends `FUN.V` and `FUN.VA` to `...`, so
+/// argument matching succeeds and `vapply()` looks up `"target"`.
+#[test]
+fn competing_partial_names_beside_dots() {
+    for (dots, today) in [("", None), (", ...", Some(&["^0=>g", "^1=>'g'"]))] {
+        let code = format!(
+            "^target <- identity; f <- function(...) do.call(what = ^'target', args = list(1), envir = environment(), q = TRUE, qu = FALSE{dots})"
+        );
+        let probe = rename_to(Mark(0), "g", &["^0=>g"]);
+        let probe = match today {
+            Some(today) => probe.today(RejectedPartialNames, today),
+            None => probe,
+        };
+        check(&code, None, &[probe], &code);
+    }
+    let code = "^target <- identity; f <- function(...) vapply(1, FUN = ^'target', FUN.V = 1, FUN.VA = 2, ...)";
+    check(code, None, &helper_lookup(), code);
 }
 
 /// Renaming the parameter `width` must also edit the argument name in
