@@ -20,7 +20,9 @@ use crate::FileRange;
 /// The name counts for each function the call may run. If the match depends
 /// on an unknown `...`, Oak checks only necessary conditions.
 ///
-/// A search can't start from an argument name.
+/// A search can't start from an argument name. Oak doesn't follow S3
+/// dispatch, so a search from a method's parameter misses argument names
+/// in calls to the generic.
 ///
 /// See [`SemanticModel::references_at()`].
 pub fn find_references(

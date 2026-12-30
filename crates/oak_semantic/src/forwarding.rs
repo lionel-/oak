@@ -121,9 +121,10 @@ pub enum Unresolved {
     /// The outer call passes on a `...` of its own. [`CallMatches::matches()`]
     /// keeps only the matches of written names that hold for every expansion
     /// (see [`match_every_expansion()`]). If Oak can't tell whether the wrapper
-    /// passes an argument on, the receiver's arguments leave it out. Only
-    /// [`CallComparison::with_open_dots()`] includes such an argument, as a
-    /// possibility.
+    /// passes an argument on, the receiver match omits it.
+    /// [`CallComparison::with_open_dots()`] includes it as a possibility,
+    /// unlike [`CallComparison::for_every_expansion()`]. Find References
+    /// can still report its name.
     ForwardedDots,
     /// The `...` may not be the parameter of the wrapper (see
     /// [`DotsSite::is_bound`]), so the arguments aren't expanded.
@@ -494,7 +495,9 @@ impl<'db> Callee<'db> {
     }
 
     /// Whether `function` is this callee or a possible receiver at one of
-    /// its forwarding sites. This doesn't require an argument match.
+    /// its forwarding sites. This check neither matches arguments nor
+    /// requires the call head to identify the function directly (see
+    /// [`CallHead::identifies()`]).
     fn may_run(&self, function: FunctionId<'db>) -> bool {
         self.function == function ||
             self.sites
@@ -679,9 +682,16 @@ impl<'db> CallMatches<'db> {
     /// as the outer call to find what `w` may select.
     ///
     /// Oak skips argument matching if none of the requested functions is a
-    /// possible callee or receiver. Otherwise, each call to a wrapper can
-    /// require matching arguments at every forwarding site, so a search takes
-    /// time proportional to the number of calls times the number of sites.
+    /// possible callee or receiver. For example, `h(1, width = 2)[1] <- 3`
+    /// can pass this check for `h()` but contributes no names because the
+    /// assignment modifies the call.
+    ///
+    /// Even a failed check can scan every forwarding site of a wrapper.
+    /// If a match needs an exact name from the outer `...`, Oak may also
+    /// scan the name uses in the call's scope and collect the parameter
+    /// names of the function that supplies `...`. Repeating these scans
+    /// for many calls in one function can make the search quadratic in
+    /// the size of that function.
     pub(crate) fn possible_names(
         &self,
         parameters: &[(FunctionId<'db>, usize)],
@@ -690,14 +700,14 @@ impl<'db> CallMatches<'db> {
             .iter()
             .any(|(function, _)| self.callees.iter().any(|callee| callee.may_run(*function)));
         match is_reached {
-            true => self.names_matching(parameters),
+            true => self.possible_names_without_reachability_check(parameters),
             false => Vec::new(),
         }
     }
 
     /// Like [`Self::possible_names()`], but without the preliminary check
     /// for a possible callee or receiver.
-    pub(crate) fn names_matching(
+    pub(crate) fn possible_names_without_reachability_check(
         &self,
         parameters: &[(FunctionId<'db>, usize)],
     ) -> Vec<NameMatch<'db>> {

@@ -177,6 +177,14 @@ impl Signature {
         self.formals.iter().position(|formal| formal.name() == name)
     }
 
+    /// Unlike [`Self::position()`], this skips the formal `...`. In
+    /// `f(... = 1)`, the argument name `...` has no exact match, but it
+    /// can abbreviate a formal such as `...arg`.
+    fn exact_match(&self, name: &str) -> Option<usize> {
+        let mut formals = self.formals.iter();
+        formals.position(|formal| !formal.is_dots() && formal.name() == name)
+    }
+
     /// This signature with the formal at `index` called `name`. `None` when
     /// there is no such formal.
     pub fn with_formal_name(&self, index: usize, name: &str) -> Option<Self> {
@@ -494,10 +502,7 @@ pub fn match_supplied(signature: &Signature, supplied: &[SuppliedArgument<'_>]) 
         let SuppliedArgument::Named { name, empty } = supplied else {
             continue;
         };
-        let Some(index) = formals
-            .iter()
-            .position(|formal| *formal != "..." && formal == name)
-        else {
+        let Some(index) = signature.exact_match(name) else {
             continue;
         };
         arguments[argument] = match by_formal[index] {

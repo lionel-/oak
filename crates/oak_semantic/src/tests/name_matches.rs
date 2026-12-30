@@ -45,7 +45,10 @@ fn names(source: &str, outer: &str) -> [Vec<String>; 2] {
             .copied()
             .collect();
         assert_eq!(answer.possible_names(&[*parameter]), expected);
-        assert_eq!(answer.names_matching(&[*parameter]), expected);
+        assert_eq!(
+            answer.possible_names_without_reachability_check(&[*parameter]),
+            expected
+        );
     }
     let show = |name: NameMatch<'_>| {
         let mut definitions = file

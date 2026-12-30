@@ -950,6 +950,41 @@ fn test_argument_names_beside_dots() {
     check_callers("width", &["relay <- function(...) h(@w@ = 10, 2, ...)"]);
 }
 
+/// In `h(... = 1, ...)`, the first `...` is an argument name that can
+/// abbreviate `...arg`. The second forwards arguments.
+#[test]
+fn test_argument_names_spelled_as_dots() {
+    let relay = "relay <- function(...) h(...)";
+    let check = |formals: &str, calls: &str| {
+        check_marked(&format!("h <- function({formals}) @...arg@\n{calls}\n"));
+    };
+    for calls in [
+        "h(@...@ = 1)",
+        "pick <- function(...) h(@...@ = 1, ...)",
+        &format!("{relay}\nrelay(@...@ = 1)"),
+        &format!("{relay}\npick <- function(...) relay(@...@ = 1, ...)"),
+    ] {
+        check("@...arg@ = 0, ...", calls);
+    }
+    // After the dots, only the exact name matches.
+    for calls in [
+        "h(... = 1); h(@...arg@ = 1)",
+        "pick <- function(...) h(... = 1, ...)",
+        &format!("{relay}\npick <- function(...) relay(... = 1, ...)"),
+    ] {
+        check("..., @...arg@ = 9", calls);
+    }
+}
+
+/// S3 dispatch is a known gap. A search from `width` in `h.default()`
+/// should also find `w` in `h(w = 1)`. R passes the argument on to
+/// `h.default()`, but the type of the call head identifies only `h()`.
+#[test]
+fn test_argument_names_from_an_s3_method() {
+    check_marked("h <- function(@width@, ...) { @width@; UseMethod('h') }\nh.default <- function(width, ...) width\nh(@w@ = 1)\n");
+    check_marked("h <- function(width, ...) { width; UseMethod('h') }\nh.default <- function(@width@, ...) @width@\nh(w = 1)\n");
+}
+
 /// Known gap: in the last row, Oak lists `width` in `outer(width = 10)`. The
 /// right answer leaves it out: R gives `outer(width = 10)()` the value 0,
 /// because the default of `x` reads the `...` of the inner function. The index

@@ -22,11 +22,13 @@ use super::SuppliedArgument;
 /// `weight`. [`match_every_expansion()`] leaves such a name
 /// [`ArgumentMatch::Unknown`].
 ///
+/// For `w` to select `width`, no exact name can take `width`, and an
+/// exact name must take `weight`. If a wrapper forwards `w`, Oak also
+/// checks which arguments must reach the receiver along with `w`.
+///
 /// These conditions are necessary but not sufficient. For example, Oak
 /// doesn't check whether enough parameters remain for positional arguments.
 /// A name can therefore count even when R rejects every expansion.
-///
-/// Every signature must be complete.
 pub struct DotsDependentNames<'w, 'a> {
     arguments: Vec<Argument<'w, 'a>>,
     /// Includes names that the wrapper forwards only under some conditions.
@@ -72,7 +74,7 @@ struct Forwarded<'a> {
     /// must supply exactly. [`Argument::arrives_with()`] uses it to test
     /// whether another name requires all of them too.
     /// `None` means the wrapper always forwards the argument.
-    needed: Option<&'a str>,
+    needed_prefix: Option<&'a str>,
     /// Whether the outer `...` may contain all these names.
     is_possible: OnceCell<bool>,
 }
@@ -126,7 +128,8 @@ impl<'w, 'a> DotsDependentNames<'w, 'a> {
     ///
     /// Excludes exact names that always reach the function, since
     /// [`match_every_expansion()`] already identifies them. Returns `None` for
-    /// `...` and for a slot outside the signature.
+    /// `...` or a slot outside the signature. An incomplete signature also
+    /// gives `None` because an unlisted parameter could take the name.
     ///
     /// At most one name qualifies. R rejects two abbreviations that compete for
     /// the same free parameter.
@@ -136,7 +139,7 @@ impl<'w, 'a> DotsDependentNames<'w, 'a> {
         slot: usize,
     ) -> Option<(usize, MatchKind)> {
         let parameter = signature.formals().get(slot)?;
-        if parameter.is_dots() {
+        if parameter.is_dots() || !signature.is_complete() {
             return None;
         }
         let parameter = parameter.name();
@@ -147,7 +150,7 @@ impl<'w, 'a> DotsDependentNames<'w, 'a> {
             false => MatchKind::Partial,
         };
         let is_ruled_out = match kind {
-            MatchKind::Exact => candidate.needed().is_none(),
+            MatchKind::Exact => candidate.needed_prefix().is_none(),
             // An exact name takes precedence over an abbreviation. Parameters
             // after `...` accept only exact names.
             _ => {
@@ -199,7 +202,7 @@ impl<'w, 'a> DotsDependentNames<'w, 'a> {
         let is_possible = needed.iter().all(|other| self.can_supply(other)) &&
             needed.iter().all(|other| (self.dots.may_contain)(other)) &&
             self.wrapper
-                .is_none_or(|wrapper| wrapper.may_forward(outer, name));
+                .is_none_or(|wrapper| wrapper.may_forward(outer));
         is_possible.then_some((outer, kind))
     }
 
@@ -218,7 +221,11 @@ impl<'w, 'a> DotsDependentNames<'w, 'a> {
     ) -> Option<&Argument<'w, 'a>> {
         let may_select = |name: &str| {
             // The exact name of another parameter doesn't abbreviate this one.
-            let is_other = || signature.position(name).is_some_and(|index| index != slot);
+            let is_other = || {
+                signature
+                    .exact_match(name)
+                    .is_some_and(|index| index != slot)
+            };
             !name.is_empty() && parameter.starts_with(name) && !is_other()
         };
         self.arguments
@@ -242,9 +249,10 @@ impl<'a> Argument<'_, 'a> {
         name_of(&self.supplied)
     }
 
-    /// See [`Forwarded::needed`].
-    fn needed(&self) -> Option<&'a str> {
-        self.forwarded.and_then(|forwarded| forwarded.needed)
+    /// The prefix from [`Forwarded::needed_prefix`]. `None` also covers
+    /// arguments written directly in the call to the receiver.
+    fn needed_prefix(&self) -> Option<&'a str> {
+        self.forwarded.and_then(|forwarded| forwarded.needed_prefix)
     }
 
     /// Whether this argument arrives whenever the outer argument `name` does.
@@ -257,7 +265,8 @@ impl<'a> Argument<'_, 'a> {
     /// with `w`. But `w` needs both `wider` and `work`, whose common prefix
     /// `w` doesn't start with `wi`.
     fn arrives_with(&self, name: &str) -> bool {
-        self.needed().is_none_or(|needed| needed.starts_with(name))
+        self.needed_prefix()
+            .is_none_or(|needed| needed.starts_with(name))
     }
 }
 
@@ -267,11 +276,18 @@ impl<'w, 'a> DotsWrapper<'w, 'a> {
     ///
     /// Returns `None` if Oak can establish that R rejects every expansion
     /// of the outer call. No forwarding site can then run.
+    ///
+    /// An incomplete wrapper signature also gives `None`. An unlisted
+    /// parameter could take an argument that would otherwise reach the
+    /// receiver.
     pub fn new(
         signature: &'a Signature,
         outer: &'w [SuppliedArgument<'a>],
         may_contain: &'w dyn Fn(&str) -> bool,
     ) -> Option<Self> {
+        if !signature.is_complete() {
+            return None;
+        }
         let map = match_every_expansion(signature, outer);
         if map.is_rejected() {
             return None;
@@ -321,7 +337,7 @@ impl<'w, 'a> DotsWrapper<'w, 'a> {
         argument: &SuppliedArgument<'a>,
         matched: ArgumentMatch,
     ) -> Option<Forwarded<'a>> {
-        let needed = match (matched, argument) {
+        let needed_prefix = match (matched, argument) {
             (ArgumentMatch::Dots, _) => None,
             (ArgumentMatch::Unknown, SuppliedArgument::Named { name, .. })
                 if self.dots.is_spliced_once =>
@@ -333,7 +349,7 @@ impl<'w, 'a> DotsWrapper<'w, 'a> {
             _ => return None,
         };
         Some(Forwarded {
-            needed,
+            needed_prefix,
             is_possible: OnceCell::new(),
         })
     }
@@ -346,14 +362,15 @@ impl<'w, 'a> DotsWrapper<'w, 'a> {
     }
 
     /// Whether the outer `...` may supply each exact name required to forward
-    /// the argument at `index`. `name` must be that argument's name because
-    /// the cache is keyed by `index` alone.
-    fn may_forward(&self, index: usize, name: &str) -> bool {
-        self.forwarded[index].as_ref().is_some_and(|forwarded| {
-            *forwarded
-                .is_possible
-                .get_or_init(|| self.needed_for(name).all(self.dots.may_contain))
-        })
+    /// the named argument at `index` in the outer call.
+    fn may_forward(&self, index: usize) -> bool {
+        let (Some(forwarded), Some(name)) = (&self.forwarded[index], name_of(&self.outer[index]))
+        else {
+            return false;
+        };
+        *forwarded
+            .is_possible
+            .get_or_init(|| self.needed_for(name).all(self.dots.may_contain))
     }
 }
 
@@ -562,6 +579,9 @@ mod tests {
             ("...", "w= ...", "wa ...", "= ...", &[]),
             // Not even an argument named `...` selects the receiver's `...`.
             ("...a ...", "...", "wa ...", "...= ...", &[]),
+            // The name `...` can abbreviate `...a` only before the dots.
+            ("...", "...", "...a ...", "...= ...", &[(0, 0)]),
+            ("...", "...", "... ...a", "...= ...", &[]),
             // An exact `wa` leaves `w` unused. `wb` matches no parameter.
             ("was wbs ...", "w= ...", "wa", "wa= wb= ...", &[]),
             // The wrapper needs only `was` to forward `wa`, but needs both
@@ -582,6 +602,28 @@ mod tests {
             let listed: Vec<_> = route.listed(&arguments(outer), &[]).into_iter().collect();
             assert_eq!((outer, listed.as_slice()), (outer, *expected));
         }
+    }
+
+    /// An unlisted parameter named `w` could take `w` instead of letting
+    /// it abbreviate `wa` or pass through the wrapper.
+    #[test]
+    fn an_incomplete_signature_matches_nothing() {
+        let (complete, incomplete) = (signature("wa ..."), signature("wa ...").into_prefix());
+        let (outer, site) = (arguments("w= ..."), arguments("..."));
+        let may_contain = |_: &str| true;
+
+        let direct = DotsDependentNames::of_outer_call(&outer, &may_contain);
+        let partial = Some((0, MatchKind::Partial));
+        assert_eq!(direct.possible_match_for(&complete, 0), partial);
+        assert_eq!(direct.possible_match_for(&incomplete, 0), None);
+
+        let forwards_all = signature("...");
+        let wrapper = DotsWrapper::new(&forwards_all, &outer, &may_contain).unwrap();
+        let names = wrapper.names_at(&site);
+        assert_eq!(names.possible_match_for(&complete, 0), partial);
+        assert_eq!(names.possible_match_for(&incomplete, 0), None);
+        let incomplete = forwards_all.into_prefix();
+        assert!(DotsWrapper::new(&incomplete, &outer, &may_contain).is_none());
     }
 
     /// Every match found by expanding `...` on this grid must also appear
@@ -642,6 +684,35 @@ mod tests {
             .collect();
         let contents: Vec<_> = contents.iter().map(|names| arguments(names)).collect();
 
+        check_grid(&receivers, &wrappers, &sites, &calls, &contents, &[
+            "wa", "wb",
+        ]);
+    }
+
+    /// In `h(... = 1, ...)`, the first `...` can abbreviate `...a`.
+    /// The second can supply another argument named `...`.
+    #[test]
+    fn no_match_is_missed_for_an_argument_named_dots() {
+        let receivers = ["...a", "...a ...", "... ...a", "...a ...b ..."].map(signature);
+        let wrappers = ["...", "...a ...", "...b ...", "... ...a"].map(signature);
+        let sites = ["...", "...= ...", "... ...="].map(arguments);
+        let calls = ["...= ...", "... ...=", "...a= ...= ...", "...=? 1 ..."].map(arguments);
+        let contents = ["", "...a=", "...b=", "...a= ...b=", "...=", "...a= ...="].map(arguments);
+        check_grid(&receivers, &wrappers, &sites, &calls, &contents, &[
+            "...a", "...b",
+        ]);
+    }
+
+    /// Checks each receiver directly and through each wrapper at each site.
+    /// Each name in `absent` is excluded from the outer `...` in turn.
+    fn check_grid(
+        receivers: &[Signature],
+        wrappers: &[Signature],
+        sites: &[Vec<SuppliedArgument<'_>>],
+        calls: &[Vec<SuppliedArgument<'_>>],
+        contents: &[Vec<SuppliedArgument<'_>>],
+        absent: &[&str],
+    ) {
         let routes = wrappers.iter().flat_map(|wrapper| {
             sites
                 .iter()
@@ -649,13 +720,13 @@ mod tests {
         });
         let mut found = 0;
         for wrapper in routes.chain([None]) {
-            for receiver in &receivers {
+            for receiver in receivers {
                 let route = Route { wrapper, receiver };
-                for outer in &calls {
-                    for absent in [None, Some("wa"), Some("wb")] {
+                for outer in calls {
+                    for absent in absent.iter().copied().map(Some).chain([None]) {
                         let listed = route.listed(outer, absent.as_slice());
                         let is_absent = |argument: &SuppliedArgument<'_>| matches!(argument, SuppliedArgument::Named { name, .. } if absent == Some(*name));
-                        for contents in &contents {
+                        for contents in contents {
                             if contents.iter().any(is_absent) {
                                 continue;
                             }
