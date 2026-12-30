@@ -471,6 +471,30 @@ pub const PROGRAMS: &[Program] = &[
         ),
     },
     Program {
+        label: "`delayedAssign()` in another environment",
+        place: Place::Script,
+        template: "size <- 4\nh <- function(~@) {\n  delayedAssign(\"x\", ^size, eval.env = globalenv())\n  x\n}\nh(5)\n",
+        answer: Answer::NeedlessRefusal(
+            "Oak doesn't use `eval.env` to look up names in the delayed expression",
+        ),
+    },
+    Program {
+        label: "call to `<-` by name",
+        place: Place::Script,
+        template: "h <- function(~@) {\n  `<-`(size, 8)\n  ^size\n}\nh(5)\n",
+        answer: Answer::NeedlessRefusal(
+            "Oak doesn't record the assignment that the call makes",
+        ),
+    },
+    Program {
+        label: "`on.exit()` before a write",
+        place: Place::Script,
+        template: "h <- function(@) {\n  on.exit(print(^@))\n  ~size <- 8\n  invisible()\n}\nh(5)\n",
+        answer: Answer::KnownLimit(
+            "Oak can't tell that the later write runs before the exit expression",
+        ),
+    },
+    Program {
         label: "column in `subset()`",
         place: Place::Script,
         template: "h <- function(~@, df) subset(df, ^size > 2)\nh(5, data.frame(size = 1:3, check.names = FALSE))\n",

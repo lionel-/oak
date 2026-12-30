@@ -382,6 +382,9 @@ fn test_the_root_of_a_replacement_is_not_an_ordinary_read() {
         "h <- function(@) { '<<-'(size[1], 1); @ }",
         "h <- function(@) { base::`<<-`(names(size), 'a'); @ }",
         "h <- function(@) { `<-`(size[1], 1); 1 }",
+        // Oak records no definition for `` `<-`(size, 8) ``, so it misses
+        // the capture of `@`. The rename makes `h(5)` return 8 instead of 5.
+        "h <- function(@) { `<-`(size, 8); @ }",
         "h <- function(~@) { x[^size] <- 1 }",
         "h <- function(~@) { x[^size] <<- 1 }",
         "h <- function(~@) { size[^size] <- 1 }",
@@ -439,10 +442,6 @@ fn test_a_read_in_a_default_considers_every_write_of_its_function() {
         "h <- function(@, n = size) { for (size in 1:3) NULL; n }",
         "h <- function(@, n = size) { g <- function() size <<- 3; g(); n }",
         "h <- function(@) { f <- function(a = size, size = 8) a; f() }",
-        // Both the parameter and the assignments originally named `@`.
-        "h <- function(~@, n = ^size) { @ <- 3; n }",
-        "h <- function(~@, n = ^size) { if (p()) @ <- 3; n }",
-        "h <- function(@, a = { ~@ <- 1 }, n = ^size) n",
         // The assignment to `@` would capture the read of `size`, but
         // the assignment to `size` wouldn't.
         "h <- function(@, n = size) { @ <- 3; size <- 4; n }",
@@ -476,7 +475,43 @@ fn test_a_read_in_a_default_considers_every_write_of_its_function() {
             mismatches.push((template, actual, expected));
         }
     }
+    // Both writes originally named `@`. The index resolves the default
+    // only to the write marked `~`, but the capture check counts both,
+    // even when one follows `return()`.
+    for template in [
+        "h <- function(~@, n = ^size) { @ <- 3; n }",
+        "h <- function(~@, n = ^size) { if (p()) @ <- 3; n }",
+        "h <- function(~@, n = ^size) { return(n); @ <- 3 }",
+        "h <- function(@, a = { ~@ <- 1 }, n = ^size) n",
+    ] {
+        let (actual, expected) = script_answers(template);
+        let expected = expected.map(|(read, name, write, _)| (read, name, write, true));
+        if actual != expected {
+            mismatches.push((template, actual, expected));
+        }
+    }
     assert_eq!(mismatches, Vec::new());
+}
+
+/// The `rlang` operator `%<~%` binds `size` without reading its value.
+/// Oak treats even `if (TRUE) library(rlang)` as a conditional attach,
+/// so it counts `size` as a read and refuses the rename.
+#[test]
+fn test_a_binding_operator_from_a_conditional_attach_is_needlessly_refused() {
+    let function = "h <- function(width) { size %<~% 4; 1 }";
+    for (attach, is_refused) in [
+        ("library(rlang)", false),
+        ("if (TRUE) library(rlang)", true),
+    ] {
+        let source = format!("{attach}\n{function}");
+        let (mut db, file) = script(&source);
+        install_packages(&mut db, &["rlang"]);
+        let write = source.find("width").unwrap();
+        let read = source.find("size").unwrap();
+        let actual = check(&db, file, "width", "size", &[(write..write + 5, "size")]);
+        let expected = is_refused.then(|| (read, "size".to_string(), write, false));
+        assert_eq!((attach, actual), (attach, Ok(expected)));
+    }
 }
 
 /// `with()` can find any name in its data, even if the block writes nothing.

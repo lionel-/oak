@@ -66,7 +66,10 @@ pub struct ValueCapture<'a> {
     pub read_name: &'a str,
     /// The first write, in source order, that would supply the read.
     pub write: TextRange,
-    /// Whether other writes would supply it too.
+    /// Whether Oak counts any write besides `write` for this read.
+    /// If lookup reaches the function that declares a parameter default,
+    /// Oak counts every definition of the new name in that scope, even
+    /// one after `return()`.
     pub has_other_writes: bool,
 }
 
@@ -99,6 +102,8 @@ impl File {
     ///
     /// `Ok(None)` means Oak found no definite capture. This includes
     /// proposals with parse errors.
+    ///
+    /// Can panic if `edits` overlap or aren't in source order.
     ///
     /// Call this only within a request, outside tracked queries. The proposed
     /// text isn't a database input. Cancellation unwinds as in a query.
@@ -157,7 +162,7 @@ impl File {
             new_name: new,
             map,
             sites: OriginalSites::new(original, [old, new]),
-            operator_targets: operator_targets(&proposed, &parsed.syntax(), new),
+            operator_targets: operator_targets(&proposed, new),
             owns_top_level: OnceCell::new(),
         };
         let mut reads = proposed.occurrences_of(new);
@@ -229,9 +234,8 @@ impl<'a> CaptureCheck<'a, '_> {
             use_id,
         };
         let (mut writes, stop) = self.capturing_writes(site, read_name)?;
-        if self.is_assignment_target(read.range()) ||
-            !self.is_captured_whenever_it_runs(read, stop, read_name) ||
-            self.may_find_a_sourced_write(original, stop)
+        let default_writes = self.writes_around_defaults(read, stop, read_name)?;
+        if self.is_assignment_target(read.range()) || self.may_find_a_sourced_write(original, stop)
         {
             return None;
         }
@@ -243,7 +247,8 @@ impl<'a> CaptureCheck<'a, '_> {
             read: range,
             read_name,
             write: *writes.first()?,
-            has_other_writes: writes.len() > 1,
+            has_other_writes: writes.len() > 1 ||
+                default_writes.iter().any(|write| !writes.contains(write)),
         })
     }
 
@@ -344,9 +349,17 @@ impl<'a> CaptureCheck<'a, '_> {
         let Some(extent) = self.map.original_range(self.proposed.scope(stop).range()) else {
             return true;
         };
+        // A file-level import can't hide a parameter, even when the file
+        // and function have the same range, as in
+        // `function(size) { source("b.R"); width }` without a final newline.
+        let ends_at_top_level = self.proposed.scope(stop).kind() == ScopeKind::File;
         self.original
             .reaching_definitions(read.scope, read.role)
-            .filter(|&(owner, _)| extent.contains_range(self.original.scope(owner).range()))
+            .filter(|&(owner, _)| {
+                let owner = self.original.scope(owner);
+                (ends_at_top_level || owner.kind() != ScopeKind::File) &&
+                    extent.contains_range(owner.range())
+            })
             .any(|(owner, id)| {
                 matches!(
                     self.original.definitions(owner)[id].kind(),
@@ -383,10 +396,11 @@ impl<'a> CaptureCheck<'a, '_> {
                 .is_some_and(|read| is_modified(&read))
     }
 
-    /// For each enclosing default whose function lookup reaches, every
-    /// definition of the new name in that function must pass
-    /// [`Self::capturing_write()`]. This includes unreachable definitions.
-    /// Reads outside defaults pass without this extra check.
+    /// For each enclosing default whose function lookup reaches, collect
+    /// the original ranges of all definitions of the new name in that
+    /// function's scope, even unreachable ones. Return `None` if any
+    /// definition fails [`Self::capturing_write()`] and an empty list
+    /// if `read` is outside defaults.
     ///
     /// R evaluates a default when it first needs the parameter's value.
     /// Oak indexes defaults in parameter order, before the body. In
@@ -394,12 +408,12 @@ impl<'a> CaptureCheck<'a, '_> {
     /// `size` makes the index resolve the default to the parameter. R still
     /// reads 3. If the body assigns to `width` instead, both writes have the
     /// same original name, so it doesn't matter when R forces `n`.
-    fn is_captured_whenever_it_runs(
+    fn writes_around_defaults(
         &self,
         read: Occurrence,
         stop: ScopeId,
         read_name: &str,
-    ) -> bool {
+    ) -> Option<Vec<TextRange>> {
         // A read can be inside more than one default, as in
         // `function(a = function(b = x) b) a()`.
         let functions: Vec<TextRange> = self
@@ -410,29 +424,26 @@ impl<'a> CaptureCheck<'a, '_> {
             .filter_map(|default| default.ancestors().find_map(RFunctionDefinition::cast))
             .map(|function| function.syntax().text_trimmed_range())
             .collect();
+        let mut writes = Vec::new();
         if functions.is_empty() {
-            return true;
+            return Some(writes);
         }
 
         for scope in self.proposed.ancestor_scope_ids(read.scope()) {
             let owner = self.proposed.scope(scope);
             if owner.kind() == ScopeKind::Function && functions.contains(&owner.range()) {
                 let symbol = self.proposed.symbols(scope).id(self.new_name);
-                let is_captured = self
-                    .proposed
-                    .definitions(scope)
-                    .iter()
-                    .filter(|(_, write)| Some(write.symbol()) == symbol)
-                    .all(|(_, write)| self.capturing_write(write, scope, read_name).is_some());
-                if !is_captured {
-                    return false;
+                for (_, write) in self.proposed.definitions(scope).iter() {
+                    if Some(write.symbol()) == symbol {
+                        writes.push(self.capturing_write(write, scope, read_name)?);
+                    }
                 }
             }
             if scope == stop {
                 break;
             }
         }
-        true
+        Some(writes)
     }
 
     fn token_at(&self, range: TextRange) -> Option<RSyntaxToken> {
@@ -460,7 +471,7 @@ fn is_ordinary_write(kind: &DefinitionKind) -> bool {
 /// Both binding operators and calls to `assign()` produce
 /// [`DefinitionKind::Assign`]. Only the operator's target is excluded.
 /// In `assign(nm, v)`, the read of `nm` computes the name to write.
-fn operator_targets(index: &SemanticIndex, root: &RSyntaxNode, name: &str) -> FxHashSet<TextRange> {
+fn operator_targets(index: &SemanticIndex, name: &str) -> FxHashSet<TextRange> {
     let mut ranges = FxHashSet::default();
     for scope in index.scope_ids() {
         let Some(symbol) = index.symbols(scope).id(name) else {
@@ -471,7 +482,7 @@ fn operator_targets(index: &SemanticIndex, root: &RSyntaxNode, name: &str) -> Fx
                 continue;
             };
             if write.symbol() == symbol &&
-                matches!(node.to_node(root), AnyRExpression::RBinaryExpression(_))
+                node.syntax_node_ptr().kind() == RSyntaxKind::R_BINARY_EXPRESSION
             {
                 ranges.insert(write.range());
             }

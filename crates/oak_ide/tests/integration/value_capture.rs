@@ -356,6 +356,34 @@ fn test_rename_of_a_variable_that_a_sourced_file_defines() {
             ["other <- 5\n", ""],
             Some(("2:35", "2:24")),
         ),
+        // The function spans the whole file, but the top-level `width` from
+        // `b.R` is still outside it.
+        (
+            "function(size) {source('b.R'); width}",
+            [assign, ""],
+            Some(("1:32", "1:10")),
+        ),
+        (
+            "function(size) {source('b.R'); width}\n",
+            [assign, ""],
+            Some(("1:32", "1:10")),
+        ),
+        (
+            "function(size) {source('b.R'); width};",
+            [assign, ""],
+            Some(("1:32", "1:10")),
+        ),
+        (
+            "function(size) {source('b.R', local = TRUE); width}",
+            [assign, ""],
+            None,
+        ),
+        // The block of `local()` spans the same text as the function.
+        (
+            "local(function(size) {source('b.R'); width})",
+            [assign, ""],
+            Some(("1:38", "1:16")),
+        ),
     ] {
         let mut db = OakDatabase::new();
         let sources = [a, sourced[0], sourced[1]];
@@ -457,6 +485,56 @@ fn test_rename_beside_an_escaped_name() {
         assert_eq!(
             script_rename(&source, "width", "size"),
             Ok(source.replace("width", "size"))
+        );
+    }
+}
+
+/// The refusal cites a definition that the index finds for the default.
+/// If the function's scope contains another definition of the new name,
+/// the message mentions multiple possible definitions, even when the
+/// other definition follows `return()`.
+#[test]
+fn test_rename_mentions_other_writes_that_may_supply_a_default() {
+    let one = "`size` at test.R:2:1";
+    let several = |write: &str| {
+        format!(
+            "a different variable, with possible definitions including the one at test.R:{write}"
+        )
+    };
+    let outer = "width <- 5\nsize <- 8\n";
+    for (source, read, supplier) in [
+        (
+            format!("{outer}h <- function(n = width) n\n"),
+            "`width` at test.R:3:19",
+            one.to_string(),
+        ),
+        (
+            format!("{outer}h <- function(n = width) {{ size <- 3; n }}\n"),
+            "`width` at test.R:3:19",
+            several("2:1"),
+        ),
+        (
+            format!("{outer}h <- function(n = width, p) {{ if (p) size <- 9; n }}\n"),
+            "`width` at test.R:3:19",
+            several("2:1"),
+        ),
+        (
+            format!("{outer}h <- function(n = width) {{ return(n); size <- 3 }}\n"),
+            "`width` at test.R:3:19",
+            several("2:1"),
+        ),
+        (
+            format!(
+                "{outer}h <- function(n = width) {{ f <- function() {{ size <- 3; size }}; n }}\n"
+            ),
+            "`width` at test.R:3:19",
+            one.to_string(),
+        ),
+    ] {
+        let expected = format!("Can't rename `width` to `size`: {read} would refer to {supplier}.");
+        assert_eq!(
+            (&source, script_rename(&source, "width", "size")),
+            (&source, Err(expected))
         );
     }
 }
