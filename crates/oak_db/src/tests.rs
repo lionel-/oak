@@ -50,6 +50,7 @@ mod source_firewall;
 mod stubs;
 pub(crate) use crate::testing as test_db;
 mod tidy;
+mod value_capture;
 mod workspace;
 
 use oak_index::semantic_index::SemanticDiagnostic;

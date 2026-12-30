@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use anyhow::anyhow;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
@@ -23,8 +25,10 @@ use crate::find_references::file_range_key;
 use crate::FileRange;
 use crate::RenameEdit;
 
+mod capture;
 mod parameter_callers;
 
+use capture::check_value_capture;
 use parameter_callers::ParameterRename;
 
 /// Identify the renamable identifier at `offset`, returning its range and
@@ -160,6 +164,19 @@ pub fn prepare_rename(
 /// can't read the whole parameter list or if the function literal is assigned
 /// directly to a replacement name such as `h<-`.
 ///
+/// Oak refuses a rename that it can show would change which variable a
+/// value read refers to. Renaming `width` to `size` can do this in either
+/// direction. In `function(width) width + size`, the unchanged `size` would
+/// read the parameter. In `function(width) { size <- 8; width }`, the renamed
+/// `width` would read the assignment.
+///
+/// For this check to refuse the rename, every path must reach a write that
+/// originally had a different name from the read. Oak can miss a change
+/// when only one branch assigns `size`, when a bare call `size()` would
+/// select another function, or when lookup reaches the top level of a
+/// sourced file or a file that shares its environment with others.
+/// See [`File::value_capture_after_edits()`].
+///
 /// An analysis limit in any workspace file blocks rename. Check
 /// [`workspace_analysis_limit()`] again because an edit after
 /// [`prepare_rename()`] can introduce a limit.
@@ -205,7 +222,7 @@ fn group_edits(
     );
     if let Some(parameter) = group.parameter() {
         let names = caller_argument_names(db, parameter, new_name)?;
-        sites.extend(names.into_iter().map(EditSite::from_use));
+        sites.extend(names.into_iter().map(EditSite::from_argument_name));
     }
     merge_edit_sites(&mut sites, db, file);
 
@@ -233,17 +250,25 @@ fn group_edits(
     // Refuse the whole rename if any site can't be rewritten in place, as with
     // the computed name in `assign(c("x"), 1)`. Skipping that binding would
     // leave it under the old name while renaming its uses.
-    sites
-        .into_iter()
+    let edits = sites
+        .iter()
         .map(|edit| {
-            let delimiter = editable_delimiter(db, group.name(), &edit)?;
+            let delimiter = editable_delimiter(db, group.name(), edit)?;
             Ok(RenameEdit {
                 file: edit.site.file,
                 range: edit.site.range,
                 new_text: render(db, &edit.site, delimiter, new_name),
             })
         })
-        .collect()
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let variable_files: HashSet<File> = sites
+        .iter()
+        .filter(|edit| !edit.is_argument_name)
+        .map(|edit| edit.site.file)
+        .collect();
+    check_value_capture(db, group.name(), new_name, &edits, &variable_files)?;
+    Ok(edits)
 }
 
 struct EditSite {
@@ -252,6 +277,9 @@ struct EditSite {
     /// `assign(nm, 1)`. The text at the site can't show this: the same `nm`
     /// is an ordinary use when the rename starts from the variable `nm`.
     has_computed_name: bool,
+    /// True only if this site names a call argument and has no variable use
+    /// or definition at the same range.
+    is_argument_name: bool,
 }
 
 impl EditSite {
@@ -259,6 +287,15 @@ impl EditSite {
         Self {
             site: site.into(),
             has_computed_name: false,
+            is_argument_name: false,
+        }
+    }
+
+    fn from_argument_name(site: FileRange) -> Self {
+        Self {
+            site,
+            has_computed_name: false,
+            is_argument_name: true,
         }
     }
 
@@ -270,6 +307,7 @@ impl EditSite {
                 range: definition.name_range(db)?,
             },
             has_computed_name: definition.has_computed_name(db),
+            is_argument_name: false,
         })
     }
 }
@@ -284,6 +322,7 @@ fn merge_edit_sites(sites: &mut Vec<EditSite>, db: &dyn Db, primary: File) {
         let is_same = next.site == kept.site;
         if is_same {
             kept.has_computed_name |= next.has_computed_name;
+            kept.is_argument_name &= next.is_argument_name;
         }
         is_same
     });

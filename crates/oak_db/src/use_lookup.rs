@@ -159,48 +159,18 @@ impl<'db> UseLookup<'db> {
         self.observed_skip
     }
 
-    /// Non-file scopes, innermost first. The snapshot chain skips ancestors
-    /// without writes, so match it to the scope chain to retain unidentified
-    /// environments even when they have no writes. For a callee, only the
-    /// walk can tell whether a definite binding ends lookup.
+    /// For a bare call, the lookup walk decides whether to skip a definite
+    /// binding that isn't a function. See [`lexical_scopes()`].
     pub(crate) fn lexical(&self) -> impl Iterator<Item = LexicalScope<'db>> + 'db {
-        let index = self.index;
-        let value = self.kind() == UseKind::Value;
-        let mut snapshots = index.binding_snapshots(self.scope, self.use_id).peekable();
-        let mut ancestors = index.ancestor_scope_ids(self.scope);
-        let mut bound = false;
-        iter::from_fn(move || {
-            while !bound {
-                let scope = ancestors.next()?;
-                if is_file_scope(scope) {
-                    return None;
-                }
-                let bindings = snapshots
-                    .next_if(|(owner, _)| *owner == scope)
-                    .map(|(_, bindings)| bindings);
-                let unidentified = index.scope(scope).kind().unidentified_environment();
-                if bindings.is_some() || unidentified {
-                    bound = value && bindings.is_some_and(|bindings| !bindings.may_be_unbound());
-                    return Some(LexicalScope {
-                        scope,
-                        bindings,
-                        unidentified,
-                    });
-                }
-            }
-            None
-        })
+        lexical_scopes(self.index, self.id(), self.kind())
     }
 
     /// The file-scope snapshot, if any. Callee lookup can reach it past a
     /// definite binding in a nested scope.
     pub(crate) fn top_level(&self) -> Option<&'db Bindings> {
-        *self.top_level.get_or_init(|| {
-            self.index
-                .binding_snapshots(self.scope, self.use_id)
-                .find(|(scope, _)| is_file_scope(*scope))
-                .map(|(_, bindings)| bindings)
-        })
+        *self
+            .top_level
+            .get_or_init(|| top_level_bindings(self.index, self.id()))
     }
 
     /// Loader environments in child-to-parent lookup order, with files in
@@ -271,6 +241,54 @@ impl<'db> UseLookup<'db> {
             CollationView::Deferred
         }
     }
+}
+
+/// Non-file scopes that can supply the name at `site`, innermost first.
+/// A value read stops at the first definite binding.
+///
+/// The snapshots omit ancestors without writes. The scope chain also
+/// includes environments that can supply a name without a recorded write,
+/// as in `with(data, x)`.
+///
+/// Reads only `index`, which need not be the one stored in the database.
+pub(crate) fn lexical_scopes(
+    index: &SemanticIndex,
+    site: ScopedUseId,
+    kind: UseKind,
+) -> impl Iterator<Item = LexicalScope<'_>> + '_ {
+    let value = kind == UseKind::Value;
+    let mut snapshots = index.binding_snapshots(site.scope, site.use_id).peekable();
+    let mut ancestors = index.ancestor_scope_ids(site.scope);
+    let mut bound = false;
+    iter::from_fn(move || {
+        while !bound {
+            let scope = ancestors.next()?;
+            if is_file_scope(scope) {
+                return None;
+            }
+            let bindings = snapshots
+                .next_if(|(owner, _)| *owner == scope)
+                .map(|(_, bindings)| bindings);
+            let unidentified = index.scope(scope).kind().unidentified_environment();
+            if bindings.is_some() || unidentified {
+                bound = value && bindings.is_some_and(|bindings| !bindings.may_be_unbound());
+                return Some(LexicalScope {
+                    scope,
+                    bindings,
+                    unidentified,
+                });
+            }
+        }
+        None
+    })
+}
+
+/// The file-scope bindings that reach the use at `site`, if any.
+pub(crate) fn top_level_bindings(index: &SemanticIndex, site: ScopedUseId) -> Option<&Bindings> {
+    index
+        .binding_snapshots(site.scope, site.use_id)
+        .find(|(scope, _)| is_file_scope(*scope))
+        .map(|(_, bindings)| bindings)
 }
 
 fn is_file_scope(scope: ScopeId) -> bool {

@@ -56,6 +56,7 @@ mod stubs;
 #[cfg(any(test, feature = "fuzz", feature = "testing"))]
 mod test_path;
 mod use_lookup;
+mod value_capture;
 mod value_walk;
 mod workspace;
 
@@ -194,6 +195,9 @@ pub use stubs::stub_declared_names;
 pub use stubs::stub_file;
 pub use stubs::StubFiles;
 pub use use_lookup::UseLookup;
+pub use value_capture::CaptureCheckError;
+pub use value_capture::ProposedEdit;
+pub use value_capture::ValueCapture;
 pub use value_walk::ValueStep;
 pub use value_walk::ValueVisit;
 pub use workspace::all_package_dependencies;

@@ -22,6 +22,7 @@ use crate::file_imports::CollationView;
 use crate::file_revision::report_untracked_if_zero;
 use crate::imports::SalsaImportsResolver;
 use crate::load_context::loader;
+use crate::parse::parse_text;
 use crate::parse::OakParse;
 use crate::recovery::record;
 use crate::recovery::Recovery;
@@ -140,10 +141,7 @@ impl File {
     /// `AstPtr`s rather than tree nodes, so they don't pin an evicted tree.
     #[salsa::tracked(returns(ref), lru = 128)]
     pub(crate) fn parse(self, db: &dyn SourceDb) -> OakParse {
-        OakParse::new(aether_parser::parse(
-            self.source_text(db).as_str(),
-            aether_parser::RParserOptions::default(),
-        ))
+        OakParse::new(parse_text(self.source_text(db)))
     }
 
     /// Root node of this file's syntax tree, from the LRU-cached `parse()`.
@@ -537,8 +535,25 @@ pub(crate) fn root_by_path(db: &dyn SourceDb, path: &FilePath) -> Option<Root> {
         .map(|(_, r)| r)
 }
 
-/// Guard against stack overflow when `semantic_index` recurses across files.
 fn build_semantic_index(file: File, db: &dyn Db) -> SemanticIndex {
+    with_index_stack(file, db, || index_parsed(file, db, file.parse(db)))
+}
+
+/// Index `parsed` as if it were the contents of `file`. Other files, including
+/// those that source `file`, still see the contents stored in the database.
+///
+/// Keep this index local to the request. Don't call this from a tracked
+/// query. The proposed text isn't a database input.
+pub(crate) fn build_proposed_index(file: File, db: &dyn Db, parsed: &OakParse) -> SemanticIndex {
+    with_index_stack(file, db, || index_parsed(file, db, parsed))
+}
+
+/// Guard against stack overflow when `semantic_index` recurses across files.
+fn with_index_stack(
+    file: File,
+    db: &dyn Db,
+    build: impl FnOnce() -> SemanticIndex,
+) -> SemanticIndex {
     #[cfg(test)]
     let _depth = recursion_depth::enter();
 
@@ -549,11 +564,10 @@ fn build_semantic_index(file: File, db: &dyn Db) -> SemanticIndex {
         );
     }
 
-    stdext::ensure_stack(|| build_semantic_index_inner(file, db))
+    stdext::ensure_stack(build)
 }
 
-fn build_semantic_index_inner(file: File, db: &dyn Db) -> SemanticIndex {
-    let parsed = file.parse(db);
+fn index_parsed(file: File, db: &dyn Db, parsed: &OakParse) -> SemanticIndex {
     let resolver = SalsaImportsResolver::new(db, file);
     oak_index::build_index(&parsed.tree(), resolver)
 }

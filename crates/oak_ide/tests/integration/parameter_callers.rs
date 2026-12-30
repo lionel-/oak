@@ -1225,20 +1225,70 @@ h(0, {formal} = 5)
 }
 
 /// The renamed parameter hides the variable `size` that the body reads, so
-/// both calls return 10 instead of 15.
+/// both calls would return 10 instead of 15.
 #[test]
-#[ignore = "known gap: rename doesn't check whether the new name already refers to another variable"]
 fn test_rename_refuses_a_new_name_that_the_function_reads() {
     for call in ["h(width = 5)", "h(5)"] {
-        let mut db = OakDatabase::new();
         let source = format!("h <- function(width) width + size\nsize <- 10\n{call}\n");
-        let file = upsert(&mut db, "test.R", &source);
-        let cursor = TextRange::at(TextSize::from(14), TextSize::from(5));
-        assert!(
-            renamed(&db, &[file], file, cursor, "size").is_err(),
-            "{call}"
+        let expected = "Can't rename `width` to `size`: `size` at test.R:1:30 would refer to the renamed variable at test.R:1:15.";
+        assert_eq!(
+            (call, from_each_variable(&source)),
+            (call, Err(expected.to_string()))
         );
     }
+
+    // In `size <- size + 1`, the right side still reads the earlier `size`.
+    assert_eq!(
+        from_each_variable("h <- function() {\n  size <- 8\n  width <- size + 1\n  width\n}\n"),
+        Ok("h <- function() {\n  size <- 8\n  size <- size + 1\n  size\n}\n".to_string())
+    );
+}
+
+/// After the rename, the read of `width` would get 8 instead of 5, either
+/// from a later assignment or from the inner function's parameter.
+#[test]
+fn test_rename_refuses_a_new_name_that_hides_the_parameter() {
+    for (source, expected) in [
+        (
+            "h <- function(width) {\n  size <- 8\n  width\n}\nh(5)\n",
+            "Can't rename `width` to `size`: `width` at test.R:3:3 would refer to `size` at test.R:2:3.",
+        ),
+        (
+            "h <- function(width) {\n  f <- function(size) width + size\n  f(8)\n}\nh(width = 5)\n",
+            "Can't rename `width` to `size`: `width` at test.R:2:23 would refer to `size` at test.R:2:17.",
+        ),
+    ] {
+        assert_eq!(
+            (source, from_each_variable(source)),
+            (source, Err(expected.to_string()))
+        );
+    }
+
+    // The renamed read comes before the body binds `size`.
+    assert_eq!(
+        from_each_variable("h <- function(width) {\n  size <- width + 1\n  size\n}\nh(5)\n"),
+        Ok("h <- function(size) {\n  size <- size + 1\n  size\n}\nh(5)\n".to_string())
+    );
+}
+
+/// Rename `width` to `size` from each `width` in `source` that isn't an
+/// argument name. All must give the same text or the same error.
+fn from_each_variable(source: &str) -> Result<String, String> {
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "test.R", source);
+    let mut answers: Vec<_> = source
+        .match_indices("width")
+        .filter(|(start, _)| !source[*start..].starts_with("width = "))
+        .map(|(start, _)| {
+            let cursor = TextRange::at(TextSize::from(start as u32), TextSize::from(5));
+            renamed(&db, &[file], file, cursor, "size").map(|texts| texts.concat())
+        })
+        .collect();
+    let Some(answer) = answers.pop() else {
+        panic!("no variable `width` in `{source}`");
+    };
+    assert!(answers.iter().all(|other| *other == answer));
+    answer
 }
 
 /// Oak skips a reload of `caller.R`. That blocks the whole rename if it

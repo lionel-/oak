@@ -3,6 +3,11 @@ use aether_syntax::RSyntaxNode;
 use biome_rowan::AstNode;
 use biome_rowan::SendNode;
 
+/// Parse the stored text and proposed edits with the same options.
+pub(crate) fn parse_text(text: &str) -> aether_parser::RParse {
+    aether_parser::parse(text, aether_parser::RParserOptions::default())
+}
+
 /// Thread-safe handle to a parsed R syntax tree.
 ///
 /// Wraps biome_rowan's `SendNode` (a shareable language-agnostic root handle).

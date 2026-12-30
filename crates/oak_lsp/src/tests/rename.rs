@@ -1,11 +1,20 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
 use aether_path::FilePath;
 use oak_db::DbInputs;
 use oak_db::Root;
 use oak_db::RootKind;
 use oak_db::SourceDb;
+use salsa::Database;
 use salsa::Setter;
+use serde_json::json;
+use serde_json::Value;
+use tokio::io::duplex;
+use tokio::io::split;
+use tokio::sync::mpsc::unbounded_channel;
+use tokio::time::timeout;
+use tower_lsp_server::jsonrpc::ErrorCode;
 use tower_lsp_server::ls_types as lsp_types;
 use tower_lsp_server::ls_types::PrepareRenameResponse;
 use tower_lsp_server::ls_types::RenameParams;
@@ -19,6 +28,15 @@ use super::utils::insert_file;
 use super::utils::make_state;
 use super::utils::range;
 use super::utils::test_path;
+use super::utils::WireClient;
+use crate::backend::serve;
+use crate::backend::LspError;
+use crate::backend::LspResponse;
+use crate::backend::RequestResponse;
+use crate::environments::RExecutable;
+use crate::handlers::handle_rename;
+use crate::harness::TestHandlers;
+use crate::main_loop::respond;
 use crate::rename::prepare_rename;
 use crate::rename::rename;
 use crate::state::WorldState;
@@ -511,4 +529,192 @@ fn test_rename_parameter_named_beside_dots_errors() {
         err.to_string(),
         "Can't rename `width` to `size`: `width =` at test.R:2:22 could supply `...` instead of the renamed parameter."
     );
+}
+
+/// A refused rename must reach the client as an error without edits.
+/// A successful rename must return edits without an error.
+#[tokio::test]
+async fn test_rename_that_captures_a_read_reaches_the_client_as_an_error() {
+    with_rename_client(async |mut client| {
+        client.open("h <- function(width) {\n  size <- 8\n  width\n}\n").await;
+        let message = "Can't rename `width` to `size`: `width` at test.R:3:3 would refer to `size` at test.R:2:3.";
+        for (line, character) in [(0, 14), (2, 2)] {
+            client.assert_refused(line, character, message).await;
+        }
+
+        client.change("h <- function(width) {\n  size <- width\n  size\n}\n").await;
+        client
+            .assert_edited(0, 14, &[((0, 14), (0, 19)), ((1, 10), (1, 15))])
+            .await;
+    })
+    .await;
+}
+
+/// A document change between `textDocument/prepareRename` and
+/// `textDocument/rename` can introduce a capture.
+#[tokio::test]
+async fn test_rename_checks_an_edit_made_after_prepare_rename() {
+    with_rename_client(async |mut client| {
+        client.open("h <- function(width) width\n").await;
+        let prepared = client.request("textDocument/prepareRename", 0, 14, json!({})).await;
+        assert_eq!(prepared["result"]["placeholder"], "width");
+
+        client.change("# note\nh <- function(width) width + size\n").await;
+        client
+            .assert_refused(1, 14, "Can't rename `width` to `size`: `size` at test.R:2:30 would refer to the renamed variable at test.R:2:15.")
+            .await;
+        // The first line is a comment, with no identifier to rename.
+        client.assert_refused(0, 3, "Can't rename identifier at cursor.").await;
+    })
+    .await;
+}
+
+/// A parse error anywhere in the proposed file prevents the capture check
+/// from reporting a conflict, even in a function that parses successfully.
+#[tokio::test]
+async fn test_rename_in_malformed_text() {
+    with_rename_client(async |mut client| {
+        let text = "h <- function(width) width + size\n";
+        client.open(&format!("{text}x <- (\n")).await;
+        client
+            .assert_edited(0, 14, &[((0, 14), (0, 19)), ((0, 21), (0, 26))])
+            .await;
+
+        client.change(&format!("{text}x <- (1)\n")).await;
+        client
+            .assert_refused(0, 14, "Can't rename `width` to `size`: `size` at test.R:1:30 would refer to the renamed variable at test.R:1:15.")
+            .await;
+    })
+    .await;
+}
+
+/// The main loop handles `rename()` synchronously, so it can't process a
+/// cancellation message during the request. Cancel the database directly
+/// to check that `respond()` returns `ContentModified`.
+#[test]
+fn test_cancelled_rename_asks_the_client_to_retry() {
+    let code = "h <- function(width) width + size\n";
+    let (state, uri) = make_state(test_path("test.R").as_str(), code);
+    state.db().cancellation_token().cancel();
+
+    let (response_tx, mut response_rx) = unbounded_channel::<RequestResponse<TestHandlers>>();
+    let params = make_rename_params(&uri, 0, 14, "size");
+    respond(
+        response_tx,
+        || handle_rename(params, &state),
+        LspResponse::Rename,
+    );
+    let response = response_rx.try_recv().unwrap();
+    let RequestResponse::Result(Err(LspError::JsonRpc(error))) = response else {
+        panic!("Expected a jsonrpc error response");
+    };
+    assert_eq!(error.code, ErrorCode::ContentModified);
+}
+
+/// A line and a character, both counted from zero.
+type Point = (u32, u32);
+
+/// A test client that sends rename requests for `test.R` with `size` as
+/// the new name.
+struct RenameClient {
+    wire: WireClient,
+    uri: Uri,
+    version: u32,
+}
+
+impl RenameClient {
+    async fn open(&mut self, text: &str) {
+        let document =
+            json!({"uri": self.uri, "languageId": "r", "version": self.version, "text": text});
+        self.notify("textDocument/didOpen", json!({"textDocument": document}))
+            .await;
+    }
+
+    async fn change(&mut self, text: &str) {
+        self.version += 1;
+        let document = json!({"uri": self.uri, "version": self.version});
+        let params = json!({"textDocument": document, "contentChanges": [{"text": text}]});
+        self.notify("textDocument/didChange", params).await;
+    }
+
+    async fn notify(&mut self, method: &str, params: Value) {
+        self.wire
+            .send(json!({"jsonrpc": "2.0", "method": method, "params": params}))
+            .await;
+    }
+
+    async fn request(
+        &mut self,
+        method: &str,
+        line: u32,
+        character: u32,
+        mut params: Value,
+    ) -> Value {
+        params["textDocument"] = json!({"uri": self.uri});
+        params["position"] = json!({"line": line, "character": character});
+        self.wire
+            .send(json!({"jsonrpc": "2.0", "id": 2, "method": method, "params": params}))
+            .await;
+        let response = self.wire.response().await;
+        assert_eq!(response["id"], 2);
+        response
+    }
+
+    async fn rename(&mut self, line: u32, character: u32) -> Value {
+        let params = json!({"newName": "size"});
+        self.request("textDocument/rename", line, character, params)
+            .await
+    }
+
+    async fn assert_refused(&mut self, line: u32, character: u32, message: &str) {
+        let response = self.rename(line, character).await;
+        assert_eq!(response["error"]["message"], message);
+        assert_eq!(response.get("result"), None);
+    }
+
+    async fn assert_edited(&mut self, line: u32, character: u32, ranges: &[(Point, Point)]) {
+        let response = self.rename(line, character).await;
+        let edits: Vec<TextEdit> = ranges
+            .iter()
+            .map(|&(start, end)| TextEdit {
+                range: range(start, end),
+                new_text: "size".to_string(),
+            })
+            .collect();
+        let mut changes = serde_json::Map::new();
+        changes.insert(self.uri.to_string(), json!(edits));
+        assert_eq!(response["result"], json!({"changes": changes}));
+        assert_eq!(response.get("error"), None);
+    }
+}
+
+async fn with_rename_client(run: impl AsyncFnOnce(RenameClient)) {
+    let (client, server) = duplex(64 * 1024);
+    let (read, write) = split(server);
+    let server = serve(
+        read,
+        write,
+        TestHandlers,
+        RExecutable::NotFound,
+        |_events| {},
+        |builder| builder,
+    );
+    let client = async move {
+        let mut wire = WireClient::new(client);
+        wire.send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})).await;
+        assert_eq!(wire.response().await["id"], 1);
+        let uri = test_path("test.R").as_str().parse().unwrap();
+        run(RenameClient {
+            wire,
+            uri,
+            version: 1,
+        })
+        .await;
+    };
+    let (served, ()) = timeout(Duration::from_secs(20), async {
+        tokio::join!(server, client)
+    })
+    .await
+    .unwrap();
+    assert!(served.is_ok());
 }

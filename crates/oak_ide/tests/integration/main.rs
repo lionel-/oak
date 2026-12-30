@@ -29,4 +29,5 @@ mod replacement;
 mod signature_help;
 mod static_hover;
 mod type_hover;
+mod value_capture;
 mod workspace_symbols;

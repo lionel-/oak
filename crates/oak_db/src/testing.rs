@@ -45,6 +45,8 @@ use crate::StubFiles;
 use crate::WorkspaceEnvironments;
 use crate::WorkspaceRoots;
 
+pub mod value_capture;
+
 type Events = Arc<Mutex<Vec<salsa::Event>>>;
 
 #[salsa::db]
