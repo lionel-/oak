@@ -2085,10 +2085,19 @@ fn test_rename_checks_a_wrapper_called_with_dots() {
     row(EXAMPLE, plain, "width = , ...", "size", Some((loses, 24)));
     row(EXAMPLE, plain, "...", "size", None);
     row(EXAMPLE, plain, "10, ...", "size", None);
-    // `width` can abbreviate `widths`, unless that comes after `...`.
+    // Before `...`, `widths` takes `width` unless the caller supplies
+    // `widths` exactly. After `...`, `widths` requires an exact name,
+    // so `relay()` always forwards `width`.
     let before = "relay <- function(widths = 0, ...) h(...)";
     let after = "relay <- function(..., widths = 0) h(...)";
-    row(EXAMPLE, before, "width = 10, ...", "size", None);
+    let could = "`width =` at test.R:3:29 could supply `...` instead of the renamed parameter";
+    row(
+        EXAMPLE,
+        before,
+        "width = 10, ...",
+        "size",
+        Some((could, 36)),
+    );
     row(EXAMPLE, after, "width = 10, ...", "size", Some((loses, 36)));
     // The new name matches exactly whatever `...` contains.
     row(
@@ -2124,7 +2133,8 @@ fn test_rename_checks_a_wrapper_called_with_dots() {
         )),
     );
     // `w` goes to `...` if the outer `...` contains `width`, before the rename.
-    row(EXAMPLE, plain, "w = 10, ...", "size", None);
+    let could = "`w =` at test.R:3:29 could supply `...` instead of the renamed parameter";
+    row(EXAMPLE, plain, "w = 10, ...", "size", Some((could, 24)));
     row(EXAMPLE, plain, "w = 10, ...", "wide", None);
     // Without a `...` in `h()`, nothing can take `w` after the rename.
     row(
@@ -2135,6 +2145,390 @@ fn test_rename_checks_a_wrapper_called_with_dots() {
         Some(("`w =` at test.R:3:29 would be rejected by R as unused", 24)),
     );
     row("width = 1", plain, "w = 10, ...", "wide", None);
+}
+
+/// Each row gives the parameters of `h()`, the code after its definition,
+/// the new name of `width` and the expected refusal, if any. Both searches
+/// must give the same reasons and leave the argument names unchanged.
+fn check_beside_dots(rows: &[(&str, &str, &str, Option<&str>)]) {
+    for (formals, calls, new_name, reason) in rows {
+        let expected = reason.map_or(Calls::Same, Calls::Refused);
+        check_forwarding(&[(formals, calls, new_name, expected)]);
+
+        let source = format!("h <- function({formals}) width\n{calls}\n");
+        let reasons: Vec<_> = reason.iter().map(|reason| reason.to_string()).collect();
+        assert_eq!(
+            (calls, refusals(&source, new_name)),
+            (calls, [reasons.clone(), reasons])
+        );
+    }
+}
+
+/// Oak checks a name written alongside the outer `...` even when the
+/// contents of `...` determine whether the wrapper forwards it.
+#[test]
+fn test_rename_checks_what_a_wrapper_may_pass_on() {
+    let user =
+        |relay: &str, arguments: &str| format!("{relay}\nuser <- function(...) relay({arguments})");
+    let could = |name: &str, change: &str, column: usize| {
+        format!("`{name} =` at test.R:3:29 could {change} when the call at test.R:2:{column} passes it on.")
+    };
+    let loses = "supply `...` instead of the renamed parameter";
+    let gains = "supply the renamed parameter instead of `...`";
+    let plain = "relay <- function(...) h(...)";
+
+    // No relevant name reaches `h()` with a different match.
+    let named = "relay <- function(w = 0, ...) h(...)";
+    let proposed = "relay <- function(size = 0, ...) h(...)";
+    let rejects = "relay <- function(x, ...) h(...)";
+    check_beside_dots(&[
+        (EXAMPLE, &user(plain, "..."), "size", None),
+        (EXAMPLE, &user(plain, "10, ..."), "size", None),
+        (EXAMPLE, &user(plain, "height = 10, ..."), "size", None),
+        (EXAMPLE, &user(plain, "w = 10, ..."), "wide", None),
+        (EXAMPLE, &user(named, "w = 10, ..."), "size", None),
+        (EXAMPLE, &user(proposed, "size = 10, ..."), "size", None),
+        (
+            EXAMPLE,
+            &user(rejects, "x = 1, x = 2, w = 10, ..."),
+            "size",
+            None,
+        ),
+    ]);
+
+    // `relay()` passes the name on if `...` contains `widths`.
+    let widths = "relay <- function(widths = 0, ...) h(...)";
+    let partial = "match the renamed parameter only partially";
+    check_beside_dots(&[
+        (
+            EXAMPLE,
+            &user(widths, "w = 10, ..."),
+            "size",
+            Some(&could("w", loses, 36)),
+        ),
+        (
+            EXAMPLE,
+            &user(widths, "width = 10, ..."),
+            "widths",
+            Some(&could("width", partial, 36)),
+        ),
+        (EXAMPLE, &user(widths, "w = 10, ..."), "wide", None),
+        // If `...` supplies `size` exactly, `relay()` forwards `si` to `h()`.
+        (
+            EXAMPLE,
+            &user(proposed, "si = 10, ..."),
+            "size",
+            Some(&could("si", gains, 34)),
+        ),
+        (
+            EXAMPLE,
+            &user(proposed, "w = 10, ..."),
+            "size",
+            Some(&could("w", loses, 34)),
+        ),
+    ]);
+
+    // If `...` supplies `weight` and, where present, `wool` by their full
+    // names, only `width` remains for `w` to match.
+    let wool = "width = 1, weight = 2, wool = 3, ...";
+    check_beside_dots(&[
+        (
+            WEIGHT,
+            &user(plain, "w = 10, ..."),
+            "size",
+            Some(&could("w", "supply `weight`", 24)),
+        ),
+        (
+            wool,
+            &user(plain, "w = 10, ..."),
+            "size",
+            Some(&could("w", "abbreviate a different set of parameters", 24)),
+        ),
+        (WEIGHT, &user(plain, "w = 10, ..."), "wide", None),
+        (wool, &user(plain, "w = 10, ..."), "wide", None),
+    ]);
+}
+
+/// The value of `width` isn't all that can change. In the first row,
+/// `user(start = 5)` returns 0 before the rename and fails after it. In the
+/// second, `user(weight = 5)` fails before the rename and returns 0 after it.
+#[test]
+fn test_rename_checks_an_ambiguity_beside_dots() {
+    check_beside_dots(&[
+        (
+            "width = 0, start = 0, ...",
+            "relay <- function(start = 0, ...) h(...)\nuser <- function(...) relay(s = 10, ...)",
+            "size",
+            Some("`s =` at test.R:3:29 could abbreviate several parameters when the call at test.R:2:35 passes it on."),
+        ),
+        (
+            "width = 0, weight = 0, ...",
+            "relay <- function(weight = 0, ...) h(...)\nuser <- function(...) relay(w = 10, ...)",
+            "size",
+            Some("`w =` at test.R:3:29 could supply `weight` when the call at test.R:2:36 passes it on."),
+        ),
+    ]);
+}
+
+/// If `...` supplies `start` exactly, `st` can match only `stop`.
+/// Oak must still detect a change to `w` when `st` is ambiguous, but the
+/// ambiguity alone doesn't block the rename.
+#[test]
+fn test_rename_checks_two_abbreviations_beside_dots() {
+    let formals = "width = 0, start = 0, stop = 0, ...";
+    let user = |arguments: &str| {
+        format!("relay <- function(...) h(...)\nuser <- function(...) relay({arguments})")
+    };
+    let loses = |column: usize| {
+        format!("`w =` at test.R:3:{column} could supply `...` instead of the renamed parameter when the call at test.R:2:24 passes it on.")
+    };
+    check_beside_dots(&[
+        (
+            formals,
+            &user("w = 10, st = 2, ..."),
+            "size",
+            Some(&loses(29)),
+        ),
+        (
+            formals,
+            &user("st = 2, w = 10, ..."),
+            "size",
+            Some(&loses(37)),
+        ),
+        (formals, &user("st = 2, ..."), "size", None),
+        (formals, &user("w = 10, st = 2, ..."), "wide", None),
+        // Oak refuses the rename even though R rejects every expansion.
+        // Resolving `st` requires an exact `start` or `stop` in `...`,
+        // and the two splices supply that name twice.
+        (
+            formals,
+            &user("w = 10, st = 2, ..., ..."),
+            "size",
+            Some(&loses(29)),
+        ),
+        // R accepts this one if `...` has no names.
+        (formals, &user("w = 10, ..., ..."), "size", Some(&loses(29))),
+    ]);
+}
+
+/// Arguments written in the wrapper affect how forwarded names match.
+/// Oak reports a possible change at the outer call only for a name written
+/// there.
+#[test]
+fn test_rename_checks_the_sites_of_a_wrapper_called_with_dots() {
+    let user = |relay: &str| format!("{relay}\nuser <- function(...) relay(w = 10, ...)");
+    let loses = |column: usize| {
+        format!("`w =` at test.R:3:29 could supply `...` instead of the renamed parameter when the call at test.R:2:{column} passes it on.")
+    };
+    check_beside_dots(&[
+        // `weight` is taken, so `w` can match only `width`.
+        (
+            WEIGHT,
+            &user("relay <- function(...) h(weight = 2, ...)"),
+            "size",
+            Some(&loses(24)),
+        ),
+        // Both copies of `w` compete for `width` before the rename.
+        // After the rename, both go to `...`.
+        (
+            EXAMPLE,
+            &user("relay <- function(...) h(..., ...)"),
+            "size",
+            Some(&loses(24)),
+        ),
+        (
+            EXAMPLE,
+            &user("relay <- function(...) h(..., ...)"),
+            "wide",
+            None,
+        ),
+        (
+            EXAMPLE,
+            &user("relay <- function(...) c(h(...), h(3, ...))"),
+            "size",
+            Some(&loses(26)),
+        ),
+        (
+            EXAMPLE,
+            &user("relay <- function(...) c(other(...), h(3, ...))"),
+            "size",
+            Some(&loses(38)),
+        ),
+        (
+            EXAMPLE,
+            &user("relay <- function(...) other(...)"),
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            &user("relay <- function(...) { relay(...); h(...) }"),
+            "size",
+            Some(&loses(38)),
+        ),
+        // `relay()` may pass its arguments to another function too.
+        (
+            EXAMPLE,
+            "r <- if (k) h else identity\nrelay <- function(...) r(...)\nuser <- function(...) relay(w = 10, ...)",
+            "size",
+            Some("`w =` at test.R:4:29 could supply `...` instead of the renamed parameter when the call at test.R:3:24 passes it on."),
+        ),
+        // The call may run `h()` itself, so its own match comes first.
+        (
+            EXAMPLE,
+            "relay <- function(...) h(...)\nf <- if (k) h else relay\nuser <- function(...) f(w = 10, ...)",
+            "size",
+            Some("`w =` at test.R:4:25 could supply `...` instead of the renamed parameter."),
+        ),
+        // `f()` may run either wrapper, and only the second passes `w` on.
+        (
+            EXAMPLE,
+            "keep <- function(w = 0, ...) h(...); relay <- function(...) h(...)\nf <- if (k) keep else relay\nuser <- function(...) f(w = 10, ...)",
+            "size",
+            Some("`w =` at test.R:4:25 could supply `...` instead of the renamed parameter when the call at test.R:2:61 passes it on."),
+        ),
+    ]);
+
+    // Oak reports the change to `w` at `h()`, not at `relay()`.
+    let fixed =
+        "relay <- function(...) h(w = 3, ...)\nuser <- function(...) relay(height = 10, ...)";
+    let reason = "`w =` at test.R:2:26 could supply `...` instead of the renamed parameter.";
+    let source = format!("h <- function({EXAMPLE}) width\n{fixed}\n");
+    assert_eq!(refusals(&source, "size")[0], [reason]);
+    check_beside_dots(&[(EXAMPLE, fixed, "wide", None)]);
+}
+
+/// `h()` passes its `...` to itself, so `w` may reach both calls of `h()`. The
+/// call that `user()` makes is reported first.
+#[test]
+fn test_rename_checks_a_function_that_forwards_dots_to_itself() {
+    let source = |new_name: &str| {
+        format!("h <- function({new_name} = 1, ...) if ({new_name} == 0) h(...) else {new_name}\nuser <- function(...) h(0, w = 10, ...)\n")
+    };
+    check_files(&[
+        (
+            &source("width"),
+            "size",
+            Err("Can't rename `width` to `size`: `w =` at test.R:2:28 could supply `...` instead of the renamed parameter."),
+        ),
+        (&source("width"), "wide", Ok(&source("wide"))),
+    ]);
+}
+
+#[test]
+fn test_rename_checks_a_pipe_beside_dots() {
+    let loses = "`w =` at <w> could supply `...` instead of the renamed parameter when the call at <h> passes it on.";
+    let relay = |body: &str, outer: &str| {
+        format!("relay <- function(...) {body}\nuser <- function(...) {outer} ")
+    };
+    let rows = [
+        ("h(...)", "3 |> relay(w = 10, ...)", "relay(3, w = 10, ...)"),
+        ("h(...)", "3 |> relay(w = _, ...)", "relay(w = 3, ...)"),
+        ("3 |> h(...)", "relay(w = 10, ...)", "relay(w = 10, ...)"),
+        (
+            "3 |> h(...)",
+            "4 |> relay(w = 10, ...)",
+            "relay(4, w = 10, ...)",
+        ),
+    ];
+    for (body, piped, ordinary) in rows {
+        let [piped, ordinary] = [
+            relay(body, piped),
+            relay(&body.replace("3 |> h(", "h(3, "), ordinary),
+        ];
+        check_pairs(&[
+            (EXAMPLE, &piped, &ordinary, "size", Some(loses)),
+            (EXAMPLE, &piped, &ordinary, "wide", None),
+        ]);
+    }
+}
+
+/// Oak checks the wrapper when an assignment calls its getter. It skips
+/// forwarding when only the setter runs or it can't place a `%>%` input.
+#[test]
+fn test_rename_checks_assignments_and_opaque_pipes_beside_dots() {
+    let user = |call: &str| format!("relay <- function(...) h(...)\nuser <- function(...) {call}");
+    check_beside_dots(&[
+        (
+            EXAMPLE,
+            &user("relay(x, w = 10, ...)[1] <- 7"),
+            "size",
+            Some("`w =` at test.R:3:32 could supply `...` instead of the renamed parameter when the call at test.R:2:24 passes it on."),
+        ),
+        (EXAMPLE, &user("relay(x, w = 10, ...) <- 7"), "size", None),
+        (
+            EXAMPLE,
+            &user("3 %>% relay(w = 10, ...)"),
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            "relay <- function(...) 3 %>% h(...)\nuser <- function(...) relay(w = 10, ...)",
+            "size",
+            None,
+        ),
+    ]);
+}
+
+/// When Oak can't check the call to `h()`, it refuses the rename if
+/// `relay()` might forward `w`, but not if `relay()` keeps `w` for itself.
+#[test]
+fn test_rename_refuses_what_a_wrapper_may_pass_to_a_call_it_cannot_check() {
+    let user = |formals: &str, body: &str, call: &str| {
+        format!("relay <- function({formals}) {body}\nuser <- function(...) {call}")
+    };
+    let unread = r"h(`\x77idth` = 1, ...)";
+    let modified = "`<-`(h(x, ...), 1)";
+    let outer = "`<-`(relay(x, w = 10, ...), 1)";
+    check_beside_dots(&[
+        (
+            EXAMPLE,
+            &user("widths = 0, ...", modified, "relay(w = 10, ...)"),
+            "size",
+            Some("Oak can't check `w =` at test.R:3:29 because an assignment may modify the result of the call at test.R:2:41."),
+        ),
+        (
+            EXAMPLE,
+            &user("w = 0, ...", modified, "relay(w = 10, ...)"),
+            "size",
+            None,
+        ),
+        (
+            EXAMPLE,
+            &user("widths = 0, ...", "h(...)", outer),
+            "size",
+            Some("`w =` at test.R:3:37 may be in the target of an assignment, which Oak doesn't check."),
+        ),
+        (EXAMPLE, &user("w = 0, ...", "h(...)", outer), "size", None),
+    ]);
+
+    // The first refusal concerns the unreadable name in `h()`. The second
+    // concerns the `w` that `relay()` might forward.
+    let first = |calls: &str| {
+        let source = format!("h <- function({EXAMPLE}) width\n{calls}\n");
+        refusals(&source, "size").map(|reasons| reasons[1].clone())
+    };
+    let reason = "Oak can't check `w =` at test.R:3:29 because it can't read the other arguments of the call at test.R:2:36.";
+    assert_eq!(
+        first(&user("widths = 0, ...", unread, "relay(w = 10, ...)")),
+        [reason, reason]
+    );
+}
+
+/// The limit on expansions applies before Oak compares what may pass.
+#[test]
+fn test_rename_with_too_many_arguments_beside_dots() {
+    let splices = vec!["..."; 2000].join(", ");
+    let others = vec!["1"; 999].join(", ");
+    let calls = |argument: &str| {
+        format!("relay <- function(widths = 0, ...) h({splices})\nuser <- function(...) relay({argument}, {others}, ...)")
+    };
+    let reason = "Oak can't check `w =` at test.R:3:29 because there are too many arguments and parameters to match in the calls that may get it, such as the one at test.R:2:36.";
+    check_beside_dots(&[
+        (EXAMPLE, &calls("w = 10"), "size", Some(reason)),
+        (EXAMPLE, &calls("height = 10"), "size", None),
+    ]);
 }
 
 /// R rejects these calls before the rename.

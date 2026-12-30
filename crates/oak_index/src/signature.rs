@@ -375,6 +375,18 @@ pub enum ArgumentMatch {
     Unknown,
 }
 
+impl ArgumentMatch {
+    /// Whether [`match_every_expansion()`] gives the argument a `Dots` or
+    /// `Unknown` match. Treat both as candidates for forwarding.
+    ///
+    /// With parameters `width` and `...`, the `w` in `f(w = 1, ...)`
+    /// matches `width` when `...` is empty. If `...` supplies `width = 2`,
+    /// `w` goes to the function's `...` instead.
+    pub fn may_be_dots(self) -> bool {
+        matches!(self, Self::Dots | Self::Unknown)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchKind {
     Exact,
@@ -666,6 +678,19 @@ pub fn expand_dots<'a>(
     outer_map: &ArgumentMap,
     receiver: &[SuppliedArgument<'a>],
 ) -> Vec<(ArgumentSource, SuppliedArgument<'a>)> {
+    expand_dots_where(outer, outer_map, receiver, |matched| {
+        matched == ArgumentMatch::Dots
+    })
+}
+
+/// Like [`expand_dots()`], but each splice includes the outer arguments
+/// whose match in `outer_map` satisfies `passes`.
+pub fn expand_dots_where<'a>(
+    outer: &[SuppliedArgument<'a>],
+    outer_map: &ArgumentMap,
+    receiver: &[SuppliedArgument<'a>],
+    passes: impl Fn(ArgumentMatch) -> bool,
+) -> Vec<(ArgumentSource, SuppliedArgument<'a>)> {
     let mut expanded = Vec::new();
     for (index, argument) in receiver.iter().enumerate() {
         if *argument != SuppliedArgument::ForwardedDots {
@@ -676,7 +701,7 @@ pub fn expand_dots<'a>(
             .iter()
             .zip(outer_map.arguments())
             .enumerate()
-            .filter(|(_, (_, matched))| **matched == ArgumentMatch::Dots)
+            .filter(|(_, (_, matched))| passes(**matched))
             .map(|(index, (argument, _))| (ArgumentSource::Outer(index), *argument));
         expanded.extend(forwarded);
     }

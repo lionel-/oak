@@ -19,8 +19,6 @@ use oak_db::Scope;
 use oak_index::replacement::replacement;
 use oak_index::replacement::Replacement;
 use oak_index::signature::is_uncertain_name;
-use oak_index::signature::match_every_expansion;
-use oak_index::signature::match_supplied;
 use oak_index::signature::ArgumentMap;
 use oak_index::signature::ArgumentMatch;
 use oak_index::signature::ArgumentSource;
@@ -28,15 +26,19 @@ use oak_index::signature::CallArguments;
 use oak_index::signature::MatchKind;
 use oak_index::signature::Signature;
 use oak_index::signature::SuppliedArgument;
-use oak_semantic::ForwardedCall;
-use oak_semantic::ForwardingLookup;
+use oak_semantic::CallComparison;
+use oak_semantic::CallLookup;
+use oak_semantic::CallMatches;
+use oak_semantic::CalleeMatch;
+use oak_semantic::ComparedArgument;
 use oak_semantic::ForwardingSite;
+use oak_semantic::MatchComparison;
+use oak_semantic::ReceiverComparison;
 use oak_semantic::ReceiverMatch;
 use oak_semantic::SemanticModel;
 use oak_semantic::Substitution;
 use oak_semantic::Type;
 use oak_semantic::Unresolved;
-use oak_semantic::WrapperMatch;
 
 use crate::name_resolution::candidate_functions;
 use crate::rename::site_location;
@@ -48,6 +50,9 @@ use crate::FileRange;
 /// an abbreviation of the renamed parameter, every argument must match as
 /// before, even in calls Oak can't edit. This includes the arguments that
 /// reach the function through the `...` of one wrapper.
+///
+/// When a call forwards `...`, Oak refuses the rename if a name written
+/// alongside `...` could match differently, directly or through a wrapper.
 pub(crate) struct ParameterRename<'a, 'db> {
     db: &'db dyn Db,
     owner: FunctionId<'db>,
@@ -62,7 +67,7 @@ pub(crate) struct ParameterRename<'a, 'db> {
     /// an edit.
     forwards: OnceCell<bool>,
     /// Shared by all the calls, so that each wrapper is searched only once.
-    forwarding: ForwardingLookup<'db>,
+    calls: CallLookup<'db>,
 }
 
 impl<'a, 'db> ParameterRename<'a, 'db> {
@@ -144,7 +149,7 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
             after,
             slot,
             forwards: OnceCell::new(),
-            forwarding: ForwardingLookup::new(db),
+            calls: CallLookup::new(db),
         }))
     }
 
@@ -165,7 +170,8 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
     /// match differently after the rename.
     ///
     /// Keep calls with unreadable arguments because we can't rule out such a
-    /// name. Treat forwarded `...` as empty, just as the matcher does.
+    /// name. For a call that forwards `...`, the filter considers only the
+    /// names written alongside it.
     ///
     /// This skips `h(1, ...)` even if `...` could supply a named argument
     /// that matches differently after the rename.
@@ -204,12 +210,8 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
         let mut files = workspace_files(db).clone();
         files.sort_by_cached_key(|file| file.path(db).to_url().to_string());
         files.into_iter().flat_map(move |file| {
-            let model = SemanticModel::new(db, file);
             file.analyzed_calls(db, keep)
-                .filter_map(move |(scope, call)| {
-                    let head = model.call_head_type(scope, &call);
-                    self.affected_name(file, scope, &call, head).transpose()
-                })
+                .filter_map(move |(scope, call)| self.affected_name(file, scope, &call).transpose())
                 .map(move |name| name.map(|range| FileRange { file, range }))
         })
     }
@@ -224,14 +226,14 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
         file: File,
         scope: Scope<'db>,
         call: &RCall,
-        head: Type<'db>,
     ) -> Result<Option<TextRange>, String> {
-        let direct = match self.may_call_owner(head) {
-            true => self.check_call(file, call, head)?,
+        let answer = self.calls.resolve(scope, call);
+        let direct = match self.may_call_owner(answer.head()) {
+            true => self.check_call(file, call, &answer)?,
             false => None,
         };
         let edited = direct.map(|(index, _)| index);
-        let forwarded = self.check_forwarded_call(file, scope, call, edited)?;
+        let forwarded = self.check_forwarded_call(file, call, &answer, edited)?;
         Ok(direct.map(|(_, name)| name).or(forwarded))
     }
 
@@ -254,7 +256,7 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
         &self,
         file: File,
         call: &RCall,
-        head: Type<'db>,
+        answer: &CallMatches<'db>,
     ) -> Result<Option<(usize, TextRange)>, String> {
         let arguments = self.readable_arguments(file, call)?;
         let supplied = arguments.supplied();
@@ -269,25 +271,28 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
                 },
                 _ => None,
             });
-        // `match_supplied()` can't account for a pipe input that Oak can't
-        // place or for the `value` that an assignment supplies to the setter.
-        if let Some(argument) = &relevant {
-            if arguments.has_unplaced_input() {
+        // Without a relevant name, the rename preserves both named and
+        // positional matches (see `may_affect()`).
+        let Some(argument) = relevant else {
+            return Ok(None);
+        };
+        // The written arguments omit an unplaced pipe input and the `value`
+        // that an assignment supplies to the setter.
+        if arguments.has_unplaced_input() {
+            return Err(format!(
+                "{argument} is in a pipe stage, which can receive arguments that aren't written in the call."
+            ));
+        }
+        match replacement(call) {
+            None => {},
+            Some(Replacement::Possible) => {
+                return Err(possible_replacement(&argument));
+            },
+            Some(Replacement::Setter | Replacement::GetterAndSetter | Replacement::Fails) => {
                 return Err(format!(
-                    "{argument} is in a pipe stage, which can receive arguments that aren't written in the call."
+                    "{argument} is in the target of an assignment, which Oak doesn't check."
                 ));
-            }
-            match replacement(call) {
-                None => {},
-                Some(Replacement::Possible) => {
-                    return Err(possible_replacement(argument));
-                },
-                Some(Replacement::Setter | Replacement::GetterAndSetter | Replacement::Fails) => {
-                    return Err(format!(
-                        "{argument} is in the target of an assignment, which Oak doesn't check."
-                    ));
-                },
-            }
+            },
         }
 
         // Both matches assume `...` is empty. Say "could" because a
@@ -297,44 +302,61 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
             true => "could",
             false => "would",
         };
-        let before = match_supplied(self.before, &supplied);
-        let edited = self.argument_to_edit(head, &supplied, &before);
-        let mut renamed = supplied.clone();
-        if let Some(SuppliedArgument::Named { name, .. }) =
-            edited.and_then(|index| renamed.get_mut(index))
-        {
-            *name = self.new;
-        }
+        let edited = self.argument_to_edit(answer, &supplied);
+        let names = edited.map(|index| (index, self.new));
+        let comparison = answer.compare(self.change(names.as_slice()));
+        let Some(matches) = comparison.with_empty_dots(self.owner) else {
+            return Err(format!("Oak can't check {argument}."));
+        };
         // `ArgumentMap` counts the formals an ambiguous name could match.
         // Without an edit, only the renamed formal can enter or leave that
         // set, so the count suffices. We never edit an ambiguous call.
+        let is_rejected = matches.before.is_rejected();
         let expected = match edited {
-            Some(index) => before.with_exact_match(index),
-            None => before.clone(),
+            Some(index) => matches.before.with_exact_match(index),
+            None => matches.before.clone(),
         };
-        let after = match_supplied(&self.after, &renamed);
-        if expected != after {
-            return Err(self
-                .changed_name(&supplied, &expected, &after, modal, location)
-                .unwrap_or_else(|| {
-                    format!(
-                        "the call at {} {modal} match its arguments differently.",
-                        self.call_location(file, call)
-                    )
-                }));
+        let matches = MatchComparison {
+            before: expected,
+            ..matches
+        };
+        if matches.before != matches.after {
+            let changed =
+                self.changed_name(matches.arguments(), &supplied)
+                    .and_then(|(index, change)| {
+                        let argument = self.describe_name(file, &arguments, &supplied, index)?;
+                        Some(format!("{argument} {modal} {change}."))
+                    });
+            return Err(changed.unwrap_or_else(|| {
+                format!(
+                    "the call at {} {modal} match its arguments differently.",
+                    self.call_location(file, call)
+                )
+            }));
         }
-        if relevant.is_some() && before.is_rejected() {
+        if is_rejected {
             return Err(format!(
                 "R rejects the arguments of the call at {}, so Oak can't check it.",
                 self.call_location(file, call)
             ));
         }
 
-        let Some(index) = edited.filter(|&index| supplied[index] != renamed[index]) else {
+        let Some(index) = edited.filter(|&index| !self.has_new_name(&supplied[index])) else {
             return Ok(None);
         };
         let name = editable_name(&arguments, index, location)?;
         Ok(Some((index, name)))
+    }
+
+    fn change<'s>(&'s self, names: &'s [(usize, &'s str)]) -> Substitution<'s, 'db> {
+        Substitution {
+            names,
+            signature: Some((self.owner, &self.after)),
+        }
+    }
+
+    fn has_new_name(&self, argument: &SuppliedArgument) -> bool {
+        matches!(argument, SuppliedArgument::Named { name, .. } if *name == self.new)
     }
 
     /// The arguments of a call, or a reason to refuse if Oak can't read
@@ -372,16 +394,17 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
     /// that [`Self::check_call()`] edits in the same call.
     ///
     /// Refuse if a known match with the owner would change, or if Oak knows
-    /// that a relevant name may reach the owner but can't check it. An unknown
-    /// destination alone isn't a reason to refuse.
+    /// that a relevant name may reach the owner but can't check it. If the call
+    /// forwards `...`, also refuse if a relevant name written in it could match
+    /// differently (see [`Self::possible_change()`]). An unknown destination
+    /// alone isn't a reason to refuse.
     fn check_forwarded_call(
         &self,
         file: File,
-        scope: Scope<'db>,
         call: &RCall,
+        answer: &CallMatches<'db>,
         edited: Option<usize>,
     ) -> Result<Option<TextRange>, String> {
-        let answer = self.forwarding.follow(scope, call);
         // With an input that Oak can't place or another possible binding of
         // `...`, Oak can't establish which arguments reach the owner. That alone
         // isn't a reason to refuse.
@@ -412,10 +435,7 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
             let relevant = wrappers
                 .iter()
                 .find_map(|wrapper| {
-                    let signature = wrapper.signature(self.db);
-                    let matched = signature
-                        .is_readable()
-                        .then(|| match_every_expansion(signature, &supplied));
+                    let matched = answer.possible_match(*wrapper);
                     self.possibly_forwarded(matched.as_ref(), &supplied)
                 })
                 .and_then(|index| self.describe_name(file, &written, &supplied, index));
@@ -445,7 +465,7 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
 
         let before = answer.matches();
         for site in sites {
-            if let Some((index, reason)) = self.unreadable_forwarding(site, &before, &supplied) {
+            if let Some((index, reason)) = self.unreadable_forwarding(site, before, &supplied) {
                 let argument = self.describe_name(file, arguments, &supplied, index);
                 if let Some(argument) = argument {
                     return Err(format!("Oak can't check {argument} because {reason}."));
@@ -454,7 +474,7 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
         }
 
         let rejected = self
-            .owner_matches(&before)
+            .owner_matches(before)
             .filter(|matched| matched.arguments.is_rejected());
         for matched in rejected {
             let relevant = self
@@ -463,7 +483,7 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
             if let Some(argument) = relevant {
                 return Err(format!(
                     "R rejects the arguments of the call at {} when it passes on {argument}, so Oak can't check it.",
-                    self.site_location(matched.site)
+                    self.site_location(&matched.site)
                 ));
             }
         }
@@ -472,9 +492,8 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
         // which can pass its `...` to itself. The matches must then hold with
         // that edit, because one written call can't take two different ones.
         if edited.is_none() {
-            if let Some(index) = self.forwarded_argument_to_edit(&answer, &before) {
-                if matches!(supplied[index], SuppliedArgument::Named { name, .. } if name == self.new)
-                {
+            if let Some(index) = self.forwarded_argument_to_edit(answer) {
+                if self.has_new_name(&supplied[index]) {
                     return Ok(None);
                 }
                 let location = |index| self.argument_location(file, call, arguments, index);
@@ -483,22 +502,70 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
         }
 
         let names = edited.map(|index| (index, self.new));
-        let after = answer.matches_with(Substitution {
-            names: names.as_slice(),
-            signature: Some((self.owner, &self.after)),
-        });
-        // Both answers list the same receivers. Only a changed match of the
-        // wrapper could remove one. The wrapper's signature or arguments change
-        // only if it is the owner, and `check_call()` has compared that match.
-        let pairs = self.owner_matches(&before).zip(self.owner_matches(&after));
-        for (before, after) in pairs {
-            if let Some(reason) =
-                self.changed_forwarding(file, call, arguments, &supplied, before, after)
-            {
+        let comparison = answer.compare(self.change(names.as_slice()));
+        for callee in comparison.for_every_expansion() {
+            let reason = callee
+                .receivers()
+                .filter(|receiver| receiver.receiver == self.owner)
+                .find_map(|receiver| {
+                    self.changed_forwarding(file, call, arguments, &supplied, &receiver)
+                });
+            if let Some(reason) = reason {
                 return Err(reason);
             }
         }
-        Ok(None)
+        match self.possible_change(file, answer, &comparison, arguments, &supplied) {
+            Some(reason) => Err(reason),
+            None => Ok(None),
+        }
+    }
+
+    /// Why a name written alongside the outer `...` could match the owner
+    /// differently through a wrapper.
+    ///
+    /// The contents of `...` can affect both whether the wrapper forwards
+    /// the name and which parameter receives it. A difference in the open
+    /// view doesn't prove that R accepts any expansion.
+    ///
+    /// Oak checks names written inside a workspace wrapper at the call
+    /// that supplies them.
+    fn possible_change(
+        &self,
+        file: File,
+        answer: &CallMatches<'db>,
+        comparison: &CallComparison<'_, 'db>,
+        arguments: &CallArguments,
+        supplied: &[SuppliedArgument],
+    ) -> Option<String> {
+        if !supplied.contains(&SuppliedArgument::ForwardedDots) {
+            return None;
+        }
+        // Skip the open comparison unless a wrapper might pass a relevant
+        // name to the owner.
+        let may_reach_owner = answer.matches().iter().any(|callee| {
+            let calls_owner = |matched: &ReceiverMatch| matched.receiver == self.owner;
+            callee.receivers.iter().any(calls_owner) &&
+                supplied.iter().enumerate().any(|(index, argument)| {
+                    self.may_name_parameter(argument) &&
+                        callee.arguments.arguments()[index].may_be_dots()
+                })
+        });
+        if !may_reach_owner {
+            return None;
+        }
+        comparison.with_open_dots().iter().find_map(|callee| {
+            callee
+                .receivers()
+                .filter(|receiver| receiver.receiver == self.owner)
+                .find_map(|receiver| {
+                    let (index, change) = self.changed_name(receiver.arguments(), supplied)?;
+                    let argument = self.describe_name(file, arguments, supplied, index)?;
+                    let location = self.site_location(receiver.site);
+                    Some(format!(
+                        "{argument} could {change} when the call at {location} passes it on."
+                    ))
+                })
+        })
     }
 
     /// A relevant argument of a readable outer call, and why Oak can't check
@@ -506,7 +573,7 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
     fn unreadable_forwarding(
         &self,
         site: &ForwardingSite<'db>,
-        matches: &[WrapperMatch<'_, 'db>],
+        matches: &[CalleeMatch<'db>],
         supplied: &[SuppliedArgument],
     ) -> Option<(usize, String)> {
         let problem = if !site.wrapper().signature(self.db).is_readable() {
@@ -520,7 +587,7 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
         };
         let matched = matches
             .iter()
-            .find(|matched| matched.wrapper == site.wrapper())
+            .find(|matched| matched.callee == site.wrapper())
             .map(|matched| &matched.arguments);
         if matched.is_some_and(ArgumentMap::is_rejected) {
             return None;
@@ -530,9 +597,8 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
     }
 
     /// The index in the outer call of the first argument that has a relevant
-    /// name and that a wrapper may pass on. The argument must match the wrapper's
-    /// `...`. If Oak can't read the wrapper's parameters, `matched` is `None` and
-    /// any relevant name may reach the owner.
+    /// name and that a wrapper may pass on. If Oak can't read the wrapper's
+    /// parameters, `matched` is `None` and any relevant name may reach the owner.
     fn possibly_forwarded(
         &self,
         matched: Option<&ArgumentMap>,
@@ -540,18 +606,18 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
     ) -> Option<usize> {
         supplied.iter().enumerate().position(|(index, argument)| {
             self.may_name_parameter(argument) &&
-                matched.is_none_or(|matched| matched.arguments()[index] == ArgumentMatch::Dots)
+                matched.is_none_or(|matched| matched.arguments()[index].may_be_dots())
         })
     }
 
     /// The matches with the owner, in the order of the calls that make them.
-    fn owner_matches<'m, 's>(
+    fn owner_matches<'m>(
         &'m self,
-        matches: &'m [WrapperMatch<'s, 'db>],
-    ) -> impl Iterator<Item = &'m ReceiverMatch<'s, 'db>> {
+        matches: &'m [CalleeMatch<'db>],
+    ) -> impl Iterator<Item = &'m ReceiverMatch<'db>> {
         matches
             .iter()
-            .flat_map(|wrapper| &wrapper.receivers)
+            .flat_map(|callee| &callee.receivers)
             .filter(|matched| matched.receiver == self.owner)
     }
 
@@ -559,7 +625,7 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
     /// whose name may concern the renamed parameter.
     fn relevant_source(
         &self,
-        matched: &ReceiverMatch<'_, 'db>,
+        matched: &ReceiverMatch<'db>,
         supplied: &[SuppliedArgument],
     ) -> Option<usize> {
         matched.sources.iter().find_map(|source| match *source {
@@ -581,12 +647,8 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
     ///
     /// The edit must keep every other match, at the wrapper too. For example,
     /// a parameter `size` of the wrapper would take `size = 10` for itself.
-    fn forwarded_argument_to_edit(
-        &self,
-        answer: &ForwardedCall<'db>,
-        before: &[WrapperMatch<'_, 'db>],
-    ) -> Option<usize> {
-        let [wrapper] = before else {
+    fn forwarded_argument_to_edit(&self, answer: &CallMatches<'db>) -> Option<usize> {
+        let [wrapper] = answer.matches() else {
             return None;
         };
         let [matched] = wrapper.receivers.as_slice() else {
@@ -605,70 +667,70 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
             return None;
         }
 
-        let after = answer.matches_with(Substitution {
-            names: &[(index, self.new)],
-            signature: Some((self.owner, &self.after)),
-        });
-        let [edited_wrapper] = after.as_slice() else {
+        let names = [(index, self.new)];
+        let comparison = answer.compare(self.change(&names)).for_every_expansion();
+        let [compared] = comparison.as_slice() else {
             return None;
         };
-        let [edited] = edited_wrapper.receivers.as_slice() else {
+        let [edited] = compared.after.receivers.as_slice() else {
             return None;
         };
         // Check the wrapper's match explicitly, although the sources would also
         // differ if the wrapper kept the renamed argument.
-        let keeps_matches = edited_wrapper.arguments == wrapper.arguments &&
+        let keeps_matches = compared.after.arguments == wrapper.arguments &&
             edited.sources == matched.sources &&
             edited.arguments == matched.arguments.with_exact_match(position);
         keeps_matches.then_some(index)
     }
 
     /// Why the owner would get the arguments differently at one call inside a
-    /// wrapper. `None` if every established match stays the same.
+    /// wrapper. Gaining or losing an argument counts as a change.
+    /// Returns `None` if every established match stays the same.
     fn changed_forwarding(
         &self,
         file: File,
         call: &RCall,
         arguments: &CallArguments,
         supplied: &[SuppliedArgument],
-        before: &ReceiverMatch<'_, 'db>,
-        after: &ReceiverMatch<'_, 'db>,
+        receiver: &ReceiverComparison<'_, 'db>,
     ) -> Option<String> {
-        let reaches_owner = self.relevant_source(before, supplied).is_some();
+        let reaches_owner = receiver
+            .before
+            .is_some_and(|before| self.relevant_source(before, supplied).is_some());
         let changes = || {
-            before
-                .arguments
+            receiver
                 .arguments()
-                .iter()
-                .zip(after.arguments.arguments())
-                .zip(before.sources.iter())
-                .filter(move |((before, after), _)| has_changed(**before, **after, reaches_owner))
+                .filter(move |argument| match (argument.before, argument.after) {
+                    (Some(before), Some(after)) => has_changed(before, after, reaches_owner),
+                    _ => true,
+                })
         };
         changes().next()?;
 
-        let inner_file = before.site.scope().file(self.db);
-        let inner_location = self.site_location(before.site);
+        let site = receiver.site;
+        let inner_file = site.scope().file(self.db);
+        let inner_location = self.site_location(site);
         // Prefer an argument of the outer call. The user can change that one
         // without affecting the other calls of the wrapper.
-        let outer = changes().find_map(|((before, after), source)| {
-            let ArgumentSource::Outer(index) = *source else {
+        let outer = changes().find_map(|changed| {
+            let ArgumentSource::Outer(index) = changed.source else {
                 return None;
             };
             let argument = self.describe_name(file, arguments, supplied, index)?;
-            let change = self.describe_change(*before, *after);
+            let change = self.describe_change(changed.before?, changed.after?);
             Some(format!(
                 "{argument} would {change} when the call at {inner_location} passes it on."
             ))
         });
         let fixed = || {
-            let inner = before.site.arguments()?;
+            let inner = site.arguments()?;
             let inner_supplied = inner.supplied();
-            changes().find_map(|((before, after), source)| {
-                let ArgumentSource::Receiver(index) = *source else {
+            changes().find_map(|changed| {
+                let ArgumentSource::Receiver(index) = changed.source else {
                     return None;
                 };
                 let argument = self.describe_name(inner_file, inner, &inner_supplied, index)?;
-                let change = self.describe_change(*before, *after);
+                let change = self.describe_change(changed.before?, changed.after?);
                 Some(format!(
                     "{argument} would {change} with the arguments of the call at {}.",
                     self.call_location(file, call)
@@ -746,17 +808,19 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
     /// [`ArgumentMap::formal_argument()`].
     fn argument_to_edit(
         &self,
-        head: Type<'db>,
+        answer: &CallMatches<'db>,
         supplied: &[SuppliedArgument],
-        before: &ArgumentMap,
     ) -> Option<usize> {
-        if head != Type::Function(self.owner) ||
-            supplied.contains(&SuppliedArgument::ForwardedDots) ||
-            before.is_rejected()
+        if answer.head() != Type::Function(self.owner) ||
+            supplied.contains(&SuppliedArgument::ForwardedDots)
         {
             return None;
         }
-        let index = self.renamed_argument(before)?;
+        let matched = answer.match_with_empty_dots(self.owner)?;
+        if matched.is_rejected() {
+            return None;
+        }
+        let index = self.renamed_argument(&matched)?;
         (!self.forwards_caller_arguments()).then_some(index)
     }
 
@@ -780,31 +844,30 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
             .get_or_init(|| may_forward_caller_arguments(self.db, self.owner))
     }
 
-    /// Report the first named argument whose match changes. A positional
-    /// argument can move only because a named match changed.
+    /// The index and description of the first changed match for a relevant
+    /// name in the outer call. Use complete matches or the open view.
+    ///
+    /// A positional argument can move because a name written inside the
+    /// wrapper changes its match. That name belongs to the wrapper's call.
     fn changed_name(
         &self,
+        arguments: impl Iterator<Item = ComparedArgument>,
         supplied: &[SuppliedArgument],
-        before: &ArgumentMap,
-        after: &ArgumentMap,
-        modal: &str,
-        location: impl Fn(usize) -> String,
-    ) -> Option<String> {
-        supplied
-            .iter()
-            .enumerate()
-            .find_map(|(index, argument)| match argument {
-                SuppliedArgument::Named { name, .. }
-                    if before.arguments()[index] != after.arguments()[index] =>
-                {
-                    let change =
-                        self.describe_change(before.arguments()[index], after.arguments()[index]);
-                    Some(format!(
-                        "`{name} =` at {} {modal} {change}.",
-                        location(index)
-                    ))
-                },
-                _ => None,
+    ) -> Option<(usize, String)> {
+        arguments
+            .filter(|argument| argument.before != argument.after)
+            .find_map(|argument| {
+                let ArgumentSource::Outer(index) = argument.source else {
+                    return None;
+                };
+                if !self.may_name_parameter(&supplied[index]) {
+                    return None;
+                }
+                let change = match (argument.before, argument.after) {
+                    (Some(before), Some(after)) => self.describe_change(before, after),
+                    _ => "go to a different function".to_string(),
+                };
+                Some((index, change))
             })
     }
 
@@ -934,8 +997,9 @@ fn possible_replacement(argument: &str) -> String {
 ///
 /// When the outer call forwards its own `...`, a partial match can depend on
 /// what `...` contains. An `Unknown` match may already send the argument to
-/// `...`, so comparing `Unknown` with `Dots` doesn't establish a change. Oak
-/// can still establish two things:
+/// `...`, so comparing `Unknown` with `Dots` doesn't establish a change.
+/// [`ParameterRename::possible_change()`] checks for possible changes
+/// separately. Oak can still establish two things:
 ///
 /// - The name starts or stops naming a parameter exactly.
 /// - R rejects the argument as unused after the rename. Count this only if the

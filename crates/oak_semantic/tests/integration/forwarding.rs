@@ -12,11 +12,12 @@ use oak_index::signature::ArgumentMatch;
 use oak_index::signature::ArgumentSource;
 use oak_index::signature::MatchKind;
 use oak_index::signature::Signature;
-use oak_semantic::ForwardedCall;
-use oak_semantic::ForwardingLookup;
+use oak_semantic::CallLookup;
+use oak_semantic::CallMatches;
+use oak_semantic::CalleeMatch;
 use oak_semantic::Substitution;
+use oak_semantic::Type;
 use oak_semantic::Unresolved;
-use oak_semantic::WrapperMatch;
 
 use crate::support::install_package;
 use crate::support::upsert;
@@ -51,11 +52,11 @@ fn answer(source: &str, outer: &str) -> Vec<String> {
 
 fn answer_in(db: &OakDatabase, file: File, outer: &str) -> Vec<String> {
     let (scope, call) = call_at(db, file, outer);
-    let lookup = ForwardingLookup::new(db);
-    shown(db, &lookup.follow(scope, &call))
+    let lookup = CallLookup::new(db);
+    shown(db, &lookup.resolve(scope, &call))
 }
 
-fn shown<'db>(db: &'db OakDatabase, answer: &ForwardedCall<'db>) -> Vec<String> {
+fn shown<'db>(db: &'db OakDatabase, answer: &CallMatches<'db>) -> Vec<String> {
     let mut lines = Vec::new();
     if !answer.unresolved().is_empty() {
         lines.push(format!("outer: {:?}", answer.unresolved()));
@@ -66,7 +67,7 @@ fn shown<'db>(db: &'db OakDatabase, answer: &ForwardedCall<'db>) -> Vec<String> 
             lines.push(format!("  {call}: {:?}", site.unresolved()));
         }
     }
-    lines.extend(shown_matches(db, &answer.matches(), None));
+    lines.extend(shown_matches(db, answer.matches(), None));
     if let Some(route) = answer.complete_route() {
         let [wrapper, receiver] = [route.wrapper(), route.receiver()].map(|f| name(db, f));
         lines.push(format!("route: {wrapper} -> {receiver}"));
@@ -74,9 +75,17 @@ fn shown<'db>(db: &'db OakDatabase, answer: &ForwardedCall<'db>) -> Vec<String> 
     lines
 }
 
+fn changed_matches<'db>(
+    answer: &CallMatches<'db>,
+    change: Substitution<'_, 'db>,
+) -> Vec<CalleeMatch<'db>> {
+    let compared = answer.compare(change).for_every_expansion();
+    compared.into_iter().map(|callee| callee.after).collect()
+}
+
 fn shown_matches<'db>(
     db: &'db OakDatabase,
-    matches: &[WrapperMatch<'_, 'db>],
+    matches: &[CalleeMatch<'db>],
     changed: Option<(FunctionId<'db>, &Signature)>,
 ) -> Vec<String> {
     let signature = |function: FunctionId<'db>| match changed {
@@ -89,8 +98,8 @@ fn shown_matches<'db>(
             .map(|index| index.to_string())
             .collect();
         lines.push(shown_map(
-            &name(db, outer.wrapper),
-            &signature(outer.wrapper),
+            &name(db, outer.callee),
+            &signature(outer.callee),
             &outer.arguments,
             &sources,
         ));
@@ -825,8 +834,8 @@ fn test_complete_route() {
             .find(|start| call.contains(start))
             .unwrap();
         let (scope, outer) = call_at(&db, file, start);
-        let lookup = ForwardingLookup::new(&db);
-        let answer = lookup.follow(scope, &outer);
+        let lookup = CallLookup::new(&db);
+        let answer = lookup.resolve(scope, &outer);
         assert_eq!(
             (relay, call, answer.complete_route().is_some()),
             (relay, call, expected)
@@ -851,23 +860,24 @@ fn test_matches_with_a_substitution() {
     );
     let mut db = OakDatabase::new();
     let file = upsert(&mut db, "test.R", &source);
-    let lookup = ForwardingLookup::new(&db);
-    let follow = |text: &str| {
+    let lookup = CallLookup::new(&db);
+    let resolve = |text: &str| {
         let (scope, call) = call_at(&db, file, text);
-        lookup.follow(scope, &call)
+        lookup.resolve(scope, &call)
     };
 
-    let answer = follow("relay(width");
+    let answer = resolve("relay(width");
     let written = lines(&["relay(0 dots)", "  h(r0 weight~, o0 width=)"]);
-    assert_eq!(shown_matches(&db, &answer.matches(), None), written);
+    assert_eq!(shown_matches(&db, answer.matches(), None), written);
     let Some(route) = answer.complete_route() else {
         panic!("no route");
     };
     let h = route.receiver();
     let renamed = h.signature(&db).with_formal_name(0, "size").unwrap();
     let signature = Some((h, &renamed));
-    let changed = |change: Substitution<'_, '_>| {
-        shown_matches(&db, &answer.matches_with(change), change.signature)
+    let changed = |change| {
+        let change: Substitution = change;
+        shown_matches(&db, &changed_matches(&answer, change), change.signature)
     };
 
     // The signature alone.
@@ -896,9 +906,9 @@ fn test_matches_with_a_substitution() {
     );
 
     // The same `w = 3` supplies another parameter in another call.
-    let answer = follow("relay(weight");
+    let answer = resolve("relay(weight");
     assert_eq!(
-        shown_matches(&db, &answer.matches(), None),
+        shown_matches(&db, answer.matches(), None),
         lines(&["relay(0 dots)", "  h(r0 width~, o0 weight=)"])
     );
 
@@ -912,7 +922,7 @@ fn test_matches_with_a_substitution() {
     assert_eq!(
         shown_matches(
             &db,
-            &answer.matches_with(Substitution {
+            &changed_matches(&answer, Substitution {
                 names: &[],
                 signature
             }),
@@ -920,6 +930,335 @@ fn test_matches_with_a_substitution() {
         ),
         lines(&["relay(0 weight=)", "  h(r0 ambiguous) rejected"])
     );
+}
+
+/// Rename the first receiver's first parameter and the outer arguments at
+/// `renamed` to `size`. Show whether each callee rejects the call before
+/// and after the change, then each receiver and its argument matches.
+fn compared(source: &str, outer: &str, renamed: &[usize]) -> Vec<String> {
+    compared_in(source, outer, renamed, false)
+}
+
+/// Like [`compared()`], in the open view if `open`.
+fn compared_in(source: &str, outer: &str, renamed: &[usize], open: bool) -> Vec<String> {
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "test.R", source);
+    let (scope, call) = call_at(&db, file, outer);
+    let lookup = CallLookup::new(&db);
+    let answer = lookup.resolve(scope, &call);
+    let Some(&changed) = answer.sites().find_map(|site| site.receivers().first()) else {
+        panic!("no receiver");
+    };
+    let signature = changed.signature(&db).with_formal_name(0, "size").unwrap();
+    let names: Vec<_> = renamed.iter().map(|&index| (index, "size")).collect();
+    let change = Substitution {
+        names: &names,
+        signature: Some((changed, &signature)),
+    };
+    let comparison = answer.compare(change);
+    let callees = match open {
+        true => comparison.with_open_dots(),
+        false => comparison.for_every_expansion(),
+    };
+    let mut lines = Vec::new();
+    for callee in callees {
+        let rejected = [callee.before, &callee.after].map(|side| side.arguments.is_rejected());
+        lines.push(format!(
+            "{}: rejected {rejected:?}",
+            name(&db, callee.before.callee)
+        ));
+        for receiver in callee.receivers() {
+            lines.push(format!("  {}", name(&db, receiver.receiver)));
+            for argument in receiver.arguments() {
+                let source = match argument.source {
+                    ArgumentSource::Outer(index) => format!("o{index}"),
+                    ArgumentSource::Receiver(index) => format!("r{index}"),
+                };
+                let side = |matched: Option<ArgumentMatch>| match matched {
+                    None => "absent".to_string(),
+                    Some(ArgumentMatch::Formal { index, .. }) => format!("#{index}"),
+                    Some(matched) => format!("{matched:?}"),
+                };
+                let [before, after] = [argument.before, argument.after].map(side);
+                lines.push(format!("    {source} {before} -> {after}"));
+            }
+        }
+    }
+    lines
+}
+
+#[test]
+fn test_comparison_pairs_the_arguments_by_source() {
+    let compared = |relay: &str, outer: &str, renamed: &[usize]| {
+        let source = format!("{H}{relay}\n{outer}");
+        compared(&source, "relay(", renamed)
+    };
+    assert_eq!(
+        compared("relay <- function(...) h(3, ...)", "relay(width = 10)", &[]),
+        lines(&[
+            "relay: rejected [false, false]",
+            "  h",
+            "    r0 #1 -> #0",
+            "    o0 #0 -> Dots",
+        ])
+    );
+    // `size` matches the wrapper's parameter exactly, so neither splice gets it.
+    assert_eq!(
+        compared(
+            "relay <- function(size, ...) h(..., weight = 3, ...)",
+            "relay(width = 10, other = 2)",
+            &[0]
+        ),
+        lines(&[
+            "relay: rejected [false, false]",
+            "  h",
+            "    o0 #0 -> absent",
+            "    o1 Dots -> Dots",
+            "    r1 #1 -> #1",
+            "    o0 Duplicate { index: 0 } -> absent",
+            "    o1 Dots -> Dots",
+        ])
+    );
+    // Both arguments name `size` after the rename.
+    assert_eq!(
+        compared(
+            "relay <- function(size, ...) h(...)",
+            "relay(size = 1, width = 10)",
+            &[1]
+        ),
+        lines(&[
+            "relay: rejected [false, true]",
+            "  h",
+            "    o1 #0 -> absent",
+        ])
+    );
+    // Renaming the second `x` removes the duplicate.
+    assert_eq!(
+        compared(
+            "relay <- function(x, ...) h(...)",
+            "relay(x = 1, x = 2)",
+            &[1]
+        ),
+        lines(&[
+            "relay: rejected [true, false]",
+            "  h",
+            "    o1 absent -> #0",
+        ])
+    );
+    // The duplicate `x` prevents `relay()` from running in either case.
+    assert_eq!(
+        compared(
+            "relay <- function(x, ...) h(...)",
+            "relay(x = 1, x = 2)",
+            &[]
+        ),
+        lines(&["relay: rejected [true, true]"])
+    );
+}
+
+/// Each row gives the wrapper's parameters and body, the outer call's
+/// arguments and the expected open comparison when `h()` renames `width`
+/// to `size`.
+#[test]
+fn test_comparison_with_open_dots() {
+    let rows: &[(&str, &str, &str, &[&str])] = &[
+        ("...", "h(...)", "width = 1, height = 2, ...", &[
+            "relay: rejected [false, false]",
+            "  h",
+            "    o0 #0 -> Dots",
+            "    o1 Dots -> Dots",
+            "    o2 Dots -> Dots",
+        ]),
+        // If `...` supplies `widths` exactly, `relay()` forwards both `w` and
+        // `5` to `h()`.
+        ("widths, ...", "h(...)", "w = 1, 5, ...", &[
+            "relay: rejected [false, false]",
+            "  h",
+            "    o0 AmbiguousPartial { candidates: 2 } -> #1",
+            "    o1 #0 -> #0",
+            "    o2 Dots -> Dots",
+        ]),
+        ("widths, ...", "h(...)", "widths = 1, wid = 2, ...", &[
+            "relay: rejected [false, false]",
+            "  h",
+            "    o1 #0 -> Dots",
+            "    o2 Dots -> Dots",
+        ]),
+        // Both splices include `w`, but `weight = 3` appears only once.
+        ("widths, ...", "h(..., weight = 3, ...)", "w = 1, ...", &[
+            "relay: rejected [false, false]",
+            "  h",
+            "    o0 #0 -> Dots",
+            "    o1 Dots -> Dots",
+            "    r1 #1 -> #1",
+            "    o0 Duplicate { index: 0 } -> Dots",
+            "    o1 Dots -> Dots",
+        ]),
+        // `we` takes `weight` on both sides. Only the match of `w` changes.
+        ("...", "h(...)", "we = 1, w = 2, ...", &[
+            "relay: rejected [false, false]",
+            "  h",
+            "    o0 #1 -> #1",
+            "    o1 AmbiguousPartial { candidates: 2 } -> Duplicate { index: 1 }",
+            "    o2 Dots -> Dots",
+        ]),
+        // `relay()` rejects the call whatever the `...` contains.
+        ("x, ...", "h(...)", "x = 1, x = 2, w = 3, ...", &[
+            "relay: rejected [true, true]",
+        ]),
+    ];
+    for (formals, body, arguments, expected) in rows {
+        let source = format!(
+            "{H}relay <- function({formals}) {body}\nuser <- function(...) relay({arguments})"
+        );
+        assert_eq!(
+            (arguments, compared_in(&source, "relay(", &[], true)),
+            (arguments, lines(expected))
+        );
+    }
+
+    // Without an outer `...`, both views are the same.
+    for (relay, outer) in [
+        (
+            "function(widths, ...) h(..., 3)",
+            "relay(w = 1, wid = 2, 5)",
+        ),
+        ("function(...) h(w = 2, ...)", "relay(width = 1)"),
+    ] {
+        let source = format!("{H}relay <- {relay}\n{outer}");
+        assert_eq!(
+            compared_in(&source, "relay(", &[0], true),
+            compared(&source, "relay(", &[0])
+        );
+    }
+
+    // `relay()` can forward `s`, but an exact `size` matches its own parameter.
+    let source =
+        format!("{H}relay <- function(size, ...) h(...)\nuser <- function(...) relay(s = 1, ...)");
+    assert_eq!(
+        compared_in(&source, "relay(", &[0], true),
+        lines(&[
+            "relay: rejected [false, false]",
+            "  h",
+            "    o0 Dots -> absent",
+            "    o1 Dots -> Dots",
+        ])
+    );
+}
+
+/// Computing the open view first must not add uncertain arguments to
+/// [`CallMatches::matches()`].
+#[test]
+fn test_open_dots_change_no_certain_match() {
+    let source = format!(
+        "{H}relay <- function(widths, ...) h(...)
+user <- function(...) relay(w = 1, width = 2, x = 3, 4, widths_ = 5, ...)"
+    );
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "test.R", &source);
+    let (scope, call) = call_at(&db, file, "relay(");
+    let lookup = CallLookup::new(&db);
+    let answer = lookup.resolve(scope, &call);
+    let open = answer.compare(Substitution::default()).with_open_dots();
+    let [open] = open.as_slice() else {
+        panic!("one wrapper");
+    };
+    let maps = |sides: [&CalleeMatch; 2]| {
+        sides.map(|side| shown_matches(&db, std::slice::from_ref(side), None))
+    };
+    let expected = lines(&[
+        "relay(0 unknown, 1 unknown, 2 dots, 3 unknown, 4 dots, 5 dots)",
+        "  h(o0 weight~, o1 width=, o2 dots, o3 dots, o4 dots, o5 dots)",
+    ]);
+    assert_eq!(maps([open.before, &open.after]), [
+        expected.clone(),
+        expected
+    ]);
+
+    assert_eq!(
+        shown_matches(&db, answer.matches(), None),
+        lines(&[
+            "relay(0 unknown, 1 unknown, 2 dots, 3 unknown, 4 dots, 5 dots)",
+            "  h(o2 dots, o4 dots, o5 dots)",
+        ])
+    );
+    assert!(answer.complete_route().is_none());
+}
+
+/// Both views use the same size estimate. It counts every `w` at every
+/// splice, even though [`CallMatches::matches()`] omits them all.
+#[test]
+fn test_open_dots_have_the_same_limit() {
+    let answer = |splices: usize| {
+        let splices = vec!["..."; splices].join(", ");
+        let arguments = vec!["w = 1"; 1000].join(", ");
+        let source = format!(
+            "{H}relay <- function(widths, ...) h({splices})
+user <- function(...) relay({arguments}, ...)"
+        );
+        let mut db = OakDatabase::new();
+        let file = upsert(&mut db, "test.R", &source);
+        let (scope, call) = call_at(&db, file, "relay(");
+        let lookup = CallLookup::new(&db);
+        let answer = lookup.resolve(scope, &call);
+        let too_many = answer.unresolved().contains(&Unresolved::TooManyArguments);
+        let supplied = |matches: &[CalleeMatch]| {
+            let receivers = matches.iter().flat_map(|callee| &callee.receivers);
+            receivers
+                .map(|receiver| receiver.sources.len())
+                .collect::<Vec<_>>()
+        };
+        let open = answer.compare(Substitution::default()).with_open_dots();
+        let open: Vec<_> = open
+            .iter()
+            .flat_map(|callee| supplied(std::slice::from_ref(callee.before)))
+            .collect();
+        (too_many, supplied(answer.matches()), open)
+    };
+    assert_eq!(answer(1000), (false, vec![1000], vec![1_001_000]));
+    assert_eq!(answer(2000), (true, vec![], vec![]));
+}
+
+/// The limit on expansions doesn't apply to the match of the written call.
+#[test]
+fn test_comparison_with_empty_dots() {
+    let splices = vec!["..."; 2000].join(", ");
+    let arguments = vec!["1"; 1000].join(", ");
+    let source = format!(
+        "{H}relay <- function(width = 1, ...) h({splices})
+user <- function(...) relay(w = 1, ...)
+relay(w = 1, {arguments})
+relay(w = 1) <- 2"
+    );
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "test.R", &source);
+    let lookup = CallLookup::new(&db);
+    let first = |text: &str| {
+        let (scope, call) = call_at(&db, file, text);
+        let answer = lookup.resolve(scope, &call);
+        let relay = answer.head();
+        let Type::Function(relay) = relay else {
+            panic!("no function");
+        };
+        let signature = relay.signature(&db).with_formal_name(0, "size").unwrap();
+        let change = Substitution {
+            names: &[],
+            signature: Some((relay, &signature)),
+        };
+        let compared = answer.compare(change).with_empty_dots(relay)?;
+        let original = answer.match_with_empty_dots(relay);
+        assert_eq!(original.as_ref(), Some(&compared.before));
+        Some([compared.before, compared.after].map(|map| map.arguments()[0]))
+    };
+    let width = ArgumentMatch::Formal {
+        index: 0,
+        kind: MatchKind::Partial,
+    };
+    let changed = Some([width, ArgumentMatch::Dots]);
+    assert_eq!(first("relay(w = 1, ...)"), changed);
+    assert_eq!(first("relay(w = 1, 1"), changed);
+    // Only `relay<-` runs.
+    assert_eq!(first("relay(w = 1)"), None);
 }
 
 /// A backslash in a substituted name is a character of the name, so its function
@@ -936,11 +1275,10 @@ relay(width = 10)"
     let mut db = OakDatabase::new();
     let file = upsert(&mut db, "test.R", &source);
     let (scope, call) = call_at(&db, file, "relay(");
-    let lookup = ForwardingLookup::new(&db);
-    let answer = lookup.follow(scope, &call);
+    let lookup = CallLookup::new(&db);
+    let answer = lookup.resolve(scope, &call);
 
-    let matches = answer.matches();
-    let [outer] = matches.as_slice() else {
+    let [outer] = answer.matches() else {
         panic!("one wrapper");
     };
     let functions: Vec<FunctionId> = answer
@@ -950,7 +1288,8 @@ relay(width = 10)"
     let [h, other, g] = functions.as_slice() else {
         panic!("three receivers");
     };
-    let changed = |function: FunctionId, new_name: &str| {
+    let changed = |function, new_name: &str| {
+        let function: FunctionId = function;
         let renamed = function
             .signature(&db)
             .with_formal_name(0, new_name)
@@ -959,7 +1298,7 @@ relay(width = 10)"
         let names = &[(0, new_name)];
         let changed = |names| {
             let change = Substitution { names, signature };
-            shown_matches(&db, &answer.matches_with(change), signature)
+            shown_matches(&db, &changed_matches(&answer, change), signature)
         };
         (changed(&[]), changed(names))
     };
@@ -980,7 +1319,7 @@ relay(width = 10)"
         )
     );
     assert_eq!(
-        changed(outer.wrapper, new_name),
+        changed(outer.callee, new_name),
         (
             lines(&["relay(0 dots)", "  h(o0 width=)", "  other(o0 width=)"]),
             lines(&[r"relay(0 a\n=)", "  h()", "  other()"]),
@@ -1042,8 +1381,8 @@ fn test_huge_signatures_are_unresolved() {
         let mut db = OakDatabase::new();
         let file = upsert(&mut db, "test.R", &source);
         let (scope, call) = call_at(&db, file, "relay(");
-        let lookup = ForwardingLookup::new(&db);
-        let answer = lookup.follow(scope, &call);
+        let lookup = CallLookup::new(&db);
+        let answer = lookup.resolve(scope, &call);
         assert_eq!(answer.matches().is_empty(), !answer.unresolved().is_empty());
         answer.unresolved().to_vec()
     };
@@ -1089,8 +1428,8 @@ fn test_many_names_and_parameters_are_unresolved() {
         let mut db = OakDatabase::new();
         let file = upsert(&mut db, "test.R", &source);
         let (scope, call) = call_at(&db, file, "relay(");
-        let lookup = ForwardingLookup::new(&db);
-        let answer = lookup.follow(scope, &call);
+        let lookup = CallLookup::new(&db);
+        let answer = lookup.resolve(scope, &call);
         assert_eq!(
             answer.matches().is_empty(),
             answer.unresolved().contains(&Unresolved::TooManyArguments)
@@ -1137,10 +1476,10 @@ fn test_calls_share_the_facts_of_a_wrapper() {
     let source = format!("{H}relay <- function(...) h(...)\nrelay(1)\n0 |> relay(2)");
     let mut db = OakDatabase::new();
     let file = upsert(&mut db, "test.R", &source);
-    let lookup = ForwardingLookup::new(&db);
+    let lookup = CallLookup::new(&db);
     let [first, second] = ["relay(1", "relay(2"].map(|text| {
         let (scope, call) = call_at(&db, file, text);
-        lookup.follow(scope, &call)
+        lookup.resolve(scope, &call)
     });
     let sites = first.sites().zip(second.sites());
     let shared: Vec<bool> = sites
