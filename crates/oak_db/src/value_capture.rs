@@ -23,6 +23,7 @@ use aether_syntax::RSyntaxToken;
 use biome_rowan::AstNode;
 use biome_rowan::TextRange;
 use biome_rowan::TextSize;
+use oak_core::identifier::is_dot_dot_n;
 use oak_index::replacement::is_modified;
 use oak_index::semantic_index::Definition;
 use oak_index::semantic_index::DefinitionKind;
@@ -34,6 +35,7 @@ use oak_index::semantic_index::UseKind;
 use oak_index::use_def_map::Bindings;
 use oak_index::ScopeId;
 use oak_index::ScopedUseId;
+use oak_index::UseId;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
@@ -214,15 +216,22 @@ impl<'a> CaptureCheck<'a, '_> {
             return None;
         };
         let range = self.map.original_range(read.range())?;
-        let read_name = self.original_name(self.sites.reads.get(&range)?, read.scope(), None)?;
+        let sites = self.sites.reads.get(&range)?;
+        let original = self.original_site(sites, read.scope(), |_| true)?;
+        let read_name = original.name;
+        // R reads `..1` from `...`, never from a variable of that name.
+        if is_dot_dot_n(read_name) || is_dot_dot_n(self.new_name) {
+            return None;
+        }
 
         let site = ScopedUseId {
             scope: read.scope(),
             use_id,
         };
-        let mut writes = self.capturing_writes(site, read_name)?;
+        let (mut writes, stop) = self.capturing_writes(site, read_name)?;
         if self.is_assignment_target(read.range()) ||
-            !self.is_captured_whenever_it_runs(site, read.range(), read_name)
+            !self.is_captured_whenever_it_runs(read, stop, read_name) ||
+            self.may_find_a_sourced_write(original, stop)
         {
             return None;
         }
@@ -239,14 +248,20 @@ impl<'a> CaptureCheck<'a, '_> {
     }
 
     /// The original ranges of the writes that reach `site`, if they cover every
-    /// path and none was a write of `read_name`.
-    fn capturing_writes(&self, site: ScopedUseId, read_name: &str) -> Option<Vec<TextRange>> {
+    /// path and none originally wrote `read_name`. The returned scope is
+    /// the first one, from `site` outwards, that binds the new name on
+    /// every path.
+    fn capturing_writes(
+        &self,
+        site: ScopedUseId,
+        read_name: &str,
+    ) -> Option<(Vec<TextRange>, ScopeId)> {
         let mut writes = Vec::new();
         for environment in lexical_scopes(self.proposed, site, UseKind::Value) {
             let bindings = environment.bindings?;
             self.add_writes(&mut writes, environment.scope, bindings, read_name)?;
             if !bindings.may_be_unbound() {
-                return Some(writes);
+                return Some((writes, environment.scope));
             }
             if environment.unidentified {
                 return None;
@@ -257,8 +272,9 @@ impl<'a> CaptureCheck<'a, '_> {
         if bindings.may_be_unbound() {
             return None;
         }
-        self.add_writes(&mut writes, ScopeId::from(0), bindings, read_name)?;
-        self.owns_top_level().then_some(writes)
+        let top_level = ScopeId::from(0);
+        self.add_writes(&mut writes, top_level, bindings, read_name)?;
+        self.owns_top_level().then_some((writes, top_level))
     }
 
     fn add_writes(
@@ -288,27 +304,55 @@ impl<'a> CaptureCheck<'a, '_> {
         }
         let range = self.map.original_range(write.range())?;
         let sites = self.sites.writes.get(&range)?;
-        let kind = Some(discriminant(write.kind()));
-        (self.original_name(sites, owner, kind)? != read_name).then_some(range)
+        let kind = discriminant(write.kind());
+        let original = self.original_site(sites, owner, |&original| original == kind)?;
+        (original.name != read_name).then_some(range)
     }
 
-    /// The original name, if exactly one site matches the kind and scope.
-    /// Scope IDs belong to one index, so match scopes by kind and by their
-    /// ranges in the original text.
-    fn original_name(
+    /// Scope IDs belong to one index, so match scopes by kind and range
+    /// in the original text. For writes, the definition kind must also
+    /// match. Return `None` unless exactly one site matches.
+    fn original_site<'s, Role>(
         &self,
-        sites: &[OriginalSite<'a>],
+        sites: &'s [OriginalSite<'a, Role>],
         scope: ScopeId,
-        kind: WriteKind,
-    ) -> Option<&'a str> {
+        has_role: impl Fn(&Role) -> bool,
+    ) -> Option<&'s OriginalSite<'a, Role>> {
         let scope = self.proposed.scope(scope);
         let extent = self.map.original_range(scope.range())?;
         let mut counterparts = sites.iter().filter(|site| {
             let original = self.original.scope(site.scope);
-            site.kind == kind && original.kind() == scope.kind() && original.range() == extent
+            has_role(&site.role) && original.kind() == scope.kind() && original.range() == extent
         });
         let site = counterparts.next()?;
-        counterparts.next().is_none().then_some(site.name)
+        counterparts.next().is_none().then_some(site)
+    }
+
+    /// Oak checks one edited file at a time. In
+    /// `size <- 1; source("b.R"); width`, suppose `b.R` assigns `width <- 5`.
+    /// When checking the rename of `width` to `size`, Oak sees the original
+    /// text of `b.R`, so the renamed read appears to find `size <- 1`.
+    /// With both files edited, `b.R` overwrites `size` with 5.
+    ///
+    /// Skip an edited read if a sourced definition reaches the original
+    /// read in `stop` or a closer scope. This misses the capture in
+    /// `source("b.R"); size <- 1; width`, where the assignment runs last.
+    fn may_find_a_sourced_write(&self, read: &OriginalSite<UseId>, stop: ScopeId) -> bool {
+        if read.name == self.new_name {
+            return false;
+        }
+        let Some(extent) = self.map.original_range(self.proposed.scope(stop).range()) else {
+            return true;
+        };
+        self.original
+            .reaching_definitions(read.scope, read.role)
+            .filter(|&(owner, _)| extent.contains_range(self.original.scope(owner).range()))
+            .any(|(owner, id)| {
+                matches!(
+                    self.original.definitions(owner)[id].kind(),
+                    DefinitionKind::Import { .. }
+                )
+            })
     }
 
     /// Whether this file is alone in its loader environments and has no
@@ -326,7 +370,9 @@ impl<'a> CaptureCheck<'a, '_> {
     }
 
     /// Whether the read at `range` is of a variable that an assignment
-    /// modifies, such as `x` in `names(x) <- v` or `x %<>% f()`.
+    /// modifies, as in `names(x) <- v`. Oak records a write to `x` in
+    /// `x %<>% f()` but not in `x[1] %<>% f()`, so the check treats `x`
+    /// in the second expression as an ordinary read.
     ///
     /// For `names(x) <<- v`, R looks up `x` starting in the enclosing frame,
     /// but the index records a read starting in the current frame.
@@ -350,14 +396,14 @@ impl<'a> CaptureCheck<'a, '_> {
     /// same original name, so it doesn't matter when R forces `n`.
     fn is_captured_whenever_it_runs(
         &self,
-        site: ScopedUseId,
-        read: TextRange,
+        read: Occurrence,
+        stop: ScopeId,
         read_name: &str,
     ) -> bool {
         // A read can be inside more than one default, as in
         // `function(a = function(b = x) b) a()`.
         let functions: Vec<TextRange> = self
-            .token_at(read)
+            .token_at(read.range())
             .into_iter()
             .flat_map(|token| token.ancestors())
             .filter(|node| node.kind() == RSyntaxKind::R_PARAMETER_DEFAULT)
@@ -368,12 +414,7 @@ impl<'a> CaptureCheck<'a, '_> {
             return true;
         }
 
-        for scope in self.proposed.ancestor_scope_ids(site.scope) {
-            let bindings = self
-                .proposed
-                .binding_snapshots(site.scope, site.use_id)
-                .find(|(owner, _)| *owner == scope)
-                .map(|(_, bindings)| bindings);
+        for scope in self.proposed.ancestor_scope_ids(read.scope()) {
             let owner = self.proposed.scope(scope);
             if owner.kind() == ScopeKind::Function && functions.contains(&owner.range()) {
                 let symbol = self.proposed.symbols(scope).id(self.new_name);
@@ -387,7 +428,7 @@ impl<'a> CaptureCheck<'a, '_> {
                     return false;
                 }
             }
-            if bindings.is_some_and(|bindings| !bindings.may_be_unbound()) {
+            if scope == stop {
                 break;
             }
         }
@@ -439,31 +480,31 @@ fn operator_targets(index: &SemanticIndex, root: &RSyntaxNode, name: &str) -> Fx
     ranges
 }
 
-/// `None` for a read.
-type WriteKind = Option<Discriminant<DefinitionKind>>;
-
-struct OriginalSite<'a> {
+struct OriginalSite<'a, Role> {
     name: &'a str,
     scope: ScopeId,
-    kind: WriteKind,
+    /// The ID of a read or the kind of a write.
+    role: Role,
 }
+
+type SitesByRange<'a, Role> = FxHashMap<TextRange, Vec<OriginalSite<'a, Role>>>;
 
 /// The value reads and the writes of the two names in the current text, by the
 /// range of the name.
 struct OriginalSites<'a> {
-    reads: FxHashMap<TextRange, Vec<OriginalSite<'a>>>,
-    writes: FxHashMap<TextRange, Vec<OriginalSite<'a>>>,
+    reads: SitesByRange<'a, UseId>,
+    writes: SitesByRange<'a, Discriminant<DefinitionKind>>,
 }
 
 impl<'a> OriginalSites<'a> {
     fn new(index: &SemanticIndex, names: [&'a str; 2]) -> Self {
-        let mut reads: FxHashMap<_, Vec<_>> = FxHashMap::default();
-        let mut writes: FxHashMap<_, Vec<_>> = FxHashMap::default();
+        let mut reads = SitesByRange::default();
+        let mut writes = SitesByRange::default();
         for name in names {
             for read in index.occurrences_of(name) {
                 let OccurrenceUses::Expression {
+                    id,
                     kind: UseKind::Value,
-                    ..
                 } = read.uses()
                 else {
                     continue;
@@ -471,7 +512,7 @@ impl<'a> OriginalSites<'a> {
                 reads.entry(read.range()).or_default().push(OriginalSite {
                     name,
                     scope: read.scope(),
-                    kind: None,
+                    role: id,
                 });
             }
             for scope in index.scope_ids() {
@@ -485,7 +526,7 @@ impl<'a> OriginalSites<'a> {
                     writes.entry(write.range()).or_default().push(OriginalSite {
                         name,
                         scope,
-                        kind: Some(discriminant(write.kind())),
+                        role: discriminant(write.kind()),
                     });
                 }
             }

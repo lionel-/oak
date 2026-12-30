@@ -33,74 +33,46 @@ const SPELLINGS: [Spelling; 4] = [
     ("`my width`", "`my size`", "", "\r\n"),
 ];
 
+/// Starting the rename at any edited variable must give the same result.
+/// Oak refuses the rename for [`Answer::Captured`] and
+/// [`Answer::NeedlessRefusal`]. It returns the edits for [`Answer::Safe`]
+/// and [`Answer::KnownLimit`], even though the latter change the result.
 #[test]
-fn test_rename_refuses_the_captures_in_the_shared_programs() {
-    let is_captured = |answer| matches!(answer, Answer::Captured);
-    for spelling in SPELLINGS {
-        assert_eq!(check_programs(is_captured, spelling), (33, vec![]));
-    }
+fn test_rename_from_every_variable_of_the_shared_programs() {
+    let mismatches: Vec<_> = SPELLINGS
+        .into_iter()
+        .flat_map(|spelling| {
+            PROGRAMS
+                .iter()
+                .flat_map(move |row| mismatches(row, spelling))
+        })
+        .collect();
+    assert_eq!(mismatches, Vec::<String>::new());
 }
 
-#[test]
-fn test_rename_returns_the_edits_of_the_safe_shared_programs() {
-    let is_safe = |answer| matches!(answer, Answer::Safe);
-    for spelling in SPELLINGS {
-        assert_eq!(check_programs(is_safe, spelling), (14, vec![]));
-    }
-}
-
-/// These renames change the program's result, but Oak returns the edits.
-/// Each [`Answer::KnownLimit`] explains which conflict the check misses.
-#[test]
-fn test_rename_misses_the_known_limits_in_the_shared_programs() {
-    let is_limit = |answer| matches!(answer, Answer::KnownLimit(_));
-    for spelling in SPELLINGS {
-        assert_eq!(check_programs(is_limit, spelling), (7, vec![]));
-    }
-}
-
-/// These renames leave the program's result alone, but Oak refuses them. Each
-/// [`Answer::NeedlessRefusal`] explains why.
-#[test]
-fn test_rename_refuses_the_needless_refusals_in_the_shared_programs() {
-    let is_needless = |answer| matches!(answer, Answer::NeedlessRefusal(_));
-    for spelling in SPELLINGS {
-        assert_eq!(check_programs(is_needless, spelling), (4, vec![]));
-    }
-}
-
-/// Try the rename from every edited variable in each selected program.
-/// Return the number of programs and any mismatches.
-fn check_programs(
-    selected: impl Fn(Answer) -> bool,
-    (old, new, prefix, newline): Spelling,
-) -> (usize, Vec<String>) {
+fn mismatches(row: &Program, (old, new, prefix, newline): Spelling) -> Vec<String> {
     let mut mismatches = Vec::new();
-    let mut count = 0;
-    for row in PROGRAMS.iter().filter(|row| selected(row.answer)) {
-        count += 1;
-        let template = format!("{prefix}{}", row.template).replace('\n', newline);
-        let program = render(&template, old, new);
-        let mut db = OakDatabase::new();
-        let (file, path) = place(&mut db, row.place, &program.source);
-        let expected = expected(row, &program, path, old, new);
+    let template = format!("{prefix}{}", row.template).replace('\n', newline);
+    let program = render(&template, old, new);
+    let mut db = OakDatabase::new();
+    let (file, path) = place(&mut db, row.place, &program.source);
+    let expected = expected(row, &program, path, old, new);
 
-        for edit in &program.edits {
-            let start = TextSize::from(edit.start as u32);
-            // A caller's argument name changes with the parameter but isn't a
-            // variable, so it can't start a rename.
-            if program.source[edit.end..].starts_with(" = ") {
-                assert_eq!(prepare_rename(&db, file, start).unwrap(), None);
-                continue;
-            }
-            let actual = renamed(&db, &[file], file, start, new).map(|texts| texts.concat());
-            if actual != expected {
-                let label = row.label;
-                mismatches.push(format!("{label}: {actual:?}, expected {expected:?}"));
-            }
+    for edit in &program.edits {
+        let start = TextSize::from(edit.start as u32);
+        // A caller's argument name changes with the parameter but isn't a
+        // variable, so it can't start a rename.
+        if program.source[edit.end..].starts_with(" = ") {
+            assert_eq!(prepare_rename(&db, file, start).unwrap(), None);
+            continue;
+        }
+        let actual = renamed(&db, &[file], file, start, new).map(|texts| texts.concat());
+        if actual != expected {
+            let label = row.label;
+            mismatches.push(format!("{label}: {actual:?}, expected {expected:?}"));
         }
     }
-    (count, mismatches)
+    mismatches
 }
 
 fn place(db: &mut OakDatabase, place: Place, source: &str) -> (File, &'static str) {
@@ -323,6 +295,180 @@ fn test_rename_returns_nothing_if_any_file_has_a_capture() {
             assert_eq!(renamed(&db, &files, file, start, "size"), expected);
         }
     }
+}
+
+/// When checking the edits to `a.R`, Oak sees the original text of the
+/// files it sources. Starting the rename at any occurrence of `width`
+/// in any of the files must give the same edits or the same refusal.
+#[test]
+fn test_rename_of_a_variable_that_a_sourced_file_defines() {
+    let refused = |read: &str, write: &str| {
+        Err(format!(
+            "Can't rename `width` to `size`: `width` at a.R:{read} would refer to `size` at a.R:{write}."
+        ))
+    };
+    let edits = |a: &str| Ok(a.replace("width", "size"));
+    let assign = "width <- 5\n";
+    for (a, sourced, expected) in [
+        // After the rename, `b.R` overwrites `size` with 5, so the read
+        // still gives 5.
+        ("size <- 1\nsource('b.R')\nwidth\n", [assign, ""], None),
+        (
+            "size <- 1\nf <- function() width\nsource('b.R')\nf()\n",
+            [assign, ""],
+            None,
+        ),
+        (
+            "size <- 1\nsource('c.R')\nwidth\n",
+            [assign, "source('b.R')\n"],
+            None,
+        ),
+        (
+            "f <- function() {\n  size <- 1\n  source('b.R', local = TRUE)\n  width\n}\n",
+            [assign, ""],
+            None,
+        ),
+        // Oak misses the capture when `size <- 1` runs after `source()`.
+        // The read changes from 5 to 1.
+        ("source('b.R')\nsize <- 1\nwidth\n", [assign, ""], None),
+        (
+            "f <- function() {\n  source('b.R', local = TRUE)\n  size <- 1\n  width\n}\n",
+            [assign, ""],
+            None,
+        ),
+        // After the rename, the read finds the parameter instead of the
+        // variable from `b.R`.
+        (
+            "source('b.R')\nf <- function(size) width\nf(9)\n",
+            [assign, ""],
+            Some(("2:21", "2:15")),
+        ),
+        // An inconclusive read doesn't hide a conflict at a later one.
+        (
+            "size <- 1\nsource('b.R')\nwidth\nf <- function(size) width\nf(9)\n",
+            [assign, ""],
+            Some(("4:21", "4:15")),
+        ),
+        // Sourcing `other` doesn't prevent Oak from detecting a capture
+        // of the parameter `width`.
+        (
+            "source('b.R')\nf <- function(width) { size <- 1; width + other }\nf(9)\n",
+            ["other <- 5\n", ""],
+            Some(("2:35", "2:24")),
+        ),
+    ] {
+        let mut db = OakDatabase::new();
+        let sources = [a, sourced[0], sourced[1]];
+        let files = ["a.R", "b.R", "c.R"].map(|name| {
+            let index = usize::from(name.as_bytes()[0] - b'a');
+            upsert(&mut db, name, sources[index])
+        });
+        place_in_workspace_scripts(&mut db, files.to_vec());
+        let expected = match expected {
+            Some((read, write)) => refused(read, write),
+            None => edits(&sources.join("|")),
+        };
+        for (file, source) in files.into_iter().zip(sources) {
+            for (start, _) in source.match_indices("width") {
+                let actual = renamed(&db, &files, file, TextSize::from(start as u32), "size")
+                    .map(|texts| texts.join("|"));
+                assert_eq!((a, start, &actual), (a, start, &expected));
+            }
+        }
+    }
+}
+
+/// Renaming `width` to `size` makes the unchanged read of `size` find
+/// the assignment in `a.R` instead of the one in `b.R`.
+#[test]
+fn test_rename_captures_a_read_of_a_sourced_variable() {
+    let mut db = OakDatabase::new();
+    let source = "source('b.R')\nwidth <- 1\nsize + width\n";
+    let a = upsert(&mut db, "a.R", source);
+    let b = upsert(&mut db, "b.R", "size <- 5\n");
+    place_in_workspace_scripts(&mut db, vec![a, b]);
+    for (start, _) in source.match_indices("width") {
+        assert_eq!(
+            renamed(&db, &[a, b], a, TextSize::from(start as u32), "size"),
+            Err("Can't rename `width` to `size`: `size` at a.R:3:1 would refer to the renamed variable at a.R:2:1.".to_string())
+        );
+    }
+}
+
+/// `..1` reads the first element of `...`, never a variable of that name.
+#[test]
+fn test_rename_ignores_reads_of_dots_elements() {
+    for (source, needle, new_name, expected) in [
+        (
+            "h <- function(...) { width <- 1; ..1 }\n",
+            "width",
+            "`..1`",
+            Ok("h <- function(...) { `..1` <- 1; ..1 }\n"),
+        ),
+        (
+            "h <- function(...) { width <- 1; `..+1` }\n",
+            "width",
+            "`..+1`",
+            Ok("h <- function(...) { `..+1` <- 1; `..+1` }\n"),
+        ),
+        // The write is an ordinary one, so it can capture `size`.
+        (
+            "size <- 10\nf <- function(...) { `..1` <- 1; size }\n",
+            "`..1`",
+            "size",
+            Err("Can't rename `..1` to `size`: `size` at test.R:2:34 would refer to the renamed variable at test.R:2:22."),
+        ),
+        (
+            "size <- 10\nf <- function(...) { `..+1` <- 1; size }\n",
+            "`..+1`",
+            "size",
+            Err("Can't rename `..+1` to `size`: `size` at test.R:2:35 would refer to the renamed variable at test.R:2:22."),
+        ),
+        // Oak refuses the rename before checking for capture because
+        // it can't rewrite the bare `..1` as an identifier.
+        (
+            "f <- function(...) { `..1` <- 1; size <- 2; ..1 }\n",
+            "`..1`",
+            "size",
+            Err("Can't rename: the symbol is bound by a computed name (`..1`) at test.R:1:45."),
+        ),
+    ] {
+        assert_eq!(
+            (source, script_rename(source, needle, new_name)),
+            (source, expected.map(String::from).map_err(String::from))
+        );
+    }
+}
+
+/// R decodes `\x73` as `s` in both quoted assignment targets. Oak
+/// doesn't recognize either assignment as a write to `size`.
+/// It refuses the rename when `h()` returns 8 either way, but allows
+/// it when the rename makes `h()` return 8 instead of its argument.
+#[test]
+fn test_rename_beside_an_escaped_name() {
+    for name in [r#""\x73ize""#, r"`\x73ize`"] {
+        let source = format!("h <- function(width) {{ {name} <- 8; size }}\n");
+        let read = source.rfind("size").unwrap() + 1;
+        assert_eq!(
+            script_rename(&source, "width", "size"),
+            Err(format!("Can't rename `width` to `size`: `size` at test.R:1:{read} would refer to the renamed variable at test.R:1:15."))
+        );
+        let source = format!("h <- function(width) {{ {name} <- 8; width }}\n");
+        assert_eq!(
+            script_rename(&source, "width", "size"),
+            Ok(source.replace("width", "size"))
+        );
+    }
+}
+
+/// If `df` has a `size` column, `lm()` uses that column even after the
+/// rename. Oak treats `size` as a variable read and refuses the rename.
+#[test]
+fn test_rename_needlessly_refuses_a_column_in_a_formula() {
+    assert_eq!(
+        script_rename("h <- function(width, df) lm(y ~ size, df)\n", "width", "size"),
+        Err("Can't rename `width` to `size`: `size` at test.R:1:33 would refer to the renamed variable at test.R:1:15.".to_string())
+    );
 }
 
 /// Maximum total bytes of trimmed helper bodies for one outer call,

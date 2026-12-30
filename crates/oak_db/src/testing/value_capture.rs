@@ -369,6 +369,44 @@ pub const PROGRAMS: &[Program] = &[
         ),
     },
     Program {
+        label: "default reads the outer variable, body write renamed",
+        place: Place::Script,
+        template: "size <- 10\nh <- function(n = ^size) {\n  @ <- 3\n  n + @\n}\nh()\n",
+        answer: Answer::KnownLimit(
+            "the index evaluates defaults before the body",
+        ),
+    },
+    Program {
+        label: "write in a default that never runs",
+        place: Place::Script,
+        template: "h <- function(@, a = {\n  ~size <- 3\n}) ^@\nh(5)\n",
+        answer: Answer::NeedlessRefusal(
+            "the index evaluates every default before the body",
+        ),
+    },
+    Program {
+        label: "write in a default that runs first",
+        place: Place::Script,
+        template: "h <- function(@, a = {\n  ~size <- 3\n}) {\n  force(a)\n  ^@\n}\nh(5)\n",
+        answer: Answer::Captured,
+    },
+    Program {
+        label: "write in an earlier default that never runs",
+        place: Place::Script,
+        template: "@ <- 5\nh <- function(a = {\n  ~size <- 3\n}, n = ^@) n\nh()\n",
+        answer: Answer::NeedlessRefusal(
+            "the index evaluates every default before the body",
+        ),
+    },
+    Program {
+        label: "parameter removed by `rm()`",
+        place: Place::Script,
+        template: "size <- 10\nh <- function(~@) {\n  rm(@)\n  ^size\n}\nh(5)\n",
+        answer: Answer::NeedlessRefusal(
+            "Oak doesn't model the removal of a variable",
+        ),
+    },
+    Program {
         label: "subscript of a super-assignment",
         place: Place::Script,
         template: "x <- 1:9\nsize <- 2\nh <- function(~@) {\n  x |> _[^size] <<- 0L\n  x\n}\nh(5)\n",

@@ -175,6 +175,11 @@ pub fn prepare_rename(
 /// when only one branch assigns `size`, when a bare call `size()` would
 /// select another function, or when lookup reaches the top level of a
 /// sourced file or a file that shares its environment with others.
+///
+/// Oak checks each file without the edits to other files. Suppose `b.R`
+/// assigns `width <- 5`. In `source("b.R"); size <- 1; width`, Oak allows
+/// renaming `width` to `size` even though the final read changes from 5 to 1.
+///
 /// If the proposed text has a parse error anywhere in the file, Oak skips
 /// the capture check for that file. See [`File::value_capture_after_edits()`].
 ///

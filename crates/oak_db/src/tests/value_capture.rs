@@ -408,6 +408,10 @@ fn test_the_left_side_of_a_binding_operator_is_not_an_ordinary_read() {
     for template in [
         "h <- function(@) { size %<>% f(); 1 }",
         "h <- function(~@) { x %<>% f(^size) }",
+        // Oak records no write of `size` for `size[1] %<>% f()`, so the read
+        // is an ordinary one.
+        "h <- function(~@) { ^size[1] %<>% f(); 1 }",
+        "h <- function(~@) { x[^size] %<>% f() }",
         "h <- function(~@) ^size %in% 1",
         "h <- function() { @ <- 'old'; ~size <- 'size'; assign(^@, 1) }",
         "h <- function() { @ <- 'old'; ~size <- 'size'; delayedAssign(^@, 1) }",
@@ -507,6 +511,24 @@ fn test_only_ordinary_value_reads_give_evidence() {
     ] {
         let (actual, expected) = script_answers(template);
         assert_eq!((template, actual), (template, expected));
+    }
+}
+
+/// Both `..1` and `` `..+1` `` read the first element of `...`, even if
+/// the function assigns to a variable of the same name.
+#[test]
+fn test_a_read_of_a_dots_element_gives_no_evidence() {
+    for name in ["`..1`", "`..+1`"] {
+        for (template, old, new) in [
+            ("h <- function(...) { @ <- 1; size }", "width", name),
+            ("h <- function(...) { @ <- 1; size <- 2; @ }", "width", name),
+            ("h <- function(...) { @ <- 1; size <- 2; @ }", name, "size"),
+        ] {
+            let program = render(template, old, new);
+            let (db, file) = script(&program.source);
+            let actual = check_program(&db, file, &program, old, new);
+            assert_eq!((template, name, actual), (template, name, Ok(None)));
+        }
     }
 }
 
