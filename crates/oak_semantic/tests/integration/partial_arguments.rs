@@ -191,6 +191,17 @@ fn names_a_function_after_its_definition() {
         ("f <- function() { g <- function(width) 1; g(w = 1) }", &[
             "w w width g",
         ]),
+        // Another definition in the same scope rules out the name, even
+        // when the assignment is inside a function that never runs.
+        ("k <- h; h <- function(x) 2; k(w = 1)", &["w w width -"]),
+        ("k <- h; f <- function() h <<- 1; k(w = 1)", &[
+            "w w width -",
+        ]),
+        ("a <- b <- function(width) 1; b <- 2; a(w = 1)", &[
+            "w w width -",
+        ]),
+        // The other `h` is in another scope.
+        ("k <- h; f <- function(h) h; k(w = 1)", &["w w width h"]),
     ]);
 }
 

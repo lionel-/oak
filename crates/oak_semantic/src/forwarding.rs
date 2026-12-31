@@ -785,26 +785,69 @@ impl<'db> CallMatches<'db> {
         }
     }
 
+    /// The partial matches among [`Self::proven_names()`]. Unless a forwarded
+    /// name is a strict prefix of a receiver parameter, Oak can skip matching
+    /// the arguments in the wrapper's body for this call.
+    pub(crate) fn proven_partial_names(&self) -> Vec<NameMatch<'db>> {
+        let Some((callee, arguments)) = self.proven_direct_match() else {
+            return Vec::new();
+        };
+        let mut names = match self.may_forward_abbreviation(&arguments) {
+            true => self.proven_names(),
+            false => NameMatch::direct(callee, &arguments).collect(),
+        };
+        names.retain(|name| name.kind == MatchKind::Partial);
+        names
+    }
+
+    /// Whether this call forwards a strict prefix of a receiver parameter.
+    /// `outer` is the wrapper's own match.
+    ///
+    /// A prefix alone doesn't prove a partial match. For example, R requires
+    /// the full name of a parameter after `...`.
+    fn may_forward_abbreviation(&self, outer: &ArgumentMap) -> bool {
+        let (Some(site), Some(supplied)) = (self.only_site(), self.supplied_to_match()) else {
+            return false;
+        };
+        let abbreviates = |name: &str| {
+            let receivers = site.receivers.iter();
+            let mut formals = receivers.flat_map(|receiver| receiver.signature(self.db).formals());
+            formals.any(|formal| formal.name() != name && formal.name().starts_with(name))
+        };
+        let mut arguments = supplied.iter().zip(outer.arguments());
+        arguments.any(|(argument, matched)| {
+            *matched == ArgumentMatch::Dots &&
+                matches!(argument, SuppliedArgument::Named { name, .. } if abbreviates(name))
+        })
+    }
+
     /// Without a complete route, no receiver match can prove a name.
     /// Using [`Self::matches()`] here could expand `...` at every site
     /// for each call to the wrapper.
     fn proven_direct_names(&self) -> Vec<NameMatch<'db>> {
-        let Type::Function(callee) = self.head.ty else {
+        let Some((callee, arguments)) = self.proven_direct_match() else {
             return Vec::new();
         };
-        if !self.head.identifies(self.db, callee) {
-            return Vec::new();
-        }
-        let (Some(signature), Some(outer)) =
-            (self.readable_signature(callee), self.supplied_to_match())
-        else {
-            return Vec::new();
-        };
-        let arguments = match_every_expansion(signature, &outer);
-        if arguments.is_rejected() {
-            return Vec::new();
-        }
         NameMatch::direct(callee, &arguments).collect()
+    }
+
+    /// The outer call's single source function and the matches that hold
+    /// for every expansion of `...` that R accepts. Returns `None` if Oak
+    /// can't establish the match or knows that R rejects it.
+    fn proven_direct_match(&self) -> Option<(FunctionId<'db>, ArgumentMap)> {
+        let callee = self.identified_callee()?;
+        let signature = self.readable_signature(callee)?;
+        let arguments = match_every_expansion(signature, &self.supplied_to_match()?);
+        (!arguments.is_rejected()).then_some((callee, arguments))
+    }
+
+    /// The single source function identified by the call head, unless an
+    /// assignment modifies the call.
+    fn identified_callee(&self) -> Option<FunctionId<'db>> {
+        let Type::Function(callee) = self.head.ty else {
+            return None;
+        };
+        self.head.identifies(self.db, callee).then_some(callee)
     }
 
     /// For each callee or receiver that its call head identifies, the name
@@ -1022,7 +1065,7 @@ impl<'db> CallMatches<'db> {
 
     /// Whether spelling out an abbreviation from [`Self::proven_names()`]
     /// leaves every argument matched to the same parameter.
-    pub(crate) fn accepts_full_name(&self, name: &NameMatch<'db>) -> bool {
+    pub(crate) fn full_name_keeps_matches(&self, name: &NameMatch<'db>) -> bool {
         let signature = name.function.signature(self.db);
         let Some(parameter) = signature.formals().get(name.slot) else {
             return false;
@@ -1032,11 +1075,14 @@ impl<'db> CallMatches<'db> {
             names: &names,
             signature: None,
         };
-        // A proven name belongs either to the callee or to a distinct
-        // receiver on a complete route.
-        match self.readable_signature(name.function) {
-            Some(signature) => self.keeps_direct_matches(name.argument, signature, change),
-            None => self.compare(change).keeps_forwarded_matches(name.argument),
+        // A complete route excludes calls from the wrapper to itself.
+        // A match with the wrapper must therefore be direct.
+        match self.identified_callee() {
+            Some(callee) if callee == name.function => {
+                self.keeps_direct_matches(name.argument, signature, change)
+            },
+            Some(_) => self.compare(change).keeps_forwarded_matches(name.argument),
+            None => false,
         }
     }
 
@@ -1068,6 +1114,21 @@ impl<'db> CallMatches<'db> {
     pub fn complete_route(&self) -> Option<CompleteRoute<'_, 'db>> {
         // Rule out a wrapper with several sites before `matches()` expands the
         // arguments at each of them.
+        let site = self.only_site()?;
+        // Empty if the wrapper rejects the outer call.
+        let [inner] = self.matches().first()?.receivers.as_slice() else {
+            return None;
+        };
+        (!inner.arguments.is_rejected()).then_some(CompleteRoute {
+            wrapper: site.wrapper,
+            receiver: inner.receiver,
+            site,
+        })
+    }
+
+    /// Checks the requirements of [`Self::complete_route()`] that don't
+    /// depend on argument matching.
+    fn only_site(&self) -> Option<&ForwardingSite<'db>> {
         let [wrapper] = self.callees.as_slice() else {
             return None;
         };
@@ -1078,18 +1139,8 @@ impl<'db> CallMatches<'db> {
             return None;
         };
         let resolved = self.unresolved.is_empty() && site.unresolved.is_empty();
-        if !resolved || !site.splice.is_whole_function || *receiver == wrapper.function {
-            return None;
-        }
-        // Empty if the wrapper rejects the outer call.
-        let [inner] = self.matches().first()?.receivers.as_slice() else {
-            return None;
-        };
-        (!inner.arguments.is_rejected()).then_some(CompleteRoute {
-            wrapper: wrapper.function,
-            receiver: *receiver,
-            site,
-        })
+        let is_only = resolved && site.splice.is_whole_function && *receiver != wrapper.function;
+        is_only.then_some(site)
     }
 }
 
@@ -1544,6 +1595,31 @@ mod tests {
         MatchSize {
             entries: saturate(entries),
             pairs: saturate(pairs),
+        }
+    }
+
+    /// `relay()` keeps `pre` and forwards `width` in full. Only `w` needs
+    /// a match against `h()`.
+    #[test]
+    fn only_a_possible_abbreviation_matches_the_receiver() {
+        for (outer, is_matched) in [
+            ("relay(pre = 1)", false),
+            ("relay(size = 1, width = 2)", false),
+            ("relay(1, w = 2)", true),
+        ] {
+            let source = format!(
+                "h <- function(width, ...) 1
+relay <- function(prefix, ...) h(size = 1, ...)
+{outer}"
+            );
+            let mut db = OakDatabase::new();
+            let url = Url::parse("file:///project/R/test.R").unwrap();
+            let file = db.upsert_editor(FilePath::from_url(&url), source);
+            let is_outer = |call: &RCall| call.syntax().text_trimmed() == outer;
+            let (scope, call) = file.analyzed_calls(&db, is_outer).last().unwrap();
+            let answer = CallLookup::new(&db).resolve(scope, &call);
+            answer.proven_partial_names();
+            assert_eq!((outer, answer.matches.get().is_some()), (outer, is_matched));
         }
     }
 

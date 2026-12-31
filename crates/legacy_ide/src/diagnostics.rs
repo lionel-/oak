@@ -185,29 +185,7 @@ impl<'a> DiagnosticContext<'a> {
 /// Individual checks can still withhold reports, for example when a workspace
 /// file hits an analysis limit.
 pub fn includes_oak_diagnostics(db: &dyn LegacyDb, file: File, config: &DiagnosticsConfig) -> bool {
-    allows_diagnostics(db, file, config) && file.library_readiness(db).libraries.is_some()
-}
-
-fn allows_diagnostics(db: &dyn LegacyDb, file: File, config: &DiagnosticsConfig) -> bool {
-    if !config.enable {
-        return false;
-    }
-
-    // Library files are foreign code the user can't fix (installed packages,
-    // fetched CRAN/base sources), so diagnostics don't apply (even though
-    // symbol navigation works).
-    if file
-        .root(db)
-        .is_some_and(|root| root.kind(db) == RootKind::Library)
-    {
-        return false;
-    }
-
-    // Check that diagnostics are not disabled in top-level declarations for
-    // this document
-    let tree = file.tree_sitter(db);
-    let contents = file.source_text(db).as_str();
-    top_level_declare(tree, contents).diagnostics
+    allows_diagnostics(db, file, config) && has_libraries(&file.library_readiness(db))
 }
 
 /// Diagnose `file`. Related information locations point to `uri`.
@@ -268,7 +246,7 @@ pub fn generate_diagnostics(
     // `pkg::` without a right-hand side parses without an error node, so the
     // syntax pass misses it and the semantic walk reports it instead. Without
     // that walk, report it here.
-    if readiness.libraries.is_none() {
+    if !has_libraries(&readiness) {
         match missing_namespace_rhs_diagnostics(root, &context) {
             Ok(mut namespace_diagnostics) => diagnostics.append(&mut namespace_diagnostics),
             Err(err) => log::error!("Error while generating namespace diagnostics: {err:?}"),
@@ -337,6 +315,32 @@ pub fn generate_diagnostics(
     }
 
     diagnostics
+}
+
+fn allows_diagnostics(db: &dyn LegacyDb, file: File, config: &DiagnosticsConfig) -> bool {
+    if !config.enable {
+        return false;
+    }
+
+    // Library files are foreign code the user can't fix (installed packages,
+    // fetched CRAN/base sources), so diagnostics don't apply (even though
+    // symbol navigation works).
+    if file
+        .root(db)
+        .is_some_and(|root| root.kind(db) == RootKind::Library)
+    {
+        return false;
+    }
+
+    // Check that diagnostics are not disabled in top-level declarations for
+    // this document
+    let tree = file.tree_sitter(db);
+    let contents = file.source_text(db).as_str();
+    top_level_declare(tree, contents).diagnostics
+}
+
+fn has_libraries(readiness: &LibraryReadiness) -> bool {
+    readiness.libraries.is_some()
 }
 
 fn add_session_package_symbols(context: &mut DiagnosticContext, testthat: bool) {

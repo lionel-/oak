@@ -97,6 +97,14 @@ fn check_withheld(rows: &[&str]) {
     }
 }
 
+/// Oak neither warns nor offers an edit.
+fn check_quiet(rows: &[&str]) {
+    for code in rows {
+        let source = format!("{SETUP}{code}\n");
+        assert_eq!((code, offered(&source)), (code, (0, vec![])));
+    }
+}
+
 #[test]
 fn test_writes_the_full_name() {
     check_fixed(&[
@@ -162,7 +170,7 @@ fn test_keeps_the_spelling() {
 
 #[test]
 fn test_offers_nothing_without_a_warning() {
-    for code in [
+    check_quiet(&[
         "h(width = 1)",
         "f <- if (u) h else plain; f(w = 1)",
         "h(w = 1, 2)",
@@ -172,10 +180,7 @@ fn test_offers_nothing_without_a_warning() {
         "quote(h(w = 1))",
         // The caller's `...` can supply `width`.
         "g <- function(...) h(w = 1, ...)",
-    ] {
-        let source = format!("{SETUP}{code}\n");
-        assert_eq!((code, offered(&source)), (code, (0, vec![])));
-    }
+    ]);
 }
 
 /// `intercept()` passes `w` on but keeps `width` for itself.
@@ -249,6 +254,66 @@ fn test_edits_a_name_beside_a_hole_is_a_known_gap() {
         format!(". <- identity; bquote <- identity; f <- function() bquote(.(1) + h({name} = 1)); f(); bquote <- 1L; f()")
     };
     check_fixed(&[(&source("w"), &source("width"))]);
+}
+
+/// The index binds parameters in order, so it finds the outer `h()` in
+/// the default for `x`. R calls the function supplied by the later parameter
+/// `h`, which takes `w` exactly but sends `width` to `...`. The edit changes
+/// the result of `g()` from 1 to 0.
+///
+/// This is a known gap. Oak should neither warn nor offer an edit, regardless
+/// of the order of the parameters.
+#[test]
+fn test_edits_a_default_that_calls_a_later_parameter_is_a_known_gap() {
+    let later =
+        |name: &str| format!("g <- function(x = h({name} = 1), h = function(w = 0, ...) w) x; g()");
+    check_fixed(&[
+        (&later("w"), &later("width")),
+        // No parameter hides `h()`.
+        (
+            "g <- function(x = h(w = 1), y = 2) x; g()",
+            "g <- function(x = h(width = 1), y = 2) x; g()",
+        ),
+    ]);
+    check_quiet(&["g <- function(h = function(w = 0, ...) w, x = h(w = 1)) x; g()"]);
+}
+
+/// The index misses that `q()` is an alias of `base::quote()`. The edit
+/// changes the expression that `q()` returns without ever calling `h()`.
+///
+/// This is a known gap. Oak should neither warn nor offer an edit, just
+/// as for a direct call to `base::quote()`.
+#[test]
+fn test_edits_a_call_captured_by_an_alias_is_a_known_gap() {
+    check_fixed(&[
+        (
+            "q <- base::quote; q(h(w = 1))",
+            "q <- base::quote; q(h(width = 1))",
+        ),
+        // `identity()` evaluates its argument.
+        (
+            "q <- base::identity; q(h(w = 1))",
+            "q <- base::identity; q(h(width = 1))",
+        ),
+    ]);
+    check_quiet(&["base::quote(h(w = 1))"]);
+}
+
+/// R reads `\x68` as `h`, but the index misses the assignment to `h`.
+/// The replacement function takes `w` exactly and sends `width` to `...`,
+/// so the edit changes the result from 1 to 0.
+///
+/// This is a known gap. Oak should neither warn nor offer an edit, as
+/// when the assignment spells the name `h`.
+#[test]
+fn test_edits_a_call_after_an_escaped_assignment_is_a_known_gap() {
+    let assigned =
+        |target: &str, name: &str| format!("{target} <- function(w = 0, ...) w; h({name} = 1)");
+    // `\x69` is `i`, so the last assignment leaves `h()` alone.
+    for target in ["\"\\x68\"", "`\\x68`", "\"\\x69\""] {
+        check_fixed(&[(&assigned(target, "w"), &assigned(target, "width"))]);
+    }
+    check_quiet(&[&assigned("\"h\"", "w"), &assigned("`h`", "w")]);
 }
 
 #[test]

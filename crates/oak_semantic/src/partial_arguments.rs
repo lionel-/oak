@@ -10,7 +10,6 @@ use oak_db::File;
 use oak_db::FunctionId;
 use oak_index::signature::is_uncertain_name;
 use oak_index::signature::supplied_name;
-use oak_index::signature::MatchKind;
 use rustc_hash::FxHashMap;
 
 use crate::forwarding::NameMatch;
@@ -31,8 +30,9 @@ pub struct PartialArgumentMatch<'db> {
     pub function: FunctionId<'db>,
     /// The name in the definition, not an alias used at the call. In
     /// `h <- function(width) width; g <- h; g(w = 1)`, this is `h`.
-    /// `None` if Oak finds no name for the function literal or can't tell
-    /// how R reads the name.
+    /// `None` if Oak finds no name for the function literal, can't tell how R
+    /// reads the name, or finds another definition of the name in the same
+    /// scope.
     pub function_name: Option<&'db str>,
 }
 
@@ -59,7 +59,7 @@ pub(crate) fn expandable_argument_names(
         argument_names(call).any(|name| is_requested(name.syntax().text_trimmed_range()))
     };
     matches_in_calls(db, file, has_requested_name, |call, name, matched| {
-        is_requested(matched.range) && call.accepts_full_name(name)
+        is_requested(matched.range) && call.full_name_keeps_matches(name)
     })
 }
 
@@ -79,11 +79,8 @@ fn matches_in_calls<'db>(
         let Some(arguments) = answer.arguments() else {
             continue;
         };
-        let partial = answer
-            .proven_names()
-            .into_iter()
-            .filter(|name| name.kind == MatchKind::Partial);
-        matches.extend(partial.filter_map(|name| {
+        let partial = answer.proven_partial_names();
+        matches.extend(partial.into_iter().filter_map(|name| {
             let written = arguments
                 .syntax(name.argument)?
                 .name_clause()?
@@ -140,13 +137,22 @@ impl<'db> FunctionNames<'db> {
     }
 }
 
+/// With several definitions in one scope, naming the function can mislead
+/// the reader. After `h <- function(width) 1; k <- h; h <- function(x) 2`,
+/// a warning about `k(w = 1)` would attribute `width` to the wrong `h()`.
 fn names_in_file(db: &dyn Db, file: File) -> FxHashMap<FunctionId<'_>, &str> {
-    let scopes = file.scopes(db).iter();
-    let definitions = scopes.flat_map(|scope| scope.definitions(db));
-    definitions
-        .filter_map(|definition| {
+    let mut names = FxHashMap::default();
+    for scope in file.scopes(db) {
+        let definitions = scope.definitions(db);
+        let mut counts: FxHashMap<&str, usize> = FxHashMap::default();
+        for definition in &definitions {
+            *counts.entry(definition.name(db).text(db)).or_default() += 1;
+        }
+        names.extend(definitions.iter().filter_map(|definition| {
             let name = definition.name(db).text(db).as_str();
-            Some((definition.function(db)?, name))
-        })
-        .collect()
+            let function = definition.function(db)?;
+            (counts.get(name) == Some(&1)).then_some((function, name))
+        }));
+    }
+    names
 }

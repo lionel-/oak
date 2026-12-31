@@ -37,6 +37,15 @@ fn names(source: &str, outer: &str) -> [Vec<String>; 2] {
     let possible = answer.possible_names(&parameters);
     let proven = answer.proven_names();
     assert!(proven.iter().all(|name| possible.contains(name)));
+    // Use a fresh lookup so `proven_partial_names()` can't reuse the
+    // receiver matches from `proven_names()`.
+    let partial: Vec<_> = proven
+        .iter()
+        .filter(|name| name.kind == MatchKind::Partial)
+        .copied()
+        .collect();
+    let skipping = CallLookup::new(&db).resolve(scope, &call);
+    assert_eq!(skipping.proven_partial_names(), partial);
     // The answer for one parameter doesn't depend on the others.
     for parameter in &parameters {
         let expected: Vec<_> = possible
@@ -244,6 +253,46 @@ fn a_forwarded_name_needs_a_complete_route() {
             "relay(w = 1)",
             &["0 strict width~"],
             &["0 strict width~"],
+        ),
+        // R matches `weight` exactly before considering `w` for `width`.
+        (
+            "k <- function(width, weight) 1; relay <- function(...) k(...)",
+            "relay(w = 1, weight = 3)",
+            &["0 k width~", "1 k weight="],
+            &["0 k width~", "1 k weight="],
+        ),
+        (
+            "k <- function(...arg) 1; relay <- function(...) k(...)",
+            "relay(.. = 1)",
+            &["0 k ...arg~"],
+            &["0 k ...arg~"],
+        ),
+        (
+            "k <- function(...arg) 1; relay <- function(...) k(...)",
+            "relay(... = 1)",
+            &["0 k ...arg~"],
+            &["0 k ...arg~"],
+        ),
+        // `relay()` keeps one abbreviation and forwards the other.
+        (
+            "relay <- function(size, ...) strict(...)",
+            "relay(s = 1, w = 2)",
+            &["0 relay size~", "1 strict width~"],
+            &["0 relay size~", "1 strict width~"],
+        ),
+        // Only the wrapper's own parameter has a partial match.
+        (
+            "relay <- function(size, ...) h(...)",
+            "relay(s = 1, other = 2)",
+            &["0 relay size~"],
+            &["0 relay size~"],
+        ),
+        // `strict()` rejects `other`, but `s` still matches `size` in `relay()`.
+        (
+            "relay <- function(size, ...) strict(...)",
+            "relay(s = 1, w = 2, other = 3)",
+            &["0 relay size~"],
+            &["0 relay size~"],
         ),
         // The outer `...` rules out a complete route even for an exact name.
         (
