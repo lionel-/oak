@@ -1,7 +1,11 @@
 //! Partial matches between argument names and parameter names.
 
 use aether_syntax::AnyRArgumentName;
+use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
+use aether_syntax::RSyntaxKind;
+use aether_syntax::RSyntaxNode;
+use aether_syntax::RUnaryExpression;
 use biome_rowan::AstNode;
 use biome_rowan::AstSeparatedList;
 use biome_rowan::TextRange;
@@ -49,6 +53,10 @@ pub struct ExpandableArgumentName<'db> {
     /// The function that has the parameter. If a wrapper forwards the
     /// argument, this is the function the wrapper calls.
     pub function: FunctionId<'db>,
+    /// Whether the name occurs anywhere inside an operand of unary or
+    /// binary `~`. Oak checks the syntax without resolving `~`, so `w`
+    /// counts in `~ h(w = 1)` but not in `` `~`(h(w = 1)) ``.
+    pub is_in_formula: bool,
 }
 
 /// See [`SemanticModel::partial_argument_matches()`].
@@ -91,7 +99,23 @@ pub(crate) fn expandable_argument_names(
             range,
             parameter: parameter_name(db, name)?,
             function: name.function,
+            is_in_formula: is_in_formula(written.syntax()),
         })
+    })
+}
+
+fn is_in_formula(node: &RSyntaxNode) -> bool {
+    node.ancestors().any(|ancestor| {
+        let operator = match ancestor.kind() {
+            RSyntaxKind::R_BINARY_EXPRESSION => {
+                RBinaryExpression::cast(ancestor).and_then(|binary| binary.operator().ok())
+            },
+            RSyntaxKind::R_UNARY_EXPRESSION => {
+                RUnaryExpression::cast(ancestor).and_then(|unary| unary.operator().ok())
+            },
+            _ => None,
+        };
+        operator.is_some_and(|operator| operator.kind() == RSyntaxKind::TILDE)
     })
 }
 
@@ -109,7 +133,9 @@ fn matches_in_calls<'db, T>(
     let lookup = CallLookup::new(db);
     let mut matches = Vec::new();
     for (scope, call) in file.analyzed_calls(db, keep_call) {
-        let answer = lookup.resolve(scope, &call);
+        let Some(answer) = lookup.resolve_single(scope, &call) else {
+            continue;
+        };
         let Some(arguments) = answer.arguments() else {
             continue;
         };

@@ -461,13 +461,35 @@ impl<'db> CallLookup<'db> {
     ///
     /// [`CallMatches`] matches arguments on demand.
     pub fn resolve(&self, scope: Scope<'db>, call: &RCall) -> CallMatches<'db> {
+        let head = head_type(self.db, scope, call);
+        self.resolve_head(scope.file(self.db), call, head)
+    }
+
+    /// Like [`Self::resolve()`], but returns `None` unless the call head's
+    /// type is exactly one source function. Otherwise,
+    /// [`CallMatches::proven_names()`] returns no matches.
+    ///
+    /// Rejecting unions here avoids a potentially quadratic search for
+    /// duplicates in [`candidates()`] at every call to a name with many
+    /// possible definitions.
+    pub(crate) fn resolve_single(
+        &self,
+        scope: Scope<'db>,
+        call: &RCall,
+    ) -> Option<CallMatches<'db>> {
+        let head = head_type(self.db, scope, call);
+        single_source_function(self.db, head)?;
+        Some(self.resolve_head(scope.file(self.db), call, head))
+    }
+
+    fn resolve_head(&self, file: File, call: &RCall, head: Type<'db>) -> CallMatches<'db> {
         let CallFacts {
             head,
             callees,
             arguments,
             possible_arguments,
             mut unresolved,
-        } = CallFacts::new(self.db, scope, call);
+        } = CallFacts::new(self.db, call, head);
         if arguments.as_ref().is_some_and(|arguments| {
             arguments
                 .supplied()
@@ -490,7 +512,7 @@ impl<'db> CallLookup<'db> {
         }
         CallMatches {
             db: self.db,
-            file: scope.file(self.db),
+            file,
             call: call.clone(),
             head,
             arguments,
@@ -560,7 +582,7 @@ impl<'db> ForwardingSite<'db> {
             mut arguments,
             mut unresolved,
             ..
-        } = CallFacts::new(db, splice.scope, &splice.call);
+        } = CallFacts::new(db, &splice.call, head_type(db, splice.scope, &splice.call));
         if !splice.is_bound {
             arguments = None;
             unresolved.push(Unresolved::DotsBinding);
@@ -844,9 +866,7 @@ impl<'db> CallMatches<'db> {
     /// The single source function identified by the call head, unless an
     /// assignment modifies the call.
     fn identified_callee(&self) -> Option<FunctionId<'db>> {
-        let Type::Function(callee) = self.head.ty else {
-            return None;
-        };
+        let callee = single_source_function(self.db, self.head.ty)?;
         self.head.identifies(self.db, callee).then_some(callee)
     }
 
@@ -1458,14 +1478,15 @@ struct CallFacts<'db> {
 }
 
 impl<'db> CallFacts<'db> {
-    fn new(db: &'db dyn Db, scope: Scope<'db>, call: &RCall) -> Self {
+    /// Pass the type of the written call head from [`head_type()`], even
+    /// when an assignment calls a setter instead.
+    fn new(db: &'db dyn Db, call: &RCall, head: Type<'db>) -> Self {
         let mut unresolved = Vec::new();
         let replacement = replacement(call);
         let is_possible = replacement == Some(Replacement::Possible);
         // The type of `h` says nothing about `h<-`.
         let calls_head = !matches!(replacement, Some(Replacement::Setter | Replacement::Fails));
-        let head = SemanticModel::new(db, scope.file(db)).call_head_type(scope, call);
-        let is_known = matches!(head, Type::Function(function) if !function.is_shipped(db));
+        let is_known = single_source_function(db, head).is_some();
         let is_modified = replacement.is_some() && !is_possible;
         if !is_known || is_modified {
             unresolved.push(Unresolved::Callee);
@@ -1516,6 +1537,17 @@ impl<'db> CallFacts<'db> {
             possible_arguments,
             unresolved,
         }
+    }
+}
+
+fn head_type<'db>(db: &'db dyn Db, scope: Scope<'db>, call: &RCall) -> Type<'db> {
+    SemanticModel::new(db, scope.file(db)).call_head_type(scope, call)
+}
+
+fn single_source_function<'db>(db: &'db dyn Db, head: Type<'db>) -> Option<FunctionId<'db>> {
+    match head {
+        Type::Function(function) if !function.is_shipped(db) => Some(function),
+        _ => None,
     }
 }
 

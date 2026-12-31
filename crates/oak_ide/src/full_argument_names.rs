@@ -21,7 +21,8 @@ pub struct FullArgumentNameEdit {
     /// The written name, including quotes or backticks.
     pub range: TextRange,
     /// The replacement text. String literals keep their quote character.
-    /// Identifiers get backticks only when the full name needs them.
+    /// Identifiers get backticks if the full name needs them or has a
+    /// non-ASCII character.
     pub new_text: String,
     /// The name of the parameter, without quotes or escapes.
     pub full_name: String,
@@ -42,6 +43,11 @@ pub struct FullArgumentNameEdit {
 ///
 /// - Oak finds that one evaluation captures the enclosing argument as code
 ///   and another evaluates it. Editing the name changes the captured code too.
+///
+/// - The name is inside an operand of `~`. Expanding `w` in
+///   `fit <- lm(y ~ h(w = x))` can change the coefficient's name, so
+///   `coef(fit)["h(w = x)"]` returns `NA`. Oak also withholds the edit
+///   when the formula represents a function rather than a model.
 ///
 /// - Oak can't rewrite the name in place, as with a raw string.
 ///
@@ -88,9 +94,14 @@ fn full_name_edit(
     file: File,
     matched: &ExpandableArgumentName,
 ) -> Option<FullArgumentNameEdit> {
+    if matched.is_in_formula {
+        return None;
+    }
     let range = matched.range;
     let delimiter = match file.name_spelling_at(db, range)? {
-        NameSpelling::Identifier => None,
+        // R can reject a bare name that Rust's `is_alphabetic()` accepts.
+        // Which non-ASCII characters R accepts depends on the platform.
+        NameSpelling::Identifier => (!matched.parameter.is_ascii()).then_some('`'),
         NameSpelling::Quoted(delimiter) => Some(delimiter),
         NameSpelling::RawString | NameSpelling::ReplacementCall | NameSpelling::InfixOperator => {
             return None

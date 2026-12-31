@@ -44,8 +44,9 @@ fn names(source: &str, outer: &str) -> [Vec<String>; 2] {
         .filter(|name| name.kind == MatchKind::Partial)
         .copied()
         .collect();
-    let skipping = CallLookup::new(&db).resolve(scope, &call);
-    assert_eq!(skipping.proven_partial_names(), partial);
+    let single = CallLookup::new(&db).resolve_single(scope, &call);
+    let skipping = single.map(|answer| answer.proven_partial_names());
+    assert_eq!(skipping.unwrap_or_default(), partial);
     // The answer for one parameter doesn't depend on the others.
     for parameter in &parameters {
         let expected: Vec<_> = possible
@@ -76,6 +77,35 @@ fn names(source: &str, outer: &str) -> [Vec<String>; 2] {
         format!("{} {function} {formal}{kind}", name.argument)
     };
     [possible, proven].map(|names| names.into_iter().map(show).collect())
+}
+
+/// `resolve_single()` rejects a union even when both functions have
+/// a `width` parameter and `w` matches it in both.
+#[test]
+fn a_single_callee_is_one_source_function() {
+    for (source, outer, is_single) in [
+        ("h(w = 1)", "h(w", true),
+        ("g <- h; g(w = 1)", "g(w", true),
+        // `resolve_single()` checks the type of `h`, not `h<-`.
+        ("h(wi = 1) <- 2", "h(wi", true),
+        ("g <- if (flag) h else other; g(w = 1)", "g(w", false),
+        ("g <- if (flag) h else unknown; g(w = 1)", "g(w", false),
+        (
+            "if (flag) strict <- function(width) 1; strict(w = 1)",
+            "strict(w",
+            false,
+        ),
+        ("lapply(X = 1)", "lapply(", false),
+        ("unknown(w = 1)", "unknown(", false),
+    ] {
+        let mut db = OakDatabase::new();
+        let url = Url::parse("file:///project/R/test.R").unwrap();
+        let file = db.upsert_editor(FilePath::from_url(&url), format!("{SETUP}{source}"));
+        let starts = |call: &RCall| call.syntax().text_trimmed().to_string().starts_with(outer);
+        let (scope, call) = file.analyzed_calls(&db, starts).last().unwrap();
+        let answer = CallLookup::new(&db).resolve_single(scope, &call);
+        assert_eq!((source, answer.is_some()), (source, is_single));
+    }
 }
 
 /// Every parameter in `file` except `...`, paired with its function.

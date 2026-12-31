@@ -138,11 +138,29 @@ fn test_keeps_the_spelling() {
         ("h(`w` = 1)", "h(width = 1)"),
         (
             "f <- function(`été`) 1; f(ét = 1)",
-            "f <- function(`été`) 1; f(été = 1)",
+            "f <- function(`été`) 1; f(`été` = 1)",
         ),
         (
             "f <- function(été) 1; 'é'; f(é = 1)",
-            "f <- function(été) 1; 'é'; f(été = 1)",
+            "f <- function(été) 1; 'é'; f(`été` = 1)",
+        ),
+        // Rust classifies U+24B6 and U+093E as alphabetic, but R can
+        // require backticks for names containing them.
+        (
+            "f <- function(`a\u{24b6}`) 1; f(a = 1)",
+            "f <- function(`a\u{24b6}`) 1; f(`a\u{24b6}` = 1)",
+        ),
+        (
+            "f <- function(`a\u{93e}`) 1; f(`a` = 1)",
+            "f <- function(`a\u{93e}`) 1; f(`a\u{93e}` = 1)",
+        ),
+        (
+            "f <- function(`a\u{24b6}`) 1; f(\"a\" = 1)",
+            "f <- function(`a\u{24b6}`) 1; f(\"a\u{24b6}\" = 1)",
+        ),
+        (
+            "f <- function(été) 1; f('ét' = 1)",
+            "f <- function(été) 1; f('été' = 1)",
         ),
         (
             "f <- function(`my par`) 1; f(my = 1)",
@@ -237,6 +255,45 @@ fn test_edits_a_call_of_a_generic_with_unrecognized_dispatch_is_a_known_gap() {
         )]);
     }
     check_withheld(&["`%u%` <- UseMethod; f <- function(x, width) `%u%`('f', x); f(1, w = 2)"]);
+}
+
+/// Expanding `w` can change a coefficient's name and break a lookup
+/// such as `coef(fit)["h(w = x)"]`.
+#[test]
+fn test_withholds_a_name_in_a_formula() {
+    check_withheld(&[
+        "y ~ h(w = x)",
+        "h(w = x) ~ y",
+        "~ h(w = x)",
+        "y ~ x + log(h(w = x))",
+        "a ~ b ~ h(w = x)",
+        "lm(y ~ (h)(w = x))",
+        "plain(~ { function(x) h(w = x) })",
+        "y ~ relay(w = x)",
+        "y ~ h('w' = x)",
+    ]);
+    check_quiet(&["y ~ h(width = x)"]);
+}
+
+/// The formula can be an argument or a neighbor of the edited call. In
+/// `h(w = y ~ h(w = x))`, Oak warns about both names but offers to expand
+/// only the outer `w`.
+#[test]
+fn test_edits_a_name_outside_a_formula() {
+    check_fixed(&[
+        ("h(w = y ~ x)", "h(width = y ~ x)"),
+        ("h(w = ~ x)", "h(width = ~ x)"),
+        ("two(y ~ x, h = 1)", "two(y ~ x, height = 1)"),
+        ("y ~ x; h(w = 1)", "y ~ x; h(width = 1)"),
+        ("list(y ~ x, h(w = 1))", "list(y ~ x, h(width = 1))"),
+        ("-h(w = 1) + 1", "-h(width = 1) + 1"),
+    ]);
+
+    let source = |code: &str| format!("{SETUP}{code}\n");
+    assert_eq!(
+        offered(&source("h(w = y ~ h(w = x))")),
+        (2, vec![source("h(width = y ~ h(w = x))")])
+    );
 }
 
 /// In one call to `f()`, `quote` resolves to `identity()` and evaluates
@@ -379,6 +436,19 @@ fn test_edits_a_call_captured_by_an_alias_is_a_known_gap() {
         ),
     ]);
     check_quiet(&["base::quote(h(w = 1))"]);
+}
+
+/// `alist()` and `` `~`() `` capture `h(w = 1)` as code. Oak treats it
+/// as an evaluated call and offers an edit that changes the captured code.
+/// The check for the `~` operator misses the explicit function call.
+///
+/// This is a known gap. Oak should withhold both edits.
+#[test]
+fn test_edits_a_call_captured_by_an_unmarked_function_is_a_known_gap() {
+    check_fixed(&[
+        ("alist(h(w = 1))", "alist(h(width = 1))"),
+        ("`~`(h(w = 1))", "`~`(h(width = 1))"),
+    ]);
 }
 
 /// R reads `\x68` as `h`, but the index misses the assignment to `h`.
