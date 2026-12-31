@@ -1,5 +1,6 @@
 //! Partial matches between argument names and parameter names.
 
+use aether_syntax::AnyRArgumentName;
 use aether_syntax::RCall;
 use biome_rowan::AstNode;
 use biome_rowan::AstSeparatedList;
@@ -12,7 +13,9 @@ use oak_index::signature::supplied_name;
 use oak_index::signature::MatchKind;
 use rustc_hash::FxHashMap;
 
+use crate::forwarding::NameMatch;
 use crate::CallLookup;
+use crate::CallMatches;
 
 /// An argument name that R matches to a longer parameter name, such as `w` in
 /// `h(w = 10)` when `h()` has a parameter `width`.
@@ -37,10 +40,41 @@ pub struct PartialArgumentMatch<'db> {
 ///
 /// [`SemanticModel::partial_argument_matches()`]: crate::SemanticModel::partial_argument_matches
 pub(crate) fn partial_argument_matches(db: &dyn Db, file: File) -> Vec<PartialArgumentMatch<'_>> {
+    let has_name = |call: &RCall| argument_names(call).next().is_some();
+    matches_in_calls(db, file, has_name, |_, _, _| true)
+}
+
+/// See [`SemanticModel::expandable_argument_names()`].
+///
+/// [`SemanticModel::expandable_argument_names()`]: crate::SemanticModel::expandable_argument_names
+pub(crate) fn expandable_argument_names(
+    db: &dyn Db,
+    file: File,
+    range: TextRange,
+) -> Vec<PartialArgumentMatch<'_>> {
+    // A cursor at either end of the name counts. `intersect()` returns
+    // `Some` even when the intersection is empty.
+    let is_requested = |name: TextRange| name.intersect(range).is_some();
+    let has_requested_name = |call: &RCall| {
+        argument_names(call).any(|name| is_requested(name.syntax().text_trimmed_range()))
+    };
+    matches_in_calls(db, file, has_requested_name, |call, name, matched| {
+        is_requested(matched.range) && call.accepts_full_name(name)
+    })
+}
+
+/// Apply `keep_call()` before looking up the call's scope or callee.
+/// A request for one name can skip unrelated calls.
+fn matches_in_calls<'db>(
+    db: &'db dyn Db,
+    file: File,
+    keep_call: impl Fn(&RCall) -> bool,
+    keep_match: impl Fn(&CallMatches<'db>, &NameMatch<'db>, &PartialArgumentMatch<'db>) -> bool,
+) -> Vec<PartialArgumentMatch<'db>> {
     let lookup = CallLookup::new(db);
     let mut function_names = FunctionNames::new(db);
     let mut matches = Vec::new();
-    for (scope, call) in file.analyzed_calls(db, has_named_argument) {
+    for (scope, call) in file.analyzed_calls(db, keep_call) {
         let answer = lookup.resolve(scope, &call);
         let Some(arguments) = answer.arguments() else {
             continue;
@@ -56,13 +90,14 @@ pub(crate) fn partial_argument_matches(db: &dyn Db, file: File) -> Vec<PartialAr
                 .name()
                 .ok()?;
             let parameter = name.function.signature(db).formals().get(name.slot)?;
-            Some(PartialArgumentMatch {
+            let matched = PartialArgumentMatch {
                 range: written.syntax().text_trimmed_range(),
                 argument: supplied_name(&written),
                 parameter: parameter.name(),
                 function: name.function,
                 function_name: function_names.get(name.function),
-            })
+            };
+            keep_match(&answer, &name, &matched).then_some(matched)
         }));
     }
     // Match order can differ from source order. We visit the outer call
@@ -71,11 +106,11 @@ pub(crate) fn partial_argument_matches(db: &dyn Db, file: File) -> Vec<PartialAr
     matches
 }
 
-fn has_named_argument(call: &RCall) -> bool {
-    call.arguments().is_ok_and(|arguments| {
-        let mut items = arguments.items().iter().flatten();
-        items.any(|argument| argument.name_clause().is_some())
-    })
+fn argument_names(call: &RCall) -> impl Iterator<Item = AnyRArgumentName> {
+    let arguments = call.arguments().into_iter();
+    arguments
+        .flat_map(|arguments| arguments.items().iter().flatten())
+        .filter_map(|argument| argument.name_clause()?.name().ok())
 }
 
 /// Cache function names by file so several matches in the same file need

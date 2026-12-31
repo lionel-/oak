@@ -28,7 +28,7 @@ resize_logo(w = 100)
 
 ## What to check
 
-If the warning names the parameter you meant, write its full name.
+If you meant `width`, put the cursor on `w` and look for the quick fix "Use the full argument name `width`". It replaces `w` with `width`.
 
 ```{.r .oak-quiet}
 resize <- function(image, width) paste(image, width)
@@ -36,7 +36,20 @@ resize <- function(image, width) paste(image, width)
 resize("logo.png", width = 100)
 ```
 
-If you call a wrapper, check its parameters before expanding the name. For example, a wrapper defined as `function(..., width = 99) resize("logo.png", ...)` passes `w` to `resize()` but keeps `width` for itself. R requires the full name for parameters after `...`.
+Oak sometimes warns without offering a fix. Before you expand the name yourself, check whether the full name would reach the same parameter.
+
+- A wrapper can keep the full name but pass the abbreviation on. For example, suppose `resize_logo <- function(..., width = 99) resize("logo.png", ...)`. Then `resize_logo(w = 100)` passes `100` to `resize()`, but `resize_logo(width = 100)` leaves `resize()` without a `width` argument. R requires the full name for parameters after `...`.
+
+- A method can have different parameter names from the generic. When a function calls `UseMethod()` or `NextMethod()`, R matches arguments again in the method it selects. Here `resize("logo.png", w = 100)` works because `resize.default()` has a parameter called `w`. Writing `width = 100` instead gives an unused argument error.
+
+  ```r
+  resize <- function(image, width) UseMethod("resize")
+  resize.default <- function(image, w) paste(image, w)
+  ```
+
+  Check the method's parameters even if Oak offers a fix. Oak doesn't recognize every generic. For example, it can miss a call to `UseMethod()` through an infix operator.
+
+If a function uses `source()` to reload its own file, Oak can miss a change to a function's parameters and warn about a name that already matches exactly. When Oak skips a reload, it offers no fix in that file or in files connected to it by `source()` calls.
 
 To see these matches while your code runs, set `options(warnPartialMatchArgs = TRUE)` in R.
 

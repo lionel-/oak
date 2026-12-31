@@ -28,7 +28,6 @@ pub(crate) use pool::AnalysisPool;
 pub use pool::PoolMetrics;
 #[cfg(any(test, feature = "testing"))]
 pub use pool::MAX_ANALYSIS_THREADS_ENV_VAR;
-#[cfg(any(test, feature = "testing"))]
 pub(crate) use refresh::is_console_input;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) use refresh::is_testthat_path;

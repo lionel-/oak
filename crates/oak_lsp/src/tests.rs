@@ -24,6 +24,8 @@ mod notebook;
 mod partial_arguments;
 #[cfg(test)]
 mod pending;
+#[cfg(test)]
+mod quick_fixes;
 #[cfg(all(test, unix))]
 mod r_builds;
 #[cfg(test)]

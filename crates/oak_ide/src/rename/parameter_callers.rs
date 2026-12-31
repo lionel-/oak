@@ -654,19 +654,8 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
         }
 
         let names = [(index, self.new)];
-        let comparison = answer.compare(self.change(&names)).for_every_expansion();
-        let [compared] = comparison.as_slice() else {
-            return None;
-        };
-        let [edited] = compared.after.receivers.as_slice() else {
-            return None;
-        };
-        // Check the wrapper's match explicitly, although the sources would also
-        // differ if the wrapper kept the renamed argument.
-        let keeps_matches = compared.after.arguments == wrapper.arguments &&
-            edited.sources == matched.sources &&
-            edited.arguments == matched.arguments.with_exact_match(position);
-        keeps_matches.then_some(index)
+        let comparison = answer.compare(self.change(&names));
+        comparison.keeps_forwarded_matches(index).then_some(index)
     }
 
     /// Why the owner would get the arguments differently at one call inside a
@@ -931,7 +920,7 @@ impl<'a, 'db> ParameterRename<'a, 'db> {
 /// `` `%u%` <- UseMethod ``, `"h" %u% x` dispatches on `x`, but the index
 /// records no use of `%u%` at the operator. Oak recognizes the equivalent call
 /// `` `%u%`("h", x) ``.
-fn may_forward_caller_arguments(db: &dyn Db, function: FunctionId) -> bool {
+pub(crate) fn may_forward_caller_arguments(db: &dyn Db, function: FunctionId) -> bool {
     let model = SemanticModel::new(db, function.file(db));
     function.frame_calls(db).any(|(scope, call)| {
         candidate_functions(db, &model.call_head_type(scope, &call)).any(|callee| {

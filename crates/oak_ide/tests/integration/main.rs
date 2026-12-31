@@ -13,6 +13,7 @@ mod documentation_target;
 mod environment_packages;
 mod file_path_completions;
 mod find_references;
+mod full_argument_names;
 mod goto_definition;
 mod help_topic_range;
 mod helper_expansion;

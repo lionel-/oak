@@ -1,5 +1,7 @@
 //! Argument names that abbreviate a parameter name.
 
+use biome_rowan::TextRange;
+use biome_rowan::TextSize;
 use oak_db::File;
 use oak_db::OakDatabase;
 use oak_semantic::SemanticModel;
@@ -131,6 +133,36 @@ fn stays_quiet_without_proof() {
         .map(|source| (*source, [].as_slice()))
         .collect();
     check(&cases);
+}
+
+/// `intercept()` would keep `width` instead of forwarding it. `UseMethod()`
+/// doesn't affect the match at `f()`, so the semantic model includes `w`.
+#[test]
+fn finds_names_to_write_in_full() {
+    let rows: &[(&str, &[&str])] = &[
+        ("h(w = 10)", &["w"]),
+        ("relay <- function(...) h(...); relay(w = 1)", &["w"]),
+        (
+            "intercept <- function(..., width = 99) h(...); intercept(w = 10)",
+            &[],
+        ),
+        ("f <- function(x, width) UseMethod('f'); f(1, w = 2)", &[
+            "w",
+        ]),
+        ("f <- function(xx, width) 1; f(wi = 1, x = 2)", &["wi", "x"]),
+    ];
+    for (source, expected) in rows {
+        let mut db = OakDatabase::new();
+        let file = upsert(&mut db, "test.R", &format!("{SETUP}{source}\n"));
+        let text = file.source_text(&db);
+        let model = SemanticModel::new(&db, file);
+        let whole = TextRange::up_to(TextSize::of(text.as_str()));
+        let found = model.expandable_argument_names(whole);
+        let names: Vec<_> = found.iter().map(|matched| &text[matched.range]).collect();
+        assert_eq!((source, names.as_slice()), (source, *expected));
+        let reported = model.partial_argument_matches();
+        assert!(found.iter().all(|matched| reported.contains(matched)));
+    }
 }
 
 /// Report the name assigned to the function literal, not an alias.

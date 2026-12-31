@@ -84,7 +84,7 @@ fn test_code_action_deleted_line_returns_none() {
 
     let params = code_action_params(&uri, range((0, 1), (0, 1)));
     assert_matches!(
-        handle_code_action(params, &capabilities, &state).unwrap(),
+        handle_code_action(params, &capabilities, &state, |_| true).unwrap(),
         Some(actions) => {
             assert_eq!(actions.len(), 1);
         }
@@ -92,13 +92,13 @@ fn test_code_action_deleted_line_returns_none() {
 
     let params = code_action_params(&uri, range((0, 0), (8, 0)));
     assert_eq!(
-        handle_code_action(params, &capabilities, &state).unwrap(),
+        handle_code_action(params, &capabilities, &state, |_| true).unwrap(),
         None
     );
 
     let params = code_action_params(&uri, range((8, 0), (8, 0)));
     assert_eq!(
-        handle_code_action(params, &capabilities, &state).unwrap(),
+        handle_code_action(params, &capabilities, &state, |_| true).unwrap(),
         None
     );
 }
@@ -113,7 +113,7 @@ fn test_code_action_past_end_of_line_returns_none() {
 
     let params = code_action_params(&uri, range((0, 1), (1, 10)));
     assert_eq!(
-        handle_code_action(params, &capabilities, &state).unwrap(),
+        handle_code_action(params, &capabilities, &state, |_| true).unwrap(),
         None
     );
 }

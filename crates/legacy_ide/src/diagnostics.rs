@@ -179,6 +179,37 @@ impl<'a> DiagnosticContext<'a> {
     }
 }
 
+/// Whether [`generate_diagnostics()`] runs the checks in `oak_diagnostics`
+/// for `file`. If it skips them, skip their quick fixes too.
+///
+/// Individual checks can still withhold reports, for example when a workspace
+/// file hits an analysis limit.
+pub fn includes_oak_diagnostics(db: &dyn LegacyDb, file: File, config: &DiagnosticsConfig) -> bool {
+    allows_diagnostics(db, file, config) && file.library_readiness(db).libraries.is_some()
+}
+
+fn allows_diagnostics(db: &dyn LegacyDb, file: File, config: &DiagnosticsConfig) -> bool {
+    if !config.enable {
+        return false;
+    }
+
+    // Library files are foreign code the user can't fix (installed packages,
+    // fetched CRAN/base sources), so diagnostics don't apply (even though
+    // symbol navigation works).
+    if file
+        .root(db)
+        .is_some_and(|root| root.kind(db) == RootKind::Library)
+    {
+        return false;
+    }
+
+    // Check that diagnostics are not disabled in top-level declarations for
+    // this document
+    let tree = file.tree_sitter(db);
+    let contents = file.source_text(db).as_str();
+    top_level_declare(tree, contents).diagnostics
+}
+
 /// Diagnose `file`. Related information locations point to `uri`.
 ///
 /// `session_scopes` lists names in the global environment and each environment
@@ -208,26 +239,7 @@ pub fn generate_diagnostics(
 ) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
 
-    if !config.enable {
-        return diagnostics;
-    }
-
-    // Library files are foreign code the user can't fix (installed packages,
-    // fetched CRAN/base sources), so diagnostics don't apply (even though
-    // symbol navigation works).
-    if file
-        .root(db)
-        .is_some_and(|root| root.kind(db) == RootKind::Library)
-    {
-        return diagnostics;
-    }
-
-    // Check that diagnostics are not disabled in top-level declarations for
-    // this document
-    let tree = file.tree_sitter(db);
-    let contents = file.source_text(db).as_str();
-    let decls = top_level_declare(tree, contents);
-    if !decls.diagnostics {
+    if !allows_diagnostics(db, file, config) {
         return diagnostics;
     }
 

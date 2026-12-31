@@ -29,6 +29,7 @@ mod capture;
 mod parameter_callers;
 
 use capture::check_value_capture;
+pub(crate) use parameter_callers::may_forward_caller_arguments;
 use parameter_callers::ParameterRename;
 
 /// Identify the renamable identifier at `offset`, returning its range and
@@ -395,7 +396,12 @@ pub fn parameter_rename_calls(
 ///
 /// Quotes and backticks can touch a keyword, as in ``if (a) `f`else"f"()``. A
 /// bare name needs a space there, or it would join the keyword.
-fn render(db: &dyn Db, site: &FileRange, delimiter: Option<char>, new_name: &RName) -> String {
+pub(crate) fn render(
+    db: &dyn Db,
+    site: &FileRange,
+    delimiter: Option<char>,
+    new_name: &RName,
+) -> String {
     let new_name = match delimiter {
         Some(delimiter) => return new_name.quoted(delimiter),
         None => new_name.identifier(),

@@ -1020,6 +1020,43 @@ impl<'db> CallMatches<'db> {
         CallComparison { call: self, change }
     }
 
+    /// Whether spelling out an abbreviation from [`Self::proven_names()`]
+    /// leaves every argument matched to the same parameter.
+    pub(crate) fn accepts_full_name(&self, name: &NameMatch<'db>) -> bool {
+        let signature = name.function.signature(self.db);
+        let Some(parameter) = signature.formals().get(name.slot) else {
+            return false;
+        };
+        let names = [(name.argument, parameter.name())];
+        let change = Substitution {
+            names: &names,
+            signature: None,
+        };
+        // A proven name belongs either to the callee or to a distinct
+        // receiver on a complete route.
+        match self.readable_signature(name.function) {
+            Some(signature) => self.keeps_direct_matches(name.argument, signature, change),
+            None => self.compare(change).keeps_forwarded_matches(name.argument),
+        }
+    }
+
+    /// The callee takes this argument itself. If its partial match becomes
+    /// exact and every other match stays the same, `...` is unchanged.
+    /// There's no need to expand `...` at each forwarding site.
+    fn keeps_direct_matches(
+        &self,
+        argument: usize,
+        signature: &Signature,
+        change: Substitution<'_, 'db>,
+    ) -> bool {
+        let Some(outer) = self.supplied_to_match() else {
+            return false;
+        };
+        let before = match_every_expansion(signature, &outer);
+        let after = match_every_expansion(signature, &change.rename(outer));
+        after == before.with_exact_match(argument)
+    }
+
     /// The route of the arguments when Oak can show there is no other one.
     ///
     /// The type of each head must be exactly one source function, and the
@@ -1179,6 +1216,39 @@ impl<'a, 'db> CallComparison<'a, 'db> {
     /// can match a parameter of the wrapper and so no longer reach the receiver.
     pub fn for_every_expansion(&self) -> Vec<CalleeComparison<'a, 'db>> {
         self.callees(DotsView::EveryExpansion)
+    }
+
+    /// Whether the change preserves every match at the wrapper and the
+    /// receiver. If the receiver partially matches the outer argument at
+    /// `argument`, that match must become exact. Returns `false` unless
+    /// [`CallMatches::complete_route()`] identifies a single route.
+    ///
+    /// The wrapper must also pass on the same arguments in the same order.
+    /// For example, `function(..., width) h(...)` passes `w` to `h()` but
+    /// keeps `width` for itself.
+    pub fn keeps_forwarded_matches(&self, argument: usize) -> bool {
+        if self.call.complete_route().is_none() {
+            return false;
+        }
+        let comparison = self.for_every_expansion();
+        let [CalleeComparison { before, after, .. }] = comparison.as_slice() else {
+            return false;
+        };
+        let ([received], [changed]) = (before.receivers.as_slice(), after.receivers.as_slice())
+        else {
+            return false;
+        };
+        // A complete route splices `...` once, so each forwarded argument
+        // appears only once in the receiver's call.
+        let source = ArgumentSource::Outer(argument);
+        let Some(position) = received.sources.iter().position(|other| *other == source) else {
+            return false;
+        };
+        // The receiver's sources don't tell us how the wrapper matches
+        // the arguments it keeps.
+        after.arguments == before.arguments &&
+            changed.sources == received.sources &&
+            changed.arguments == received.arguments.with_exact_match(position)
     }
 
     fn callees(&self, view: DotsView) -> Vec<CalleeComparison<'a, 'db>> {

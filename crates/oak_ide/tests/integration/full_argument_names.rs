@@ -1,0 +1,370 @@
+//! Edits that replace an abbreviated argument name with the full parameter
+//! name.
+
+use std::ops::Range;
+use std::slice;
+
+use biome_rowan::TextRange;
+use biome_rowan::TextSize;
+use oak_db::File;
+use oak_db::OakDatabase;
+use oak_ide::full_argument_name_edits;
+use oak_ide::FullArgumentNameEdit;
+use oak_index::builder::limit_expansion_allowance;
+use oak_semantic::SemanticModel;
+
+use crate::support::place_in_workspace_scripts;
+use crate::support::upsert;
+
+const SETUP: &str = "h <- function(width) width
+plain <- function(width = 0, ...) width
+two <- function(width, height) width - height
+relay <- function(...) h(...)
+intercept <- function(..., width = 99) h(...)
+";
+
+/// For each partial match, the name's range, the name R reads and the full
+/// parameter name.
+fn warnings(db: &OakDatabase, file: File) -> Vec<(TextRange, String, String)> {
+    SemanticModel::new(db, file)
+        .partial_argument_matches()
+        .into_iter()
+        .map(|matched| {
+            (
+                matched.range,
+                matched.argument,
+                matched.parameter.to_string(),
+            )
+        })
+        .collect()
+}
+
+fn applied(text: &str, edit: &FullArgumentNameEdit) -> String {
+    let mut text = text.to_string();
+    text.replace_range(Range::<usize>::from(edit.range), &edit.new_text);
+    text
+}
+
+fn whole(text: &str) -> TextRange {
+    TextRange::up_to(TextSize::of(text))
+}
+
+/// Return the warning count and the result of applying each edit separately.
+/// Each edit must remove only its own warning and also be available with the
+/// cursor at the start of the name.
+fn offered(source: &str) -> (usize, Vec<String>) {
+    let mut db = OakDatabase::new();
+    let file = upsert(&mut db, "test.R", source);
+    let before = warnings(&db, file);
+    let edits = full_argument_name_edits(&db, file, whole(source));
+
+    let texts = edits.iter().map(|edit| {
+        let cursor = TextRange::empty(edit.range.start());
+        let at_cursor = full_argument_name_edits(&db, file, cursor);
+        assert_eq!(at_cursor, slice::from_ref(edit));
+
+        let text = applied(source, edit);
+        let mut db = OakDatabase::new();
+        let file = upsert(&mut db, "test.R", &text);
+        let names = |warnings: Vec<(TextRange, String, String)>| -> Vec<(String, String)> {
+            let names = warnings.into_iter();
+            names.map(|(_, name, full)| (name, full)).collect()
+        };
+        let others = before.iter().filter(|(range, ..)| *range != edit.range);
+        assert_eq!(names(warnings(&db, file)), names(others.cloned().collect()));
+        text
+    });
+    let texts = texts.collect();
+    (before.len(), texts)
+}
+
+/// Each row is a line of code and the same line after the only edit.
+fn check_fixed(rows: &[(&str, &str)]) {
+    for (code, expected) in rows {
+        let source = |code: &str| format!("{SETUP}{code}\n");
+        assert_eq!(
+            (code, offered(&source(code))),
+            (code, (1, vec![source(expected)]))
+        );
+    }
+}
+
+/// Oak warns about one name in each row but offers no edit.
+fn check_withheld(rows: &[&str]) {
+    for code in rows {
+        let source = format!("{SETUP}{code}\n");
+        assert_eq!((code, offered(&source)), (code, (1, vec![])));
+    }
+}
+
+#[test]
+fn test_writes_the_full_name() {
+    check_fixed(&[
+        ("h(w = 10)", "h(width = 10)"),
+        ("h(w = )", "h(width = )"),
+        ("two(1, w = 2)", "two(1, width = 2)"),
+        ("g <- h; g(wid = 1)", "g <- h; g(width = 1)"),
+        (
+            "plain(1 + 1, w = 2, other = 3)",
+            "plain(1 + 1, width = 2, other = 3)",
+        ),
+        // `relay()` forwards both spellings. `keep()` takes both for itself.
+        ("relay(w = 10)", "relay(width = 10)"),
+        (
+            "keep <- function(width, ...) { if (u) unknown(...); width }; keep(1, w = 2)",
+            "keep <- function(width, ...) { if (u) unknown(...); width }; keep(1, width = 2)",
+        ),
+        ("1 |> h(w = _)", "1 |> h(width = _)"),
+        ("1 |> plain(w = 2)", "1 |> plain(width = 2)"),
+        ("1 |> two(w = 2)", "1 |> two(width = 2)"),
+        ("1 |> relay(w = _)", "1 |> relay(width = _)"),
+    ]);
+}
+
+#[test]
+fn test_keeps_the_spelling() {
+    check_fixed(&[
+        ("h(\"w\" = 1)", "h(\"width\" = 1)"),
+        ("h('w' = 1)", "h('width' = 1)"),
+        ("h(\"\\x77\" = 1)", "h(\"width\" = 1)"),
+        ("h(`w` = 1)", "h(width = 1)"),
+        (
+            "f <- function(`été`) 1; f(ét = 1)",
+            "f <- function(`été`) 1; f(été = 1)",
+        ),
+        (
+            "f <- function(été) 1; 'é'; f(é = 1)",
+            "f <- function(été) 1; 'é'; f(été = 1)",
+        ),
+        (
+            "f <- function(`my par`) 1; f(my = 1)",
+            "f <- function(`my par`) 1; f(`my par` = 1)",
+        ),
+        (
+            "f <- function(`my par`) 1; f('my' = 1)",
+            "f <- function(`my par`) 1; f('my par' = 1)",
+        ),
+        (
+            "f <- function(`it's`) 1; f('it' = 1)",
+            "f <- function(`it's`) 1; f('it\\'s' = 1)",
+        ),
+        (
+            "f <- function(`if`) 1; f(i = 1)",
+            "f <- function(`if`) 1; f(`if` = 1)",
+        ),
+    ]);
+    // Oak doesn't rewrite these tokens in place.
+    check_withheld(&[
+        "h(r\"(w)\" = 1)",
+        "f <- function(`NULLable`) 1; f(NULL = 1)",
+    ]);
+}
+
+#[test]
+fn test_offers_nothing_without_a_warning() {
+    for code in [
+        "h(width = 1)",
+        "f <- if (u) h else plain; f(w = 1)",
+        "h(w = 1, 2)",
+        "h(w = 1, width = 2)",
+        "f <- function(width, weight) 1; f(w = 1)",
+        "1 %>% plain(w = 2)",
+        "quote(h(w = 1))",
+        // The caller's `...` can supply `width`.
+        "g <- function(...) h(w = 1, ...)",
+    ] {
+        let source = format!("{SETUP}{code}\n");
+        assert_eq!((code, offered(&source)), (code, (0, vec![])));
+    }
+}
+
+/// `intercept()` passes `w` on but keeps `width` for itself.
+#[test]
+fn test_withholds_a_name_that_the_wrapper_would_take() {
+    check_withheld(&[
+        "intercept(w = 10)",
+        "f <- function(width, ...) 1; r <- function(..., width) f(...); r(1, w = 2)",
+    ]);
+}
+
+/// A method can have different parameter names from `f()`. Oak withholds
+/// the edit when it recognizes a call to `UseMethod()` or `NextMethod()`
+/// in the frame of `f()`, even when `w` reaches `f()` through `r()`.
+#[test]
+fn test_withholds_a_name_that_recognized_dispatch_passes_on() {
+    let bodies = [
+        "UseMethod('f')",
+        "{ x <- 1; if (x) UseMethod('f') }",
+        "NextMethod()",
+        "{ d <- UseMethod; d('f') }",
+        "base::UseMethod('f')",
+    ];
+    for body in bodies {
+        let function = format!("f <- function(x, width) {body}");
+        check_withheld(&[
+            &format!("{function}; f(1, w = 2)"),
+            &format!("{function}; r <- function(...) f(...); r(1, w = 2)"),
+        ]);
+    }
+    // A nested function forwards its own arguments, not those of `f()`.
+    check_fixed(&[(
+        "f <- function(x, width) { g <- function(y) UseMethod('g'); g(x) }; f(1, w = 2)",
+        "f <- function(x, width) { g <- function(y) UseMethod('g'); g(x) }; f(1, width = 2)",
+    )]);
+}
+
+/// Oak misses dispatch when an alias of `UseMethod()` is called as an infix
+/// operator. With `f.default <- function(x, wide = 0, ...) wide`, `f(1, w = 2)`
+/// returns 2 but `f(1, width = 2)` returns 0.
+///
+/// This is a known gap. Oak should withhold the edit for both spellings of
+/// the operator call.
+#[test]
+fn test_edits_a_call_of_a_generic_with_an_operator_is_a_known_gap() {
+    let function = "`%u%` <- UseMethod; f <- function(x, width) 'f' %u% x";
+    check_fixed(&[(
+        &format!("{function}; f(1, w = 2)"),
+        &format!("{function}; f(1, width = 2)"),
+    )]);
+    check_withheld(&["`%u%` <- UseMethod; f <- function(x, width) `%u%`('f', x); f(1, w = 2)"]);
+}
+
+/// In one call to `f()`, `quote` resolves to `identity()` and evaluates
+/// `h(w = 1)`. In the other, `base::quote()` captures the same expression.
+/// Editing `w` would change the captured code.
+#[test]
+fn test_withholds_a_name_that_an_evaluation_may_capture() {
+    check_withheld(&[
+        "f <- function() quote(h(w = 1)); f(); quote <- identity; f()",
+        "quote <- identity; f <- function() quote(h(w = 1)); f(); quote <- 1L; f()",
+    ]);
+}
+
+/// In the second call to `f()`, `bquote()` evaluates `.(1)` but captures
+/// `h(w = 1)`. Oak records only arguments captured whole, so it misses this
+/// capture and offers an edit. This is a known gap. Oak should withhold it.
+#[test]
+fn test_edits_a_name_beside_a_hole_is_a_known_gap() {
+    let source = |name: &str| {
+        format!(". <- identity; bquote <- identity; f <- function() bquote(.(1) + h({name} = 1)); f(); bquote <- 1L; f()")
+    };
+    check_fixed(&[(&source("w"), &source("width"))]);
+}
+
+#[test]
+fn test_edits_several_names_alone_or_in_turn() {
+    let source = |arguments: &str| format!("{SETUP}two({arguments})\n");
+    let text = source("w = 1, he = 2");
+    assert_eq!(
+        offered(&text),
+        (2, vec![
+            source("width = 1, he = 2"),
+            source("w = 1, height = 2")
+        ])
+    );
+    for index in [0, 1] {
+        let mut text = text.clone();
+        for remaining in [2, 1] {
+            let mut db = OakDatabase::new();
+            let file = upsert(&mut db, "test.R", &text);
+            let edits = full_argument_name_edits(&db, file, whole(&text));
+            assert_eq!(edits.len(), remaining);
+            text = applied(&text, &edits[index.min(remaining - 1)]);
+        }
+        assert_eq!(text, source("width = 1, height = 2"));
+    }
+}
+
+/// `[` and `]` mark the requested range. `|` marks a cursor.
+#[test]
+fn test_offers_names_that_touch_the_range() {
+    let rows: &[(&str, &[&str])] = &[
+        ("h(|wid = 1)", &["wid"]),
+        ("h(w|id = 1)", &["wid"]),
+        ("h(wid| = 1)", &["wid"]),
+        ("h|(wid = 1)", &[]),
+        ("h(wid |= 1)", &[]),
+        ("h(wid = 1|)", &[]),
+        ("h([wid = 1]); h(w = 2)", &["wid"]),
+        ("[h(wid = 1); h(w = 2)]", &["wid", "w"]),
+        ("h(wid = [1); h](w = 2)", &[]),
+        // The range touches `wid` but not the outer argument name `wi`.
+        ("plain(wi = h([wid] = 1))", &["wid"]),
+        ("plain(1, wi = h(1)[, x], [w = 2)]", &[]),
+    ];
+    for (marked, expected) in rows {
+        let marked = format!("{SETUP}{marked}\n");
+        let start = marked.rfind(['[', '|']).unwrap();
+        let is_cursor = marked[start..].starts_with('|');
+        let mut text = marked.clone();
+        text.remove(start);
+        let end = match is_cursor {
+            true => start,
+            false => {
+                let end = text.rfind(']').unwrap();
+                text.remove(end);
+                end
+            },
+        };
+        let range = TextRange::new(TextSize::from(start as u32), TextSize::from(end as u32));
+        let mut db = OakDatabase::new();
+        let file = upsert(&mut db, "test.R", &text);
+        let edits = full_argument_name_edits(&db, file, range);
+        let names: Vec<_> = edits.iter().map(|edit| &text[edit.range]).collect();
+        assert_eq!((&marked, names.as_slice()), (&marked, *expected));
+    }
+}
+
+/// An analysis limit in `main.R` suppresses the edit even in `test.R`.
+/// Missing imports in one file can hide definitions in another.
+#[test]
+fn test_withholds_every_edit_under_an_analysis_limit() {
+    for (allowance, expected) in [(4, 0), (100, 1)] {
+        let _allowance = limit_expansion_allowance(allowance);
+        let mut db = OakDatabase::new();
+        let source = "h <- function(width) width\nh(w = 1)\n";
+        let file = upsert(&mut db, "test.R", source);
+        let main = "boot <- function(f) source(f)\nboot('a.R')\nboot('config.R')\n";
+        let main = upsert(&mut db, "main.R", main);
+        let a = upsert(&mut db, "a.R", "x <- 1\ny <- 2\n");
+        let config = upsert(&mut db, "config.R", "p <- 1\n");
+        place_in_workspace_scripts(&mut db, vec![file, main, a, config]);
+        let edits = full_argument_name_edits(&db, file, whole(source));
+        assert_eq!((allowance, edits.len()), (allowance, expected));
+    }
+}
+
+/// In `run()`, `source()` replaces the local `h()` with one that takes `w`
+/// instead of `width`. So `h(w = 2)` returns 2 but `h(width = 2)` returns 0.
+/// Oak skips the reload and warns about an exact match. This is a known gap.
+///
+/// Oak withholds the edit in both `main.R` and `connected.R`, even though
+/// `connected.R` defines its own `h()` after sourcing `main.R`.
+#[test]
+fn test_withholds_an_edit_that_a_skipped_reload_may_affect() {
+    let main = "h <- function(w = 0, ...) w
+run <- function() {
+  h <- function(width = 0, ...) width
+  source('main.R', local = TRUE)
+  h(w = 2)
+}
+";
+    let code = "h <- function(width) width\nh(w = 1)\n";
+    let sources = [
+        ("main.R", main.to_string(), 0),
+        ("connected.R", format!("source('main.R')\n{code}"), 0),
+        ("other.R", code.to_string(), 1),
+    ];
+    let mut db = OakDatabase::new();
+    let files = sources
+        .iter()
+        .map(|(name, source, _)| upsert(&mut db, name, source))
+        .collect();
+    place_in_workspace_scripts(&mut db, files);
+    for (name, source, expected) in &sources {
+        let file = upsert(&mut db, name, source);
+        let edits = full_argument_name_edits(&db, file, whole(source));
+        let counts = (warnings(&db, file).len(), edits.len());
+        assert_eq!((name, counts), (name, (1, *expected)));
+    }
+}

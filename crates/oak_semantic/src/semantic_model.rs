@@ -4,6 +4,7 @@ use aether_syntax::RBinaryExpression;
 use aether_syntax::RCall;
 use aether_syntax::RParameters;
 use biome_rowan::AstNode;
+use biome_rowan::TextRange;
 use biome_rowan::TextSize;
 use oak_db::Db;
 use oak_db::File;
@@ -120,10 +121,32 @@ impl<'db> SemanticModel<'db> {
     /// `...`, Oak follows at most one wrapper. Its whole body must be a call
     /// that passes `...` to one known source function.
     ///
+    /// If a function reloads its own file, Oak can miss a redefinition
+    /// and report a partial match where R finds an exact one (see
+    /// [`oak_db::connected_deferred_reload()`]).
+    ///
     /// Resolves each call from [`File::analyzed_calls()`] that has a named
     /// argument.
     pub fn partial_argument_matches(&self) -> Vec<PartialArgumentMatch<'db>> {
         partial_arguments::partial_argument_matches(self.db, self.file)
+    }
+
+    /// The names from [`Self::partial_argument_matches()`] that touch `range`
+    /// and can be written in full without changing which parameter receives
+    /// each argument. A cursor at either end of a name counts.
+    ///
+    /// For example, suppose `h()` has a parameter `width` and
+    /// `relay <- function(..., width = 99) h(...)`. Oak excludes `w` in
+    /// `relay(w = 10)` because `relay()` passes `w` to `h()` but keeps
+    /// `width` for itself.
+    ///
+    /// Oak follows at most one wrapper. It checks argument matching, not
+    /// what the receiving function does with the names. For example, it
+    /// doesn't check how a method selected by `UseMethod()` matches them.
+    ///
+    /// Only calls with an argument name touching `range` start a lookup.
+    pub fn expandable_argument_names(&self, range: TextRange) -> Vec<PartialArgumentMatch<'db>> {
+        partial_arguments::expandable_argument_names(self.db, self.file, range)
     }
 
     /// The bindings to show for the name at `offset`. Empty when `offset`

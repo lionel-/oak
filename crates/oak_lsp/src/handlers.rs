@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use aether_path::FilePath;
+use biome_text_size::TextRange;
 use legacy_ide::code_action::code_actions;
 use legacy_ide::folding_range::folding_range;
 use legacy_ide::selection_range::selection_ranges;
@@ -73,6 +74,8 @@ pub use crate::pending::PendingIds;
 pub use crate::pending::PendingReplies;
 pub use crate::pending::ReplyId;
 pub use crate::pending::ReplyKey;
+use crate::quick_fixes::accepts_quick_fixes;
+use crate::quick_fixes::quick_fixes;
 use crate::rename;
 use crate::state::WorldState;
 use crate::traits::url::UriExt;
@@ -283,7 +286,9 @@ pub trait Handlers: Debug + Send + 'static {
         params: CodeActionParams,
         cx: &RequestContext<'_, Self::Event>,
     ) -> LspResult<Option<CodeActionResponse>> {
-        handle_code_action(params, cx.capabilities, cx.world)
+        handle_code_action(params, cx.capabilities, cx.world, |path| {
+            self.should_diagnose(path)
+        })
     }
 
     fn request(
@@ -341,7 +346,8 @@ pub trait Handlers: Debug + Send + 'static {
     /// `path`.
     fn did_change_document(&mut self, _path: &FilePath) {}
 
-    /// Whether the open document at `path` gets diagnostics.
+    /// Whether the host allows diagnostics and their quick fixes for the
+    /// open document at `path`.
     fn should_diagnose(&self, _path: &FilePath) -> bool {
         true
     }
@@ -629,6 +635,7 @@ pub(crate) fn handle_code_action(
     params: CodeActionParams,
     capabilities: &Capabilities,
     state: &WorldState,
+    should_diagnose: impl Fn(&FilePath) -> bool,
 ) -> LspResult<Option<CodeActionResponse>> {
     let path = params.text_document.uri.to_document_path()?;
     let file = state.open_file(&path)?;
@@ -636,11 +643,12 @@ pub(crate) fn handle_code_action(
     let encoding = state.config.position_encoding;
 
     let range = params.range;
-    if state.request_offset(file.file(), range.start).is_none() ||
-        state.request_offset(file.file(), range.end).is_none()
-    {
+    let (Some(start), Some(end)) = (
+        state.request_offset(file.file(), range.start),
+        state.request_offset(file.file(), range.end),
+    ) else {
         return Ok(None);
-    }
+    };
 
     let actions = code_actions(
         db,
@@ -649,7 +657,7 @@ pub(crate) fn handle_code_action(
         encoding,
         capabilities.code_action_literal_support(),
     )?;
-    let response = actions.into_response(
+    let mut response = actions.into_response(
         db,
         file.file(),
         file.wire_uri(),
@@ -657,6 +665,12 @@ pub(crate) fn handle_code_action(
         encoding,
         capabilities.workspace_edit_document_changes(),
     );
+
+    if accepts_quick_fixes(&params.context, capabilities) && should_diagnose(&path) {
+        // `TextRange::new()` panics if the client sends the end before the start.
+        let range = TextRange::new(start.min(end), start.max(end));
+        response.extend(quick_fixes(state, &path, file, range, capabilities)?);
+    }
 
     if response.is_empty() {
         Ok(None)
