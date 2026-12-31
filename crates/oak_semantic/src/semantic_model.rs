@@ -18,6 +18,7 @@ use crate::name_sites;
 use crate::partial_arguments;
 use crate::pipe_operator;
 use crate::DefinitionTargets;
+use crate::ExpandableArgumentName;
 use crate::PartialArgumentMatch;
 use crate::PipeOperator;
 use crate::References;
@@ -145,7 +146,7 @@ impl<'db> SemanticModel<'db> {
     /// doesn't check how a method selected by `UseMethod()` matches them.
     ///
     /// Only calls with an argument name touching `range` start a lookup.
-    pub fn expandable_argument_names(&self, range: TextRange) -> Vec<PartialArgumentMatch<'db>> {
+    pub fn expandable_argument_names(&self, range: TextRange) -> Vec<ExpandableArgumentName<'db>> {
         partial_arguments::expandable_argument_names(self.db, self.file, range)
     }
 

@@ -56,6 +56,7 @@ pub use name_sites::References;
 pub use name_sites::RenameConflict;
 pub use name_sites::RenameCursor;
 pub use name_sites::RenameGroup;
+pub use partial_arguments::ExpandableArgumentName;
 pub use partial_arguments::PartialArgumentMatch;
 pub use pipe_operator::PipeOperator;
 pub use printer::print_types;

@@ -36,12 +36,36 @@ pub struct PartialArgumentMatch<'db> {
     pub function_name: Option<&'db str>,
 }
 
+/// An abbreviation that Oak can expand without changing which parameter
+/// receives each argument in the calls it checks. See
+/// [`SemanticModel::expandable_argument_names()`].
+///
+/// [`SemanticModel::expandable_argument_names()`]: crate::SemanticModel::expandable_argument_names
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpandableArgumentName<'db> {
+    /// The written name, including quotes or backticks.
+    pub range: TextRange,
+    pub parameter: &'db str,
+    /// The function that has the parameter. If a wrapper forwards the
+    /// argument, this is the function the wrapper calls.
+    pub function: FunctionId<'db>,
+}
+
 /// See [`SemanticModel::partial_argument_matches()`].
 ///
 /// [`SemanticModel::partial_argument_matches()`]: crate::SemanticModel::partial_argument_matches
 pub(crate) fn partial_argument_matches(db: &dyn Db, file: File) -> Vec<PartialArgumentMatch<'_>> {
     let has_name = |call: &RCall| argument_names(call).next().is_some();
-    matches_in_calls(db, file, has_name, |_, _, _| true)
+    let mut function_names = FunctionNames::new(db);
+    matches_in_calls(db, file, has_name, |_, name, written| {
+        Some(PartialArgumentMatch {
+            range: written.syntax().text_trimmed_range(),
+            argument: supplied_name(written),
+            parameter: parameter_name(db, name)?,
+            function: name.function,
+            function_name: function_names.get(name.function),
+        })
+    })
 }
 
 /// See [`SemanticModel::expandable_argument_names()`].
@@ -51,28 +75,38 @@ pub(crate) fn expandable_argument_names(
     db: &dyn Db,
     file: File,
     range: TextRange,
-) -> Vec<PartialArgumentMatch<'_>> {
+) -> Vec<ExpandableArgumentName<'_>> {
     // A cursor at either end of the name counts. `intersect()` returns
     // `Some` even when the intersection is empty.
     let is_requested = |name: TextRange| name.intersect(range).is_some();
     let has_requested_name = |call: &RCall| {
         argument_names(call).any(|name| is_requested(name.syntax().text_trimmed_range()))
     };
-    matches_in_calls(db, file, has_requested_name, |call, name, matched| {
-        is_requested(matched.range) && call.full_name_keeps_matches(name)
+    matches_in_calls(db, file, has_requested_name, |call, name, written| {
+        let range = written.syntax().text_trimmed_range();
+        if !is_requested(range) || !call.full_name_keeps_matches(name) {
+            return None;
+        }
+        Some(ExpandableArgumentName {
+            range,
+            parameter: parameter_name(db, name)?,
+            function: name.function,
+        })
     })
 }
 
+/// Let `map()` build each result so edits can skip the scan of the function's
+/// file for its name. Only warnings need that name.
+///
 /// Apply `keep_call()` before looking up the call's scope or callee.
 /// A request for one name can skip unrelated calls.
-fn matches_in_calls<'db>(
+fn matches_in_calls<'db, T>(
     db: &'db dyn Db,
     file: File,
     keep_call: impl Fn(&RCall) -> bool,
-    keep_match: impl Fn(&CallMatches<'db>, &NameMatch<'db>, &PartialArgumentMatch<'db>) -> bool,
-) -> Vec<PartialArgumentMatch<'db>> {
+    mut map: impl FnMut(&CallMatches<'db>, &NameMatch<'db>, &AnyRArgumentName) -> Option<T>,
+) -> Vec<T> {
     let lookup = CallLookup::new(db);
-    let mut function_names = FunctionNames::new(db);
     let mut matches = Vec::new();
     for (scope, call) in file.analyzed_calls(db, keep_call) {
         let answer = lookup.resolve(scope, &call);
@@ -81,26 +115,21 @@ fn matches_in_calls<'db>(
         };
         let partial = answer.proven_partial_names();
         matches.extend(partial.into_iter().filter_map(|name| {
-            let written = arguments
-                .syntax(name.argument)?
-                .name_clause()?
-                .name()
-                .ok()?;
-            let parameter = name.function.signature(db).formals().get(name.slot)?;
-            let matched = PartialArgumentMatch {
-                range: written.syntax().text_trimmed_range(),
-                argument: supplied_name(&written),
-                parameter: parameter.name(),
-                function: name.function,
-                function_name: function_names.get(name.function),
-            };
-            keep_match(&answer, &name, &matched).then_some(matched)
+            let argument = arguments.syntax(name.argument)?;
+            let written = argument.name_clause()?.name().ok()?;
+            let start = written.syntax().text_trimmed_range().start();
+            Some((start, map(&answer, &name, &written)?))
         }));
     }
     // Match order can differ from source order. We visit the outer call
     // before nested calls and collect direct matches before forwarded ones.
-    matches.sort_by_key(|matched| matched.range.start());
-    matches
+    matches.sort_by_key(|(start, _)| *start);
+    matches.into_iter().map(|(_, matched)| matched).collect()
+}
+
+fn parameter_name<'db>(db: &'db dyn Db, name: &NameMatch<'db>) -> Option<&'db str> {
+    let formals = name.function.signature(db).formals();
+    Some(formals.get(name.slot)?.name())
 }
 
 fn argument_names(call: &RCall) -> impl Iterator<Item = AnyRArgumentName> {

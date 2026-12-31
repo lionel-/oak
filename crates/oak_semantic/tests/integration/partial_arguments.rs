@@ -161,7 +161,10 @@ fn finds_names_to_write_in_full() {
         let names: Vec<_> = found.iter().map(|matched| &text[matched.range]).collect();
         assert_eq!((source, names.as_slice()), (source, *expected));
         let reported = model.partial_argument_matches();
-        assert!(found.iter().all(|matched| reported.contains(matched)));
+        assert!(found.iter().all(|name| reported.iter().any(|matched| {
+            (matched.range, matched.parameter, matched.function) ==
+                (name.range, name.parameter, name.function)
+        })));
     }
 }
 

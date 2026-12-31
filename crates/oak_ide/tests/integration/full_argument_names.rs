@@ -218,19 +218,24 @@ fn test_withholds_a_name_that_recognized_dispatch_passes_on() {
     )]);
 }
 
-/// Oak misses dispatch when an alias of `UseMethod()` is called as an infix
-/// operator. With `f.default <- function(x, wide = 0, ...) wide`, `f(1, w = 2)`
-/// returns 2 but `f(1, width = 2)` returns 0.
+/// Oak misses dispatch through an infix alias of `UseMethod()` or through
+/// `get()` or `match.fun()`. With `f.default <- function(x, wide = 0, ...) wide`,
+/// `f(1, w = 2)` returns 2 but `f(1, width = 2)` returns 0.
 ///
-/// This is a known gap. Oak should withhold the edit for both spellings of
-/// the operator call.
+/// This is a known gap. Oak should withhold the edit for every spelling of
+/// the call to `UseMethod()`.
 #[test]
-fn test_edits_a_call_of_a_generic_with_an_operator_is_a_known_gap() {
-    let function = "`%u%` <- UseMethod; f <- function(x, width) 'f' %u% x";
-    check_fixed(&[(
-        &format!("{function}; f(1, w = 2)"),
-        &format!("{function}; f(1, width = 2)"),
-    )]);
+fn test_edits_a_call_of_a_generic_with_unrecognized_dispatch_is_a_known_gap() {
+    for function in [
+        "`%u%` <- UseMethod; f <- function(x, width) 'f' %u% x",
+        "f <- function(x, width) get('UseMethod')('f')",
+        "f <- function(x, width) match.fun('UseMethod')('f')",
+    ] {
+        check_fixed(&[(
+            &format!("{function}; f(1, w = 2)"),
+            &format!("{function}; f(1, width = 2)"),
+        )]);
+    }
     check_withheld(&["`%u%` <- UseMethod; f <- function(x, width) `%u%`('f', x); f(1, w = 2)"]);
 }
 
@@ -254,6 +259,83 @@ fn test_edits_a_name_beside_a_hole_is_a_known_gap() {
         format!(". <- identity; bquote <- identity; f <- function() bquote(.(1) + h({name} = 1)); f(); bquote <- 1L; f()")
     };
     check_fixed(&[(&source("w"), &source("width"))]);
+}
+
+/// With `splice = TRUE`, `bquote()` evaluates `h(w = 1)`, so the warning
+/// is right. With `splice = FALSE`, it captures `..(h(w = 1))`, so the
+/// edit changes the expression that `bquote()` returns.
+///
+/// This is a known gap. Oak should withhold the edit when it can't tell
+/// which value `splice` has.
+#[test]
+fn test_edits_a_possible_splice_is_a_known_gap() {
+    let source =
+        |splice: &str, name: &str| format!("bquote(list(..(h({name} = 1))), splice = {splice})");
+    for splice in ["flag", "TRUE"] {
+        check_fixed(&[(&source(splice, "w"), &source(splice, "width"))]);
+    }
+    check_quiet(&[&source("FALSE", "w")]);
+}
+
+/// Oak finds an `h()` with a `width` parameter. R calls a different `h()`
+/// that matches `w` exactly and takes `width` in `...`. The edit changes
+/// the result from 1 to 0.
+///
+/// - By the time R evaluates the default or the delayed value, a later
+///   assignment has bound `h` to a different function.
+/// - `bquote()` and `delayedAssign()` evaluate the call in the environment
+///   specified by `where` and `eval.env`, respectively.
+///
+/// These are known gaps. Oak should neither warn nor offer an edit.
+#[test]
+fn test_edits_a_call_that_runs_later_or_elsewhere_is_a_known_gap() {
+    let exact = "h <- function(w = 0, ...) w";
+    let gaps = [
+        format!("f <- function(x = h(@ = 1)) {{ {exact}; x }}; f()"),
+        format!("delayedAssign('x', h(@ = 1)); {exact}; x"),
+        "bquote(.(h(@ = 1)), where = list(h = function(w = 0, ...) w))".to_string(),
+        format!("{exact}; f <- function() {{ h <- function(width) 1; delayedAssign('x', h(@ = 1), eval.env = globalenv()); x }}; f()"),
+    ];
+    // `h()` has the parameter `width` where and when the call runs.
+    let right = [
+        "f <- function(x = h(@ = 1)) { y <- 1; x }; f()",
+        "delayedAssign('x', h(@ = 1)); x",
+        "bquote(.(h(@ = 1)))",
+    ];
+    for source in gaps.iter().map(String::as_str).chain(right) {
+        check_fixed(&[(&source.replace('@', "w"), &source.replace('@', "width"))]);
+    }
+    check_quiet(&[
+        &format!("f <- function() {{ {exact}; h(w = 1) }}; f()"),
+        &format!("{exact}; delayedAssign('x', h(w = 1)); x"),
+    ]);
+}
+
+/// The lookup misses the assignment to the global `h` inside `local()`. The new
+/// `h()` matches `w` exactly and takes `width` in `...`, so the edit changes
+/// the result from 1 to 0.
+///
+/// This is a known gap. Oak should neither warn nor offer an edit.
+#[test]
+fn test_edits_a_call_after_a_global_write_from_a_block_is_a_known_gap() {
+    let exact = "function(w = 0, ...) w";
+    let local =
+        |name: &str| format!("local(assign('h', {exact}, envir = globalenv())); h({name} = 1)");
+    check_fixed(&[(&local("w"), &local("width"))]);
+    check_quiet(&[&format!("assign('h', {exact}); h(w = 1)")]);
+}
+
+/// Oak matches the arguments to `f()`. Since `set()` is an alias for `<-`,
+/// R calls `f<-()` instead. It matches `w` exactly but takes `width` in
+/// `...`, so the edit changes `x` from 5 to 0.
+///
+/// Rename shares this known gap. Oak should neither warn nor offer an edit.
+#[test]
+fn test_edits_the_target_of_an_assignment_alias_is_a_known_gap() {
+    let functions = "f <- function(x, width) width; `f<-` <- function(x, w = 0, ..., value) w";
+    let set = |name: &str| format!("{functions}; set <- `<-`; x <- 0; set(f(x, {name} = 5), 0); x");
+    check_fixed(&[(&set("w"), &set("width"))]);
+    check_quiet(&[&format!("{functions}; x <- 0; f(x, w = 5) <- 0; x")]);
 }
 
 /// The index binds parameters in order, so it finds the outer `h()` in

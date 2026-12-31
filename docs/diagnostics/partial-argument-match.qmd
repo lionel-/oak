@@ -47,13 +47,11 @@ Oak sometimes warns without offering a fix. Before you expand the name yourself,
   resize.default <- function(image, w) paste(image, w)
   ```
 
-  Check the method's parameters even if Oak offers a fix. Oak doesn't recognize every generic. For example, it can miss a call to `UseMethod()` through an infix operator.
+  Check the method's parameters even if Oak offers a fix. Oak doesn't recognize every generic. For example, it can miss a call to `UseMethod()` through an infix operator or `get("UseMethod")`.
 
 If a function uses `source()` to reload its own file, Oak can miss a change to a function's parameters and warn about a name that already matches exactly. When Oak skips a reload, it offers no fix in that file or in files connected to it by `source()` calls.
 
-If you call `quote()` by another name, Oak can warn about a call that R never evaluates. In `q <- quote; q(resize("logo.png", w = 100))`, the fix changes the expression that `q()` returns.
-
-Oak can also miss a later definition of `resize()` that takes `w` as its full parameter name. In that case, expanding `w` to `width` can change the result.
+Oak can mistake one function for another when R evaluates a call later or in a different environment. For example, by the time R evaluates a parameter's default value, a different function may have the same name. Oak can also miss that a function captures an argument as code instead of evaluating it. In either case, the warning can be wrong and the fix can change the result.
 
 To see these matches while your code runs, set `options(warnPartialMatchArgs = TRUE)` in R.
 

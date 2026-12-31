@@ -7,7 +7,7 @@ use oak_db::workspace_analysis_limit;
 use oak_db::Db;
 use oak_db::File;
 use oak_db::NameSpelling;
-use oak_semantic::PartialArgumentMatch;
+use oak_semantic::ExpandableArgumentName;
 use oak_semantic::SemanticModel;
 
 use crate::rename::may_forward_caller_arguments;
@@ -86,7 +86,7 @@ pub fn full_argument_name_edits(
 fn full_name_edit(
     db: &dyn Db,
     file: File,
-    matched: &PartialArgumentMatch,
+    matched: &ExpandableArgumentName,
 ) -> Option<FullArgumentNameEdit> {
     let range = matched.range;
     let delimiter = match file.name_spelling_at(db, range)? {
