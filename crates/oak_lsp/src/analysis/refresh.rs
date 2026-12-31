@@ -116,6 +116,18 @@ pub(crate) fn is_testthat_path(path: &FilePath) -> bool {
         .is_some_and(|path| path.components().any(|c| c.as_str() == "testthat"))
 }
 
+/// Recognize Positron's console and notebook console prompts by their
+/// `inmemory` URI prefixes, `/repl-` and `/notebook-repl-`. The scheme
+/// alone would also exempt Quarto documents from the argument name check.
+pub(crate) fn is_console_input(path: &FilePath) -> bool {
+    path.as_virtual().is_some_and(|uri| {
+        let url = uri.as_url();
+        let is_prompt =
+            url.path().starts_with("/repl-") || url.path().starts_with("/notebook-repl-");
+        url.scheme() == "inmemory" && is_prompt
+    })
+}
+
 fn refresh_diagnostics(
     path: FilePath,
     file: OpenFile,
@@ -127,6 +139,7 @@ fn refresh_diagnostics(
     let _span = tracing::info_span!("diagnostics_refresh", uri = %uri.as_str()).entered();
 
     let testthat = is_testthat_path(&path);
+    let console_input = is_console_input(&path);
 
     let now = std::time::Instant::now();
     crate::log_info!("Generating diagnostics for file: {}", uri.as_str());
@@ -141,6 +154,7 @@ fn refresh_diagnostics(
         state.config.position_encoding,
         &state.session_scopes,
         testthat,
+        console_input,
     );
 
     // Drop the snapshot before logging and building the publication so
@@ -167,6 +181,7 @@ mod tests {
     use oak_scan::DbScan;
     use url::Url;
 
+    use super::is_console_input;
     use super::refresh_diagnostics;
     use super::DiagnosticsState;
     use crate::analysis::catch_cancellation;
@@ -184,6 +199,30 @@ mod tests {
         assert!(diagnostics.accept(&path, 2));
         assert!(!diagnostics.accept(&path, 1));
         assert!(diagnostics.accept(&path, 2));
+    }
+
+    #[test]
+    fn test_console_input_is_a_repl_in_memory() {
+        let cases = [
+            ("inmemory:/repl-r-1", true),
+            (
+                "inmemory:/repl-r-0f8a6bd8-4b5e-4d9b-8a53-6f2a4e2f7a01",
+                true,
+            ),
+            ("inmemory:/notebook-repl-r-1", true),
+            ("inmemory:/model/1", false),
+            ("inmemory:/my-repl-r-1", false),
+            ("inmemory:/scripts/repl-r-1", false),
+            ("inmemory:/quarto-input-boundaries/0f8a6bd8", false),
+            ("untitled:Untitled-1", false),
+            ("untitled:/repl-r-1", false),
+            ("file:///repl-r-1.R", false),
+            ("vscode-notebook-cell:/repl-r-1.ipynb#W0s", false),
+        ];
+        for (uri, expected) in cases {
+            let path = FilePath::from_url(&Url::parse(uri).unwrap());
+            assert_eq!((uri, is_console_input(&path)), (uri, expected));
+        }
     }
 
     #[test]

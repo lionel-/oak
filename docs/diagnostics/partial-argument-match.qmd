@@ -1,0 +1,66 @@
+---
+title: "`partial-argument-match`"
+description: "R matches an abbreviated argument name to a longer parameter name."
+---
+
+## What does `w` stand for?
+
+```{.r .oak-flagged at="w" within="w = 100"}
+resize <- function(image, width) {
+    paste(image, width)
+}
+
+resize("logo.png", w = 100)
+```
+
+R matches `w` to `width`, the only parameter of `resize()` that starts with `w`. This is called a partial match.
+
+Abbreviations are handy at the console, but a change to `resize()` can break a script. If someone adds a `weight` parameter, `w` becomes ambiguous and R stops with `argument 2 matches multiple formal arguments`. If someone adds a parameter called `w`, R gives it `100` instead of setting `width`.
+
+The warning can name a different function from the one you called. Here `resize_logo()` passes `w` through `...` to `resize()`, which has the `width` parameter.
+
+```{.r .oak-flagged at="w" within="w = 100"}
+resize <- function(image, width) paste(image, width)
+resize_logo <- function(...) resize("logo.png", ...)
+
+resize_logo(w = 100)
+```
+
+## What to check
+
+If the warning names the parameter you meant, write its full name.
+
+```{.r .oak-quiet}
+resize <- function(image, width) paste(image, width)
+
+resize("logo.png", width = 100)
+```
+
+If you call a wrapper, check its parameters before expanding the name. For example, a wrapper defined as `function(..., width = 99) resize("logo.png", ...)` passes `w` to `resize()` but keeps `width` for itself. R requires the full name for parameters after `...`.
+
+To see these matches while your code runs, set `options(warnPartialMatchArgs = TRUE)` in R.
+
+## When Oak stays quiet
+
+Oak skips this check at the Positron console prompt, including the prompt in a notebook. It still checks notebook cells, Quarto documents and unsaved scripts.
+
+Oak warns only when it can tell which function receives the argument and which parameter it matches. Here are some cases where it can't.
+
+- The call could reach several functions, even if they all have the same parameter:
+
+  ```r
+  resize <- if (fast) resize_fast else resize_exact
+  resize("logo.png", w = 100)
+  ```
+
+- The argument passes through `...`, but the wrapper does more than call the receiving function. For example, it checks its input first or chooses between two functions. Oak follows an argument through at most one wrapper.
+
+- Oak can't find the function's source code. This can happen with base R and installed packages, for example if you turn off [`oak.sourceFetching.enabled`](../configuration.qmd#oak.sourcefetching.enabled).
+
+- Oak uses a built-in description of the function, as it does for `base::lapply()`. It skips this check even if it also has the function's source code.
+
+- The abbreviation matches a parameter of a method rather than the function you called. For example, `seq()` passes `len` to `seq.default()`, which has a `length.out` parameter. Oak checks the parameters of `seq()` but doesn't look up the method.
+
+```{.r .oak-quiet}
+seq(1, 10, len = 5)
+```

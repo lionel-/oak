@@ -21,6 +21,8 @@ mod main_loop;
 #[cfg(test)]
 mod notebook;
 #[cfg(test)]
+mod partial_arguments;
+#[cfg(test)]
 mod pending;
 #[cfg(all(test, unix))]
 mod r_builds;

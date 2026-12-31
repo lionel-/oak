@@ -10,6 +10,8 @@ oak_semantic/src/infer/builder.rs: assignment_definitions -> definitions
 oak_semantic/src/infer/builder.rs: assignment_definitions -> scopes
 oak_semantic/src/infer/builder.rs: child_scopes -> child_scopes
 oak_semantic/src/infer/builder.rs: use_ids -> use_sites
+oak_semantic/src/partial_arguments.rs: names_in_file -> definitions
+oak_semantic/src/partial_arguments.rs: names_in_file -> scopes
 oak_semantic/src/place_load.rs: bindings_type -> resolve_definition
 oak_semantic/src/place_load.rs: place_load -> use_lookup
 oak_semantic/src/printer.rs: print_types -> definitions

@@ -14,8 +14,10 @@ use crate::infer::infer_scope_types;
 use crate::infer::qualified_type;
 use crate::infer::ExpressionKey;
 use crate::name_sites;
+use crate::partial_arguments;
 use crate::pipe_operator;
 use crate::DefinitionTargets;
+use crate::PartialArgumentMatch;
 use crate::PipeOperator;
 use crate::References;
 use crate::RenameConflict;
@@ -107,6 +109,21 @@ impl<'db> SemanticModel<'db> {
     /// [`PipeStage::operator()`]: oak_index::magrittr::PipeStage::operator()
     pub fn pipe_operator(&self, pipe: &RBinaryExpression) -> PipeOperator {
         pipe_operator::pipe_operator(self.db, self.file, pipe)
+    }
+
+    /// The argument names in this file that abbreviate a parameter name, in
+    /// source order. In `h <- function(width) width; h(w = 10)`, `w`
+    /// abbreviates `width`.
+    ///
+    /// The call must identify exactly one source function, even if several
+    /// candidates have the same parameter. For an argument passed through
+    /// `...`, Oak follows at most one wrapper. Its whole body must be a call
+    /// that passes `...` to one known source function.
+    ///
+    /// Resolves each call from [`File::analyzed_calls()`] that has a named
+    /// argument.
+    pub fn partial_argument_matches(&self) -> Vec<PartialArgumentMatch<'db>> {
+        partial_arguments::partial_argument_matches(self.db, self.file)
     }
 
     /// The bindings to show for the name at `offset`. Empty when `offset`

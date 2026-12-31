@@ -1802,6 +1802,7 @@ dependencies = [
  "oak_db",
  "oak_index",
  "oak_package_metadata",
+ "oak_semantic",
  "salsa",
  "stdext",
  "syn 3.0.10",

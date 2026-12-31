@@ -191,6 +191,9 @@ impl<'a> DiagnosticContext<'a> {
 /// diagnostic, naming the action that reruns R startup for the default
 /// environment, such as "restart R". `source` is the label editors show next to
 /// the environment and `oak_diagnostics` reports.
+///
+/// Set `console_input` for console prompts to skip the check for abbreviated
+/// argument names (see [`CheckSettings::console_input`]).
 pub fn generate_diagnostics(
     db: &dyn LegacyDb,
     file: File,
@@ -201,6 +204,7 @@ pub fn generate_diagnostics(
     encoding: PositionEncoding,
     session_scopes: &[Vec<String>],
     testthat: bool,
+    console_input: bool,
 ) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
 
@@ -311,7 +315,11 @@ pub fn generate_diagnostics(
     }
 
     // Collect the reports of `oak_diagnostics`
-    match oak_diagnostics(&context, config, source) {
+    let settings = CheckSettings {
+        experimental: config.experimental,
+        console_input,
+    };
+    match oak_diagnostics(&context, &settings, source) {
         Ok(mut oak_diagnostics) => diagnostics.append(&mut oak_diagnostics),
         Err(err) => log::error!("Error while generating oak diagnostics: {err:?}"),
     }
@@ -497,15 +505,12 @@ pub(crate) const TIMED_OUT_HINT: &str =
 /// Convert the file's `oak_diagnostics` reports into LSP diagnostics.
 fn oak_diagnostics(
     context: &DiagnosticContext,
-    config: &DiagnosticsConfig,
+    settings: &CheckSettings,
     source: &str,
 ) -> anyhow::Result<Vec<Diagnostic>> {
     let mut diagnostics = Vec::new();
 
-    let settings = CheckSettings {
-        experimental: config.experimental,
-    };
-    for diagnostic in check_file(context.db, context.file, &settings) {
+    for diagnostic in check_file(context.db, context.file, settings) {
         let range = to_proto::range(
             diagnostic.range(),
             context.file.line_index(context.db),
@@ -1549,6 +1554,7 @@ mod tests {
                 PositionEncoding::Wide(WideEncoding::Utf16),
                 &self.session_scopes,
                 testthat,
+                false,
             )
         }
     }

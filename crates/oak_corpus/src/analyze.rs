@@ -36,7 +36,10 @@ pub fn worker(fixture: &Fixture, project: &Path) -> anyhow::Result<()> {
     let mut files = BTreeMap::new();
     let mut diagnostics = Vec::new();
     // Corpus runs compare every report, whatever editors publish by default.
-    let settings = CheckSettings { experimental: true };
+    let settings = CheckSettings {
+        experimental: true,
+        console_input: false,
+    };
     for &file in workspace_root_files(&db) {
         let path = file
             .path(&db)

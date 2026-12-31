@@ -7,6 +7,7 @@ mod cycles;
 mod forwarding;
 mod functions;
 mod lookup_readers;
+mod partial_arguments;
 mod place_load;
 mod rules;
 mod views;

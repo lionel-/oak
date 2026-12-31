@@ -20,13 +20,16 @@ const ALLOWING_A: &str = "x <- 1\n";
 /// Pair each diagnostic code with the source text it covers.
 fn reports(db: &TestDb, file: File, experimental: bool) -> Vec<(&'static str, String)> {
     let text = file.source_text(db);
-    check_file(db, file, &CheckSettings { experimental })
-        .iter()
-        .map(|diagnostic| {
-            let range: TextRange = diagnostic.range();
-            (diagnostic.kind().as_str(), text[range].to_string())
-        })
-        .collect()
+    check_file(db, file, &CheckSettings {
+        experimental,
+        console_input: false,
+    })
+    .iter()
+    .map(|diagnostic| {
+        let range: TextRange = diagnostic.range();
+        (diagnostic.kind().as_str(), text[range].to_string())
+    })
+    .collect()
 }
 
 fn owned(reports: &[(&'static str, &str)]) -> Vec<(&'static str, String)> {
@@ -77,6 +80,7 @@ fn test_analysis_limit_message() {
     let files = workspace_scripts(&mut db, &[("main.R", MAIN), ("a.R", DENYING_A)]);
     let messages: Vec<String> = check_file(&db, files[0], &CheckSettings {
         experimental: false,
+        console_input: false,
     })
     .iter()
     .map(|diagnostic| diagnostic.message().to_string())
@@ -223,6 +227,7 @@ fn test_rebuild_message() {
     ]);
     let messages: Vec<String> = check_file(&db, files[0], &CheckSettings {
         experimental: false,
+        console_input: false,
     })
     .iter()
     .map(|diagnostic| diagnostic.message().to_string())

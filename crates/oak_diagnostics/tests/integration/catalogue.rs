@@ -7,7 +7,8 @@
 //!
 //! - ```` ```{.r .oak-flagged at="..."} ````: Oak reports exactly one
 //!   diagnostic, with the page's code, over the only occurrence of `at` in the
-//!   block.
+//!   block by default. If `at` occurs more than once, use `within="..."`
+//!   to restrict the search to text that occurs once and contains `at` once.
 //! - ```` ```{.r .oak-quiet} ````: Oak reports nothing.
 //!
 //! Each example is analysed on its own, as `example.R`, with only
@@ -38,7 +39,7 @@ const INSTALLED_PACKAGES: [&str; 1] = ["ggplot2"];
 
 /// The pages with marked examples. Each needs at least one flagged example and
 /// one quiet control.
-const PAGES_WITH_EXAMPLES: [&str; 1] = ["uninstalled-package"];
+const PAGES_WITH_EXAMPLES: [&str; 2] = ["partial-argument-match", "uninstalled-package"];
 
 #[test]
 fn test_diagnostic_catalogue_lists_every_declared_kind() -> anyhow::Result<()> {
@@ -89,14 +90,14 @@ fn test_diagnostic_catalogue_codes_are_unique_kebab_case() {
 }
 
 #[test]
-fn test_diagnostic_catalogue_only_analysis_limit_is_stable() {
+fn test_diagnostic_catalogue_stable_kinds() {
     // Update `docs/diagnostics/index.qmd` when this list changes.
     let stable: Vec<&str> = DiagnosticKind::ALL
         .iter()
         .filter(|kind| !kind.is_experimental())
         .map(|kind| kind.as_str())
         .collect();
-    assert_eq!(stable, ["analysis-limit"]);
+    assert_eq!(stable, ["analysis-limit", "partial-argument-match"]);
 }
 
 #[test]
@@ -261,8 +262,8 @@ fn parse_examples(page: &str) -> anyhow::Result<Vec<Example>> {
     Ok(examples)
 }
 
-/// Reads `{.r .oak-flagged at="..."}` or `{.r .oak-quiet}`, returning the
-/// flagged range for the former.
+/// Returns the expected diagnostic range for `.oak-flagged` and `None`
+/// for `.oak-quiet`.
 fn parse_marker(info: &str, source: &str) -> anyhow::Result<Option<TextRange>> {
     let Some(inner) = info
         .strip_prefix('{')
@@ -275,43 +276,59 @@ fn parse_marker(info: &str, source: &str) -> anyhow::Result<Option<TextRange>> {
 
     let mut classes = Vec::new();
     let mut at = None;
+    let mut within = None;
     for token in attribute_tokens(inner)? {
         if let Some(class) = token.strip_prefix('.') {
             classes.push(class.to_string());
             continue;
         }
-        let Some(value) = token.strip_prefix("at=") else {
-            return Err(anyhow!("unknown attribute `{token}`"));
+        let (attribute, value) = match token.split_once('=') {
+            Some(("at", value)) => (&mut at, value),
+            Some(("within", value)) => (&mut within, value),
+            _ => return Err(anyhow!("unknown attribute `{token}`")),
         };
         let Some(value) = value
             .strip_prefix('"')
             .and_then(|rest| rest.strip_suffix('"'))
         else {
-            return Err(anyhow!("`at` must be quoted: `{token}`"));
+            return Err(anyhow!("the value must be quoted: `{token}`"));
         };
-        at = Some(value.to_string());
+        *attribute = Some(value.to_string());
     }
 
     let classes: Vec<&str> = classes.iter().map(String::as_str).collect();
-    match (classes.as_slice(), at) {
-        (["r", "oak-quiet"], None) => Ok(None),
-        (["r", "oak-flagged"], Some(at)) => {
-            let starts: Vec<usize> = source.match_indices(&at).map(|(start, _)| start).collect();
-            let [start] = starts.as_slice() else {
-                return Err(anyhow!(
-                    "`at=\"{at}\"` occurs {} times in the example, not once",
-                    starts.len()
-                ));
-            };
-            let start = TextSize::try_from(*start)?;
-            let len = TextSize::try_from(at.len())?;
-            Ok(Some(TextRange::at(start, len)))
+    match (classes.as_slice(), at, within) {
+        (["r", "oak-quiet"], None, None) => Ok(None),
+        (["r", "oak-flagged"], Some(at), None) => {
+            let start = only_occurrence(source, &at)?;
+            Ok(Some(range_at(start, &at)?))
         },
-        (classes, at) => Err(anyhow!(
+        (["r", "oak-flagged"], Some(at), Some(within)) => {
+            let start = only_occurrence(source, &within)? + only_occurrence(&within, &at)?;
+            Ok(Some(range_at(start, &at)?))
+        },
+        (classes, at, within) => Err(anyhow!(
             "expected `.r .oak-flagged` with `at` or `.r .oak-quiet` without it, got classes \
-             {classes:?} and `at` {at:?}"
+             {classes:?}, `at` {at:?} and `within` {within:?}"
         )),
     }
+}
+
+fn only_occurrence(text: &str, part: &str) -> anyhow::Result<usize> {
+    let starts: Vec<usize> = text.match_indices(part).map(|(start, _)| start).collect();
+    let [start] = starts.as_slice() else {
+        return Err(anyhow!(
+            "`{part}` occurs {} times in `{text}`, not once",
+            starts.len()
+        ));
+    };
+    Ok(*start)
+}
+
+fn range_at(start: usize, text: &str) -> anyhow::Result<TextRange> {
+    let start = TextSize::try_from(start)?;
+    let len = TextSize::try_from(text.len())?;
+    Ok(TextRange::at(start, len))
 }
 
 /// Splits Pandoc attributes on whitespace outside double quotes.
@@ -353,8 +370,11 @@ fn reports_for(source: &str) -> Vec<(&'static str, TextRange)> {
         Some(source.to_string()),
         None,
     );
-    check_file(&db, file, &CheckSettings { experimental: true })
-        .iter()
-        .map(|diagnostic| (diagnostic.kind().as_str(), diagnostic.range()))
-        .collect()
+    check_file(&db, file, &CheckSettings {
+        experimental: true,
+        console_input: false,
+    })
+    .iter()
+    .map(|diagnostic| (diagnostic.kind().as_str(), diagnostic.range()))
+    .collect()
 }

@@ -112,7 +112,7 @@ The workspace's crates:
 - **oak_index**: Builds the per-file semantic index for R: scopes, symbols, definitions, uses, control flow and effects.
 - **oak_semantic**: Answers typed questions about a file through `SemanticModel`: lazy type inference and typed name lookup over `oak_db`.
 - **oak_db**: The Salsa database of cross-file queries. Read-only: queries walk the input graph.
-- **oak_diagnostics**: Diagnostic reports. Gives each finding of `File::diagnostics()` its code, message and locations, and selects the reports a host publishes with `check_file()`. `oak_db` and `oak_index` must not depend on it, even for tests, so tests of rendered reports live here and build databases with `oak_db`'s `testing` fixtures.
+- **oak_diagnostics**: Builds diagnostic reports from the findings of `File::diagnostics()` and `SemanticModel::partial_argument_matches()`. Gives each report its code, message and locations. `check_file()` selects the reports a host publishes. `oak_db`, `oak_index` and `oak_semantic` must not depend on this crate, even for tests, so tests of rendered reports live here and build databases with `oak_db`'s `testing` fixtures.
 - **oak_scan**: The write side of `oak_db`: scans the filesystem and package metadata and updates the Salsa inputs.
 - **oak_package_metadata**: Readers for `DESCRIPTION`, `NAMESPACE` and `INDEX`.
 - **oak_source**, **oak_srcref**, **oak_sidecar**: Recover package sources (CRAN and base R archives, srcrefs of installed packages) and package facts from R subprocesses.

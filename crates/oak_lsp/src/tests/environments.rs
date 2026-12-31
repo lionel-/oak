@@ -1802,6 +1802,7 @@ fn open_file_diagnostics(state: &GlobalState<TestHandlers>, path: &Path) -> Vec<
         world.config.position_encoding,
         world.session_scopes(),
         false,
+        false,
     )
 }
 

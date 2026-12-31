@@ -30,7 +30,10 @@ trait Reports {
 
 impl Reports for File {
     fn reports(self, db: &TestDb) -> Vec<Diagnostic> {
-        check_file(db, self, &CheckSettings { experimental: true })
+        check_file(db, self, &CheckSettings {
+            experimental: true,
+            console_input: false,
+        })
     }
 }
 

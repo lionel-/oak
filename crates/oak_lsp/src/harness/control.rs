@@ -8,6 +8,7 @@ use legacy_ide::diagnostics::generate_diagnostics;
 use tower_lsp_server::ls_types::Diagnostic;
 
 use super::LspHarness;
+use crate::analysis::is_console_input;
 use crate::analysis::is_testthat_path;
 use crate::analysis::WorldStateSnapshot;
 use crate::handlers::Handlers;
@@ -52,6 +53,7 @@ impl LspHarness {
             snapshot.config.position_encoding,
             &snapshot.session_scopes,
             is_testthat_path(path),
+            is_console_input(path),
         ))
     }
 }

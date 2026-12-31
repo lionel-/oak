@@ -161,6 +161,7 @@ fn cell_diagnostic_messages(state: &WorldState, handle: usize) -> Vec<String> {
         state.config.position_encoding,
         state.session_scopes(),
         false,
+        false,
     )
     .into_iter()
     .map(|diagnostic| diagnostic.message)

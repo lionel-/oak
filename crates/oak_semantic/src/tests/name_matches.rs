@@ -123,23 +123,6 @@ fn names_need_an_accepted_match() {
             "relay(wei = 2)",
             &["0 h weight~"],
         ),
-        // Each forwarding site contributes its own matches, even when
-        // two sites call the same function.
-        (
-            "relay <- function(...) c(h(...), other(...))",
-            "relay(wi = 1)",
-            &["0 h width~", "0 other wide~"],
-        ),
-        (
-            "relay <- function(...) c(h(...), h(...))",
-            "relay(width = 1)",
-            &["0 h width=", "0 h width="],
-        ),
-        (
-            "relay <- function(...) c(strict(...), h(...))",
-            "relay(width = 1, size = 2)",
-            &["0 h width="],
-        ),
         // Neither an unplaced pipe input nor a call modified by an
         // assignment contributes names. A call that computes an index
         // is an ordinary call.
@@ -204,7 +187,7 @@ fn possible_names_judge_each_function_by_itself() {
             "f <- if (k) h else strict; relay <- function(...) c(f(...), h(...))",
             "relay(width = 1)",
             &["0 h width=", "0 strict width=", "0 h width="],
-            &["0 h width="],
+            &[],
         ),
         (
             "f <- if (k) h else strict; relay <- function(...) f(...)",
@@ -241,6 +224,112 @@ fn possible_names_judge_each_function_by_itself() {
     for (definitions, outer, possible, proven) in cases {
         check_names(definitions, outer, [possible, proven]);
     }
+}
+
+/// Only forwarded names need a complete route. Oak can prove a match
+/// with the wrapper's own parameter even when it can't tell where `...`
+/// goes. Rows follow [`possible_names_judge_each_function_by_itself()`].
+#[test]
+fn a_forwarded_name_needs_a_complete_route() {
+    let cases: &[(&str, &str, &[&str], &[&str])] = &[
+        ("relay <- function(...) strict(...)", "relay(w = 1)", &["0 strict width~"], &[
+            "0 strict width~",
+        ]),
+        ("relay <- function(...) { strict(...) }", "relay(w = 1)", &["0 strict width~"], &[
+            "0 strict width~",
+        ]),
+        // `w` can't abbreviate a parameter after `...`, so `relay()` passes it on.
+        (
+            "relay <- function(..., width = 99) strict(...)",
+            "relay(w = 1)",
+            &["0 strict width~"],
+            &["0 strict width~"],
+        ),
+        // The outer `...` rules out a complete route even for an exact name.
+        (
+            "relay <- function(...) strict(...)",
+            "relay(width = 1, ...)",
+            &["0 strict width="],
+            &[],
+        ),
+        // Each forwarding site contributes its own possible matches, even
+        // when two sites call the same function.
+        (
+            "relay <- function(...) c(h(...), other(...))",
+            "relay(wi = 1)",
+            &["0 h width~", "0 other wide~"],
+            &[],
+        ),
+        (
+            "relay <- function(...) c(h(...), h(...))",
+            "relay(width = 1)",
+            &["0 h width=", "0 h width="],
+            &[],
+        ),
+        (
+            "relay <- function(...) c(strict(...), h(...))",
+            "relay(width = 1, size = 2)",
+            &["0 h width="],
+            &[],
+        ),
+        // R runs only one of the calls.
+        (
+            "k <- function(w) w; relay <- function(..., flag = FALSE) if (flag) strict(...) else k(...)",
+            "relay(w = 1)",
+            &["0 strict width~", "0 k w="],
+            &[],
+        ),
+        (
+            "relay <- function(...) { stopifnot(TRUE); strict(...) }",
+            "relay(w = 1)",
+            &["0 strict width~"],
+            &[],
+        ),
+        // R reads the inner `...` in both functions, but the index finds the
+        // outer one.
+        (
+            "relay <- function(...) function(x = other(...), ...) x",
+            "relay(w = 1)",
+            &["0 other wide~"],
+            &[],
+        ),
+        (
+            "relay <- function(...) function(`\\x2e..`) other(...)",
+            "relay(w = 1)",
+            &["0 other wide~"],
+            &[],
+        ),
+        // `relay()` keeps `wid`, whatever happens to its `...`.
+        (
+            "relay <- function(width, ...) c(unknown(...), other(...), x[...])",
+            "relay(wid = 1, wide = 2)",
+            &["0 relay width~", "1 other wide="],
+            &["0 relay width~"],
+        ),
+        (
+            "relay <- function(width, ...) function(x = other(...), ...) x",
+            "relay(wid = 1, wide = 2)",
+            &["0 relay width~", "1 other wide="],
+            &["0 relay width~"],
+        ),
+    ];
+    for (definitions, outer, possible, proven) in cases {
+        check_names(definitions, outer, [possible, proven]);
+    }
+}
+
+/// With 1,024 outer arguments and 1,024 splices, the splices alone
+/// account for the full limit of 1,048,576 entries. The remaining entries
+/// put the call over the limit, so even `pre` has no possible or proven
+/// match with the wrapper's own `prefix` parameter.
+#[test]
+fn a_call_over_the_limit_has_no_names() {
+    let splices = vec!["..."; 1024].join(", ");
+    let definitions = format!("relay <- function(prefix, ...) other({splices})");
+    let outer = |count: usize| format!("relay(pre = 1, {})", vec!["1"; count].join(", "));
+    let prefix = ["0 relay prefix~"];
+    check_names(&definitions, &outer(1000), [&prefix, &prefix]);
+    check_names(&definitions, &outer(1023), [&[], &[]]);
 }
 
 /// When the outer call forwards `...`, an abbreviation counts for each
@@ -330,7 +419,7 @@ fn possible_names_depend_on_dots() {
             relay,
             "relay(width = 1, wei = 2, ...)",
             &["0 h width=", "1 h weight~"],
-            &["0 h width="],
+            &[],
         ),
         // A site that splices `...` twice gets each name twice.
         (

@@ -77,6 +77,7 @@ pub struct CallLookup<'db> {
 struct Callee<'db> {
     function: FunctionId<'db>,
     sites: Vec<Rc<ForwardingSite<'db>>>,
+    expansion: ExpansionSize,
 }
 
 /// A call inside a wrapper that may pass on the wrapper's `...`. R may never
@@ -193,6 +194,40 @@ impl MatchSize {
 
     fn fits(self) -> bool {
         self.entries <= MAX_ENTRIES && self.pairs <= MAX_PAIRS
+    }
+}
+
+/// An upper bound on the size of the receiver matches. Entries grow
+/// linearly with the number of outer arguments, and pairs with the
+/// number of named outer arguments. Oak can therefore sum the sites
+/// once per wrapper and reuse the sum for every call.
+#[derive(Debug, Clone, Copy, Default)]
+struct ExpansionSize {
+    /// The size without outer arguments.
+    written: MatchSize,
+    /// What each outer argument adds to [`MatchSize::entries`].
+    entries_per_argument: usize,
+    /// What each named outer argument adds to [`MatchSize::pairs`].
+    pairs_per_name: usize,
+}
+
+impl ExpansionSize {
+    fn sum(sizes: impl Iterator<Item = Self>) -> Self {
+        sizes.fold(Self::default(), |total, size| Self {
+            written: MatchSize::sum([total.written, size.written].into_iter()),
+            entries_per_argument: total
+                .entries_per_argument
+                .saturating_add(size.entries_per_argument),
+            pairs_per_name: total.pairs_per_name.saturating_add(size.pairs_per_name),
+        })
+    }
+
+    fn with(self, outer: ArgumentCount) -> MatchSize {
+        let added = MatchSize {
+            entries: self.entries_per_argument.saturating_mul(outer.all),
+            pairs: self.pairs_per_name.saturating_mul(outer.named),
+        };
+        MatchSize::sum([self.written, added].into_iter())
     }
 }
 
@@ -487,11 +522,16 @@ impl<'db> Callee<'db> {
             true => Vec::new(),
             false => function.dots_sites(db),
         };
-        let sites = sites
+        let sites: Vec<_> = sites
             .into_iter()
             .map(|site| Rc::new(ForwardingSite::new(db, function, site)))
             .collect();
-        Self { function, sites }
+        let expansion = ExpansionSize::sum(sites.iter().map(|site| site.expansion_size(db)));
+        Self {
+            function,
+            sites,
+            expansion,
+        }
     }
 
     /// Whether `function` is this callee or a possible receiver at one of
@@ -508,8 +548,7 @@ impl<'db> Callee<'db> {
     /// An upper bound on the size of all the matches in one [`CalleeMatch`].
     fn match_size(&self, db: &'db dyn Db, outer: ArgumentCount) -> MatchSize {
         let own = MatchSize::new(outer, self.function.signature(db));
-        let sites = self.sites.iter().map(|site| site.match_size(db, outer));
-        MatchSize::sum(std::iter::once(own).chain(sites))
+        MatchSize::sum([own, self.expansion.with(outer)].into_iter())
     }
 }
 
@@ -538,10 +577,10 @@ impl<'db> ForwardingSite<'db> {
 
     /// This call's part of [`Callee::match_size()`]. Count every argument
     /// of the call, including each `...`, and assume that each splice also
-    /// supplies all the `outer` arguments.
-    fn match_size(&self, db: &'db dyn Db, outer: ArgumentCount) -> MatchSize {
+    /// supplies all the outer arguments.
+    fn expansion_size(&self, db: &'db dyn Db) -> ExpansionSize {
         let Some(written) = &self.arguments else {
-            return MatchSize::default();
+            return ExpansionSize::default();
         };
         let supplied = written.supplied();
         let written = ArgumentCount::new(&supplied);
@@ -549,16 +588,14 @@ impl<'db> ForwardingSite<'db> {
             .iter()
             .filter(|argument| **argument == SuppliedArgument::ForwardedDots)
             .count();
-        let expanded = ArgumentCount {
-            all: splices
-                .saturating_mul(outer.all)
-                .saturating_add(written.all),
-            named: splices
-                .saturating_mul(outer.named)
-                .saturating_add(written.named),
-        };
-        let receivers = self.receivers.iter();
-        MatchSize::sum(receivers.map(|receiver| MatchSize::new(expanded, receiver.signature(db))))
+        ExpansionSize::sum(self.receivers.iter().map(|receiver| {
+            let signature = receiver.signature(db);
+            ExpansionSize {
+                written: MatchSize::new(written, signature),
+                entries_per_argument: splices,
+                pairs_per_name: splices.saturating_mul(signature.formals().len()),
+            }
+        }))
     }
 
     /// The function whose `...` this call may pass on.
@@ -715,51 +752,72 @@ impl<'db> CallMatches<'db> {
         &self,
         parameters: &[(FunctionId<'db>, usize)],
     ) -> Vec<NameMatch<'db>> {
-        let mut names = self.names_in_every_expansion(HeadEvidence::Possible);
+        let mut names = self.names_in_every_expansion();
         names.retain(|name| parameters.contains(&(name.function, name.slot)));
         names.extend(self.names_that_depend_on_dots(parameters));
         names
     }
 
-    /// The argument names whose matches hold for every expansion of the
-    /// outer `...` that R accepts. The outer call must identify exactly one
-    /// source function. For a forwarded name, the receiving call must too.
+    /// The argument names whose matches Oak can prove. The outer call must
+    /// identify exactly one source function. Each match must hold for every
+    /// expansion of the outer `...` that R accepts.
     ///
-    /// Oak can mistake a default for a forwarding site of the outer function.
-    /// In `function(...) function(x = h(...), ...) x`, R reads the inner
-    /// `...`, but the index binds parameters in order. So
-    /// [`FunctionId::dots_sites()`] attributes the call to `h()` to the
-    /// outer function, and Oak can report its arguments as forwarded.
-    /// In ``function(...) function(`\x2e..`) h(...)``, the index also
-    /// finds the outer `...` because it doesn't decode the escape.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "a possible name isn't enough for a warning or an edit"
-        )
-    )]
+    /// For a forwarded name, [`Self::complete_route()`] must establish that
+    /// the wrapper's whole body is a call to one known receiver. Finding a
+    /// call that uses `...` isn't enough.
+    ///
+    /// - In `function(..., flag) if (flag) h(...) else k(...)`, `flag`
+    ///   determines which function gets the argument.
+    /// - In `function(...) function(x = h(...), ...) x` and
+    ///   ``function(...) function(`\x2e..`) h(...)``, R reads the inner
+    ///   `...`, but [`FunctionId::dots_sites()`] attributes the call to
+    ///   `h()` to the outer function. The index binds parameters in order
+    ///   and doesn't decode escapes in backticks.
+    ///
+    /// A name that matches the wrapper's own parameter doesn't depend on
+    /// what the wrapper does with `...`.
     pub(crate) fn proven_names(&self) -> Vec<NameMatch<'db>> {
-        self.names_in_every_expansion(HeadEvidence::Only)
+        // On a complete route, each call has one known target and R
+        // accepts both matches.
+        match self.complete_route() {
+            Some(_) => self.names_in_every_expansion(),
+            None => self.proven_direct_names(),
+        }
     }
 
-    /// The matches that hold for every accepted expansion, for each function
-    /// that meets `evidence`.
-    fn names_in_every_expansion(&self, evidence: HeadEvidence) -> Vec<NameMatch<'db>> {
+    /// Without a complete route, no receiver match can prove a name.
+    /// Using [`Self::matches()`] here could expand `...` at every site
+    /// for each call to the wrapper.
+    fn proven_direct_names(&self) -> Vec<NameMatch<'db>> {
+        let Type::Function(callee) = self.head.ty else {
+            return Vec::new();
+        };
+        if !self.head.identifies(self.db, callee) {
+            return Vec::new();
+        }
+        let (Some(signature), Some(outer)) =
+            (self.readable_signature(callee), self.supplied_to_match())
+        else {
+            return Vec::new();
+        };
+        let arguments = match_every_expansion(signature, &outer);
+        if arguments.is_rejected() {
+            return Vec::new();
+        }
+        NameMatch::direct(callee, &arguments).collect()
+    }
+
+    /// For each callee or receiver that its call head identifies, the name
+    /// matches that hold for every expansion of the outer `...` that R accepts.
+    fn names_in_every_expansion(&self) -> Vec<NameMatch<'db>> {
         let mut names = Vec::new();
-        for outer in self.matches_with(evidence) {
+        for outer in self.identified_matches() {
             if outer.arguments.is_rejected() {
                 continue;
             }
-            let direct = outer.arguments.arguments().iter().copied().enumerate();
-            names.extend(
-                direct.filter_map(|(argument, matched)| {
-                    NameMatch::new(argument, outer.callee, matched)
-                }),
-            );
+            names.extend(NameMatch::direct(outer.callee, &outer.arguments));
             for inner in &outer.receivers {
-                let head = inner.site.head;
-                let is_identified = head.identifies(self.db, inner.receiver, evidence);
+                let is_identified = inner.site.head.identifies(self.db, inner.receiver);
                 if !is_identified || inner.arguments.is_rejected() {
                     continue;
                 }
@@ -830,7 +888,7 @@ impl<'db> CallMatches<'db> {
             }));
         };
         let direct = DotsDependentNames::of_outer_call(&supplied, &may_contain);
-        for outer in self.matches_with(HeadEvidence::Possible) {
+        for outer in self.identified_matches() {
             add(&direct, outer.callee);
             let reached: Vec<_> = outer
                 .receivers
@@ -838,7 +896,7 @@ impl<'db> CallMatches<'db> {
                 .filter(|inner| !slots(inner.receiver).is_empty())
                 .filter(|inner| {
                     let head = inner.site.head;
-                    head.identifies(self.db, inner.receiver, HeadEvidence::Possible)
+                    head.identifies(self.db, inner.receiver)
                 })
                 .collect();
             if reached.is_empty() {
@@ -869,11 +927,10 @@ impl<'db> CallMatches<'db> {
         formals.map(|formal| formal.name()).collect()
     }
 
-    /// The matches with the functions that `evidence` allows, including those
-    /// that R rejects.
-    fn matches_with(&self, evidence: HeadEvidence) -> impl Iterator<Item = &CalleeMatch<'db>> {
+    /// Includes matches that R rejects.
+    fn identified_matches(&self) -> impl Iterator<Item = &CalleeMatch<'db>> {
         let matches = self.matches().iter();
-        matches.filter(move |outer| self.head.identifies(self.db, outer.callee, evidence))
+        matches.filter(|outer| self.head.identifies(self.db, outer.callee))
     }
 
     fn matches_in(&self, view: DotsView) -> &[CalleeMatch<'db>] {
@@ -882,20 +939,26 @@ impl<'db> CallMatches<'db> {
             DotsView::Open => &self.open_matches,
         };
         matches.get_or_init(|| {
-            if self.unresolved.contains(&Unresolved::TooManyArguments) {
-                return Vec::new();
-            }
-            let Some(arguments) = &self.arguments else {
+            let Some(outer) = self.supplied_to_match() else {
                 return Vec::new();
             };
             let change = Substitution::default();
-            let outer = arguments.supplied();
             self.callees
                 .iter()
                 .filter(|callee| callee.function.signature(self.db).is_readable())
                 .map(|callee| CalleeMatch::new(self.db, callee, &outer, change, view))
                 .collect()
         })
+    }
+
+    /// The outer arguments, if Oak can determine them and the expanded
+    /// matches fit the size limits. The limits apply even when matching
+    /// only the callee, so that every proven name is also a possible one.
+    fn supplied_to_match(&self) -> Option<Vec<SuppliedArgument<'_>>> {
+        if self.unresolved.contains(&Unresolved::TooManyArguments) {
+            return None;
+        }
+        Some(self.arguments.as_ref()?.supplied())
     }
 
     /// How the call matches `function` if the call's own `...` is empty. `None`
@@ -1068,6 +1131,15 @@ impl<'db> CalleeMatch<'db> {
 }
 
 impl<'db> NameMatch<'db> {
+    /// The names that match parameters of the callee itself, not of a receiver.
+    fn direct<'a>(
+        callee: FunctionId<'db>,
+        arguments: &'a ArgumentMap,
+    ) -> impl Iterator<Item = Self> + use<'a, 'db> {
+        let matches = arguments.arguments().iter().copied().enumerate();
+        matches.filter_map(move |(argument, matched)| Self::new(argument, callee, matched))
+    }
+
     /// `None` unless the argument matched a parameter by name.
     fn new(argument: usize, function: FunctionId<'db>, matched: ArgumentMatch) -> Option<Self> {
         let ArgumentMatch::Formal { index, kind } = matched else {
@@ -1242,33 +1314,14 @@ struct CallHead<'db> {
     is_modified: bool,
 }
 
-/// Whether the call head must identify a function uniquely.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HeadEvidence {
-    /// The type of the head contains the function.
-    Possible,
-    /// The type of the head is exactly the function, without `Unknown` beside it.
-    Only,
-}
-
 impl<'db> CallHead<'db> {
-    /// Whether the head identifies `function` directly with the required
-    /// certainty. A shipped declaration alone doesn't identify any of the
-    /// source functions it may stand for.
-    fn identifies(
-        self,
-        db: &'db dyn Db,
-        function: FunctionId<'db>,
-        evidence: HeadEvidence,
-    ) -> bool {
-        let function_type = Type::Function(function);
-        let is_possible = !self.is_modified &&
+    /// The head's type must contain the source function itself, not just
+    /// a shipped declaration that may stand for it. An assignment that
+    /// modifies the call can send its arguments to a setter instead.
+    fn identifies(self, db: &'db dyn Db, function: FunctionId<'db>) -> bool {
+        !self.is_modified &&
             !function.is_shipped(db) &&
-            members(db, &self.ty).contains(&function_type);
-        match evidence {
-            HeadEvidence::Possible => is_possible,
-            HeadEvidence::Only => is_possible && self.ty == function_type,
-        }
+            members(db, &self.ty).contains(&Type::Function(function))
     }
 }
 
@@ -1371,5 +1424,111 @@ fn members<'a, 'db>(db: &'db dyn Db, head: &'a Type<'db>) -> &'a [Type<'db>] {
     match head {
         Type::Union(union) => union.elements(db),
         _ => std::slice::from_ref(head),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aether_path::FilePath;
+    use aether_syntax::RCall;
+    use biome_rowan::AstNode;
+    use oak_db::OakDatabase;
+    use oak_index::signature::SuppliedArgument;
+    use oak_scan::DbScan;
+    use url::Url;
+
+    use super::ArgumentCount;
+    use super::CallLookup;
+    use super::Callee;
+    use super::MatchSize;
+
+    /// Compute the bound independently for each site and saturate only
+    /// the final totals.
+    fn size_of_each_site(db: &OakDatabase, callee: &Callee<'_>, outer: ArgumentCount) -> MatchSize {
+        let [all, named] = [outer.all, outer.named].map(|count| count as u128);
+        let own = callee.function.signature(db).formals().len() as u128;
+        let (mut entries, mut pairs) = (all + own, named * own);
+        for site in &callee.sites {
+            let Some(written) = &site.arguments else {
+                continue;
+            };
+            let (mut site_all, mut site_named) = (0, 0);
+            for argument in written.supplied() {
+                site_all += 1;
+                match argument {
+                    SuppliedArgument::ForwardedDots => {
+                        site_all += all;
+                        site_named += named;
+                    },
+                    SuppliedArgument::Named { .. } => site_named += 1,
+                    _ => {},
+                }
+            }
+            for receiver in &site.receivers {
+                let parameters = receiver.signature(db).formals().len() as u128;
+                entries += site_all + parameters;
+                pairs += site_named * parameters;
+            }
+        }
+        let saturate = |size| usize::try_from(size).unwrap_or(usize::MAX);
+        MatchSize {
+            entries: saturate(entries),
+            pairs: saturate(pairs),
+        }
+    }
+
+    /// The shared bound must agree with the sum computed site by site,
+    /// even when the counts saturate. Each row in `bodies` gives the total
+    /// number of receivers across all sites and the wrapper's body.
+    #[test]
+    fn a_shared_size_counts_every_site() {
+        let bodies = [
+            (0, "1"),
+            (1, "h(...)"),
+            (1, "h(1, weight = 2, ...)"),
+            (1, "h(..., 1, ..., width = 2, ...)"),
+            (2, "either(1, ..., x = 2)"),
+            (1, "none(...)"),
+            (0, "unknown(...)"),
+            (4, "{ h(...); either(..., ...); h(1, ...); unknown(...) }"),
+        ];
+        let counts = [
+            (0, 0),
+            (3, 0),
+            (3, 2),
+            (1000, 1000),
+            (usize::MAX, 0),
+            (usize::MAX, 1),
+            (usize::MAX, usize::MAX),
+        ];
+        for (receivers, body) in bodies {
+            let source = format!(
+                "h <- function(width, weight, ...) 1
+none <- function() 1
+either <- if (k) function(x) x else function(a, b, c) a
+relay <- function(prefix, ...) {body}
+relay()"
+            );
+            let mut db = OakDatabase::new();
+            let url = Url::parse("file:///project/R/test.R").unwrap();
+            let file = db.upsert_editor(FilePath::from_url(&url), source);
+            let is_outer = |call: &RCall| call.syntax().text_trimmed() == "relay()";
+            let (scope, call) = file.analyzed_calls(&db, is_outer).last().unwrap();
+            let answer = CallLookup::new(&db).resolve(scope, &call);
+            let [callee] = answer.callees.as_slice() else {
+                panic!("Expected one callee");
+            };
+            let found = callee.sites.iter().map(|site| site.receivers.len());
+            assert_eq!(found.sum::<usize>(), receivers);
+            for (all, named) in counts {
+                let outer = ArgumentCount { all, named };
+                let size = callee.match_size(&db, outer);
+                let expected = size_of_each_site(&db, callee, outer);
+                assert_eq!(
+                    (size.entries, size.pairs),
+                    (expected.entries, expected.pairs)
+                );
+            }
+        }
     }
 }
