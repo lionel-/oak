@@ -375,6 +375,23 @@ fn dots_owner_follows_the_binding() {
             "function(x = function(a, ...) h(...), ...) x",
             Some("function(a"),
         ),
+        // The escaped parameter is a nearer `...`.
+        (r"function(a, ...) function(`\x2e..`) h(...)", None),
+        (
+            r"function(a, ...) function(`\x2e..`) function(i) h(i, ...)",
+            None,
+        ),
+        // An escaped name in the owner or an enclosing function doesn't
+        // rule out the owner's explicit `...`.
+        (
+            r"function(a, ...) function(`\x2e..`) function(i, ...) h(i, ...)",
+            Some("function(i"),
+        ),
+        (
+            r"function(`\x2e..`) function(a, ...) function(i) h(i, ...)",
+            Some("function(a"),
+        ),
+        (r"function(`a\x62`, ...) h(...)", Some("function(")),
     ];
     for (source, owner) in cases {
         let file = new_file(&db, source);

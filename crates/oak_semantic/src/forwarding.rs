@@ -686,6 +686,10 @@ impl<'db> CallMatches<'db> {
     /// can pass this check for `h()` but contributes no names because the
     /// assignment modifies the call.
     ///
+    /// If the check succeeds, Oak may match each call to a wrapper at every
+    /// forwarding site, even if only one site can run a requested function.
+    /// Part of the cost of a search is thus proportional to the number of calls
+    /// times the number of sites.
     /// Even a failed check can scan every forwarding site of a wrapper.
     /// If a match needs an exact name from the outer `...`, Oak may also
     /// scan the name uses in the call's scope and collect the parameter
@@ -726,6 +730,8 @@ impl<'db> CallMatches<'db> {
     /// `...`, but the index binds parameters in order. So
     /// [`FunctionId::dots_sites()`] attributes the call to `h()` to the
     /// outer function, and Oak can report its arguments as forwarded.
+    /// In ``function(...) function(`\x2e..`) h(...)``, the index also
+    /// finds the outer `...` because it doesn't decode the escape.
     #[cfg_attr(
         not(test),
         expect(

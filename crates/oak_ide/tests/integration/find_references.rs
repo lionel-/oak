@@ -1000,6 +1000,28 @@ fn test_argument_names_through_the_dots_of_a_default() {
     ]);
 }
 
+/// The last row has a known gap. Of the argument names, only `w` should
+/// count as a reference to `width`. R reads the escaped parameter as `...`,
+/// so `pick(width = 9)(weight = 2)` calls `h(w = 1, weight = 2)`.
+/// The index misses the escape and finds the `...` of `pick()`, so Oak
+/// also lists `width` in `pick(width = 9)`.
+#[test]
+fn test_argument_names_through_escaped_dots() {
+    let check = |pick: &str| {
+        check_marked(&format!(
+            "h <- function(@width@, weight, ...) @width@\npick <- function(weight, ...) {pick}\n"
+        ));
+    };
+    // `pick()` keeps any exact `weight`, so its `...` can't supply the
+    // `weight` that would let `w` select `width`.
+    check("function() h(w = 1, ...)\npick(@width@ = 9)()");
+    check("function(...) h(@w@ = 1, ...)\npick(width = 9)(weight = 2)");
+    check(
+        r"function(`\x2e..`) h(@w@ = 1, ...)
+pick(@width@ = 9)(weight = 2)",
+    );
+}
+
 /// In the first row, `pick(width = 5)` leaves `w` for `weight`, and
 /// `pick(weight = 5)` leaves it for `width`. Each row checks both reference
 /// searches and expects rename to refuse both edits.

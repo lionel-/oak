@@ -1,7 +1,6 @@
 use aether_syntax::AnyRExpression;
 use aether_syntax::RCall;
 use aether_syntax::RFunctionDefinition;
-use aether_syntax::RParameters;
 use aether_syntax::RSyntaxNode;
 use biome_rowan::AstNode;
 use biome_rowan::AstNodeList;
@@ -15,6 +14,7 @@ use oak_core::syntax_ext::RCallExt;
 use oak_core::syntax_ext::RIdentifierExt;
 use oak_index::semantic_index::DefinitionKind;
 use oak_index::semantic_index::ScopeId;
+use oak_index::signature::is_uncertain_name;
 use oak_index::signature::Formal;
 use oak_index::value_eval::literal_constant;
 
@@ -67,10 +67,14 @@ impl<'db> File {
     /// Returns `None` if there are no splices or Oak can't establish that
     /// they all read the same parameter.
     ///
-    /// A later `...` in a parameter list can hide the owner the index finds
-    /// for a call in a default. In `function(...) function(x = h(...), ...) x`,
-    /// R reads the inner `...`, but the index finds the outer one. Oak
-    /// returns `None` rather than attribute the splice to the outer function.
+    /// Also returns `None` if the index may have missed a nearer `...`.
+    /// In both examples, R reads the inner `...` but the index finds the
+    /// outer one.
+    ///
+    /// - In `function(...) function(x = h(...), ...) x`, R evaluates the
+    ///   default with all parameters in scope. The index binds them in order.
+    /// - In ``function(...) function(`\x2e..`) h(...)``, R decodes the
+    ///   escape in the parameter name. The index doesn't.
     ///
     /// `call` must come from this file's current syntax tree.
     pub fn dots_owner(self, db: &'db dyn Db, call: &RCall) -> Option<FunctionId<'db>> {
@@ -80,16 +84,13 @@ impl<'db> File {
         if !reads.all(|read| read.and_then(|read| read.certain_owner()) == Some(owner)) {
             return None;
         }
-        // R evaluates defaults with all parameters in scope, but the index
-        // binds them in order.
-        let range = self.scope(db, owner)?.range(db);
-        let may_read_later_dots = call
+        let owner_range = self.scope(db, owner)?.range(db);
+        let mut nearer_functions = call
             .syntax()
             .ancestors()
-            .filter_map(RParameters::cast)
-            .filter(|parameters| has_dots_after(parameters, call))
-            .any(|parameters| range.contains_range(parameters.syntax().text_trimmed_range()));
-        if may_read_later_dots {
+            .filter_map(RFunctionDefinition::cast)
+            .take_while(|function| function.syntax().text_trimmed_range() != owner_range);
+        if nearer_functions.any(|function| may_hide_outer_dots(&function, call)) {
             return None;
         }
         self.function(db, owner)
@@ -242,11 +243,19 @@ impl DotsRead {
     }
 }
 
-fn has_dots_after(parameters: &RParameters, call: &RCall) -> bool {
+/// A `...` declared after `call` is in scope when R evaluates the default.
+/// A name that Oak can't read reliably could spell `...` anywhere in the
+/// parameter list.
+fn may_hide_outer_dots(function: &RFunctionDefinition, call: &RCall) -> bool {
+    let Ok(parameters) = function.parameters() else {
+        return false;
+    };
     let end = call.syntax().text_trimmed_range().end();
     parameters.items().iter().flatten().any(|parameter| {
-        parameter.syntax().text_trimmed_range().start() >= end &&
-            Formal::from_parameter(&parameter).is_some_and(|formal| formal.is_dots())
+        let is_later = parameter.syntax().text_trimmed_range().start() >= end;
+        Formal::from_parameter(&parameter).is_some_and(|formal| {
+            is_uncertain_name(formal.name()) || (is_later && formal.is_dots())
+        })
     })
 }
 

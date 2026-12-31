@@ -128,8 +128,9 @@ impl<'w, 'a> DotsDependentNames<'w, 'a> {
     ///
     /// Excludes exact names that always reach the function, since
     /// [`match_every_expansion()`] already identifies them. Returns `None` for
-    /// `...` or a slot outside the signature. An incomplete signature also
-    /// gives `None` because an unlisted parameter could take the name.
+    /// `...`, a slot outside the signature or an unreadable signature
+    /// (see [`Signature::is_readable()`]). An unlisted or misread parameter
+    /// could match the argument exactly and rule out an abbreviation.
     ///
     /// At most one name qualifies. R rejects two abbreviations that compete for
     /// the same free parameter.
@@ -139,7 +140,7 @@ impl<'w, 'a> DotsDependentNames<'w, 'a> {
         slot: usize,
     ) -> Option<(usize, MatchKind)> {
         let parameter = signature.formals().get(slot)?;
-        if parameter.is_dots() || !signature.is_complete() {
+        if parameter.is_dots() || !signature.is_readable() {
             return None;
         }
         let parameter = parameter.name();
@@ -277,15 +278,15 @@ impl<'w, 'a> DotsWrapper<'w, 'a> {
     /// Returns `None` if Oak can establish that R rejects every expansion
     /// of the outer call. No forwarding site can then run.
     ///
-    /// An incomplete wrapper signature also gives `None`. An unlisted
-    /// parameter could take an argument that would otherwise reach the
-    /// receiver.
+    /// Also returns `None` if the wrapper has no `...` or its signature is
+    /// unreadable (see [`Signature::is_readable()`]). An unlisted or misread
+    /// parameter could keep an argument out of `...`.
     pub fn new(
         signature: &'a Signature,
         outer: &'w [SuppliedArgument<'a>],
         may_contain: &'w dyn Fn(&str) -> bool,
     ) -> Option<Self> {
-        if !signature.is_complete() {
+        if !signature.is_readable() || signature.dots().is_none() {
             return None;
         }
         let map = match_every_expansion(signature, outer);
@@ -575,6 +576,16 @@ mod tests {
                 (0, 0),
                 (1, 1),
             ]),
+            // The common prefix ends at `a` even though the next UTF-8
+            // byte is the same in both names.
+            ("a\u{e9} a\u{e8} ...", "...", "ab ...", "a= ...", &[(0, 0)]),
+            (
+                "\u{e9}ta \u{e9}no ...",
+                "...",
+                "\u{e9}t ...",
+                "\u{e9}= \u{e9}t= ...",
+                &[(1, 0)],
+            ),
             // An empty name abbreviates nothing.
             ("...", "w= ...", "wa ...", "= ...", &[]),
             // Not even an argument named `...` selects the receiver's `...`.
@@ -604,26 +615,34 @@ mod tests {
         }
     }
 
-    /// An unlisted parameter named `w` could take `w` instead of letting
-    /// it abbreviate `wa` or pass through the wrapper.
+    /// An unlisted parameter or one spelled `\x77` could match `w` exactly.
+    /// Then `w` neither abbreviates `wa` nor passes through the wrapper.
     #[test]
-    fn an_incomplete_signature_matches_nothing() {
-        let (complete, incomplete) = (signature("wa ..."), signature("wa ...").into_prefix());
+    fn an_unreadable_signature_matches_nothing() {
         let (outer, site) = (arguments("w= ..."), arguments("..."));
         let may_contain = |_: &str| true;
-
-        let direct = DotsDependentNames::of_outer_call(&outer, &may_contain);
-        let partial = Some((0, MatchKind::Partial));
-        assert_eq!(direct.possible_match_for(&complete, 0), partial);
-        assert_eq!(direct.possible_match_for(&incomplete, 0), None);
-
+        let readable = signature("wa ...");
         let forwards_all = signature("...");
+        let direct = DotsDependentNames::of_outer_call(&outer, &may_contain);
         let wrapper = DotsWrapper::new(&forwards_all, &outer, &may_contain).unwrap();
-        let names = wrapper.names_at(&site);
-        assert_eq!(names.possible_match_for(&complete, 0), partial);
-        assert_eq!(names.possible_match_for(&incomplete, 0), None);
-        let incomplete = forwards_all.into_prefix();
-        assert!(DotsWrapper::new(&incomplete, &outer, &may_contain).is_none());
+        let through = wrapper.names_at(&site);
+        for names in [&direct, &through] {
+            let partial = Some((0, MatchKind::Partial));
+            assert_eq!(names.possible_match_for(&readable, 0), partial);
+        }
+        let unreadable = [signature("wa ...").into_prefix(), signature(r"wa \x77 ...")];
+        for signature in &unreadable {
+            for names in [&direct, &through] {
+                assert_eq!(names.possible_match_for(signature, 0), None);
+            }
+            assert!(DotsWrapper::new(signature, &outer, &may_contain).is_none());
+        }
+    }
+
+    #[test]
+    fn a_wrapper_without_dots_forwards_nothing() {
+        let (signature, outer) = (signature("widths"), arguments("width= ..."));
+        assert!(DotsWrapper::new(&signature, &outer, &|_| true).is_none());
     }
 
     /// Every match found by expanding `...` on this grid must also appear

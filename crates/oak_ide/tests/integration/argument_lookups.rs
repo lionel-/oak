@@ -1158,7 +1158,7 @@ fn competing_partial_names_beside_dots() {
 }
 
 /// Renaming the parameter `width` must also edit the argument name in
-/// `h(width = ...)` and the reference in `FUN = width` or `FUN = "width"`.
+/// `h(width = function(x) x + 1)` and the reference in `FUN = width` or `FUN = "width"`.
 /// A reference search finds both.
 #[test]
 fn a_parameter_named_in_a_string_beside_dots() {
